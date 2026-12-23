@@ -64,6 +64,17 @@ fn recorded_replies_get_faster_and_none_clearly_slower() {
     assert!(1.05 * after < before, "{after} against {before}");
 }
 
+/// The first reply runs while the experts for its text are still on their way to the card.
+#[test]
+fn a_slow_first_reply_does_not_slow_the_next_ones() {
+    for (name, spots) in recorded().iter().filter(|(n, _)| n.starts_with("edit") || n.starts_with("quote")) {
+        let mut p = Policy::new();
+        replay(spots, Some(&mut p), 1.7);
+        let (a, b) = (replay(spots, None, 1.0), replay(spots, Some(&mut p), 1.0));
+        assert!(1.25 * b < a, "{name}: {b} ms against {a} ms");
+    }
+}
+
 #[test]
 fn a_slower_machine_gets_the_same_choices() {
     for (_, spots) in recorded() {
@@ -79,8 +90,13 @@ fn copies_stop_when_their_measured_time_does_not_pay() {
     p.cold = 0;
     for _ in 0..2 { p.observe(&Round { copied: false, drafted: 2, accepted: 2, ms: 17.0 }, 0, (0, 0), false); }
     for _ in 0..200 { p.observe(&Round { copied: true, drafted: 16, accepted: 16, ms: 400.0 }, 40, (16, 16), false); }
-    let chosen = (0..RETRY).filter(|_| p.choose(16, 40, 2) > 0).count();
-    assert_eq!(chosen, 1, "refused, but for one retry");
+    let mut chosen = 0;
+    for _ in 0..1000 {
+        if p.choose(16, 40, 2) == 0 { continue; }
+        chosen += 1;
+        p.observe(&Round { copied: true, drafted: 16, accepted: 16, ms: 400.0 }, 40, (16, 16), false);
+    }
+    assert!((1..=10).contains(&chosen), "only rare retries: {chosen}");
 }
 
 #[test]
@@ -88,17 +104,18 @@ fn a_slow_moment_does_not_end_copies() {
     let mut p = Policy::new();
     p.cold = 0;
     let head = Round { copied: false, drafted: 2, accepted: 2, ms: 17.0 };
-    let mut copies = 0;
+    let (mut copies, mut late, mut elapsed) = (0, 0, 0.0);
     for i in 0..2000 {
+        if i % 150 == 0 { p.begin(); }
         let k = p.choose(16, 40, 2);
-        // The first copy compiles, the next ten run while another program holds the card.
-        let ms = match copies { 0 => 1400.0, 1..=10 => 400.0, _ => real_ms(true, k) };
-        if k == 0 { p.observe(&head, 40, (3, 3), false); continue; }
-        copies += 1;
-        p.observe(&Round { copied: true, drafted: k, accepted: k, ms }, 40, (k, k), false);
-        if i > 1900 { assert!(p.choose(16, 40, 2) > 0); }
+        // The first copy compiles, and another program holds the card for the first five seconds.
+        let ms = if k == 0 { 17.0 } else if copies == 0 { 1400.0 } else if elapsed < 5000.0 { 400.0 } else { real_ms(true, k) };
+        elapsed += ms;
+        copies += usize::from(k > 0);
+        late += usize::from(k > 0 && i >= 1000);
+        if k == 0 { p.observe(&head, 40, (3, 3), false); } else { p.observe(&Round { copied: true, drafted: k, accepted: k, ms }, 40, (k, k), false); }
     }
-    assert!(copies > 500, "{copies}");
+    assert!(late > 900, "{late} of 1000");
 }
 
 #[test]

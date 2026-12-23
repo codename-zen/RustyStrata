@@ -12,7 +12,7 @@ const HEADS: usize = 1 << 16;
 const NONE: u32 = u32::MAX;
 
 /// A copy must promise this much more than the MTP step.
-const MARGIN: f32 = 1.2;
+const MARGIN: f32 = 1.1;
 /// Memory of the acceptance averages, per observation.
 const COPY_DECAY: f32 = 0.9;
 const HEAD_DECAY: f32 = 0.95;
@@ -23,9 +23,11 @@ const COLD: u32 = 4;
 const MAX_K: usize = crate::gpu_model::SNAP_MAX;
 /// Tokens one step may copy. Few sizes, because a GPU driver compiles for each new one, which took about a second.
 const SIZES: [usize; 3] = [4, 8, MAX_K];
-/// A copy refused only for its learned cost runs anyway once in this many times, so a slow moment is not remembered
-/// forever.
-const RETRY: u32 = 64;
+/// How far a copy's learned cost moves back to the guess each time it is the only reason to refuse the copy. A cost
+/// learned in a slow moment, such as a first reply whose experts are still moving to the card, then gets measured again.
+/// The step halves each time that measurement confirms the cost, down to the second number,
+/// and doubles with each new reply.
+const FORGET: (f32, f32) = (0.1, 0.002);
 
 /// The context and where each run of four tokens occurs in it.
 struct Index { tokens: Vec<u32>, heads: Vec<u32>, prev: Vec<u32> }
@@ -108,8 +110,7 @@ fn by_match(matched: usize) -> usize {
 }
 
 /// Milliseconds per option, learned. Until an option has run, the shape measured on one card scales a known one.
-#[derive(Default)]
-struct Costs { head: [Option<f32>; MAX_K + 1], copy: [Option<f32>; SIZES.len()], ran: [[bool; MAX_K + 1]; 2] }
+struct Costs { head: [Option<f32>; MAX_K + 1], copy: [Option<f32>; SIZES.len()], stale: bool, forget: f32, ran: [[bool; MAX_K + 1]; 2] }
 
 fn head_shape(k: usize) -> f32 { 1.0 + 0.27 * k as f32 }
 fn copy_shape(k: usize) -> f32 { 1.18 + 0.32 * k as f32 }
@@ -138,7 +139,19 @@ impl Costs {
         // The first round of a size includes compiling for it.
         if !std::mem::replace(&mut self.ran[usize::from(r.copied)][r.drafted.min(MAX_K)], true) { return; }
         if !r.copied { learn(&mut self.head[r.drafted.min(MAX_K)], r.ms); }
-        else if let Some(i) = SIZES.iter().position(|&k| k == r.drafted) { learn(&mut self.copy[i], r.ms); }
+        else if let Some(i) = SIZES.iter().position(|&k| k == r.drafted) {
+            if std::mem::take(&mut self.stale) { (self.copy, self.forget) = ([None; SIZES.len()], (self.forget / 2.0).max(FORGET.1)); }
+            else { self.forget = FORGET.0; }
+            learn(&mut self.copy[i], r.ms);
+        }
+    }
+
+    fn forget(&mut self, depth: usize) {
+        for i in 0..SIZES.len() {
+            let guess = self.copy_guess(i, depth);
+            if let Some(ms) = self.copy[i].as_mut().filter(|ms| **ms > guess) { *ms += self.forget * (guess - *ms); }
+        }
+        self.stale = true;
     }
 }
 
@@ -152,16 +165,18 @@ struct Policy {
     /// Acceptance of MTP draft `i`, given that the ones before it were accepted.
     head: [Share; MAX_K],
     cold: u32,
-    refused: u32,
 }
 
 impl Policy {
     fn new() -> Self {
-        Self { costs: Costs::default(), copy: COPY_START, head: [Share::new(0.8, 2.0); MAX_K], cold: COLD, refused: 0 }
+        Self { costs: Costs { head: [None; MAX_K + 1], copy: [None; SIZES.len()], stale: false, forget: FORGET.0, ran: [[false; MAX_K + 1]; 2] }, copy: COPY_START, head: [Share::new(0.8, 2.0); MAX_K], cold: COLD }
     }
 
     /// Acceptance depends on the text, so each reply starts over. The costs belong to the machine and stay.
-    fn begin(&mut self) { (self.copy, self.head, self.cold) = (COPY_START, [Share::new(0.8, 2.0); MAX_K], COLD); }
+    fn begin(&mut self) {
+        (self.copy, self.head, self.cold) = (COPY_START, [Share::new(0.8, 2.0); MAX_K], COLD);
+        self.costs.forget = (self.costs.forget * 2.0).min(FORGET.0);
+    }
 
     /// Tokens to copy of `offered` whose context matched `matched` tokens, or 0 for the MTP step of `depth` drafts.
     fn choose(&mut self, offered: usize, matched: usize, depth: usize) -> usize {
@@ -176,13 +191,8 @@ impl Policy {
                 .filter(|&(_, rate)| rate > least).max_by(|a, b| a.1.total_cmp(&b.1)).map_or(0, |(k, _)| k)
         };
         let k = best(&|i| self.costs.copy(i, depth));
-        if k > 0 { self.refused = 0; return k; }
-        let guess = best(&|i| self.costs.copy_guess(i, depth));
-        if guess == 0 { return 0; }
-        self.refused += 1;
-        if self.refused < RETRY { return 0; }
-        self.refused = 0;
-        guess
+        if k == 0 && best(&|i| self.costs.copy_guess(i, depth)) > 0 { self.costs.forget(depth); }
+        k
     }
 
     /// `seen`: of the copy on offer, whether or not it was used, the tokens that can be checked against the reply now
