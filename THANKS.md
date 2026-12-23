@@ -10,6 +10,11 @@ own hardware, told us what broke, came back to test the fix, and often wrote the
 If you helped and your name is missing here, that is our mistake. Open an issue
 [there](https://github.com/RustingStudio/RustingStrata/issues) and we will add you.
 
+## Ideas in RustyStrata
+
+- [NeuralSplice](https://github.com/joshuaswarren/neuralsplice) by Joshua Warren (Apache-2.0): weighing each way to draft by
+  its expected tokens per measured millisecond. `--copy-drafts` is our own code built on that idea.
+
 ## Testing and reports
 
 - [runningman84](https://github.com/runningman84): tested multi-GPU on two AMD cards (issue [#1](https://github.com/RustingStudio/RustingStrata/issues/1)) and found that AMD

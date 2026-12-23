@@ -10,6 +10,7 @@ The quick start and the headline numbers are in the [README](../README.md).
 - [MODELS.md](MODELS.md): supported models and GGUF types, and the notes for each model.
 - [HOSTING.md](HOSTING.md): running a server for other people (keys, TLS, systemd, usage log).
 - [CALIBRATION.md](CALIBRATION.md): `rustystrata calibrate` and the file it writes.
+- [COPY_DRAFTS.md](COPY_DRAFTS.md): `--copy-drafts`, faster replies that repeat text of the chat, with measurements.
 - [VISION.md](VISION.md): image input.
 - [LORA.md](LORA.md): LoRA and abliteration adapters.
 - [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md): every GPU tried so far.

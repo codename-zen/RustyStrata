@@ -72,6 +72,9 @@ score = sqrt((prefill / baseline_prefill) · (decode / baseline_decode))
   settings with score 1.02.
 - If the baseline fails, calibrate warns and writes a file only when a point beats a neutral reference.
 
+`--copy-drafts` works on top of the calibrated `mtp` value and learns its own costs while the server runs, so there is
+nothing to calibrate for it.
+
 ## Speculative decoding: `calibrate spec`
 
 `calibrate spec` finds the best spec type and draft count for each task.

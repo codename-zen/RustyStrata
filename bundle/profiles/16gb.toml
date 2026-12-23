@@ -5,6 +5,7 @@ ctx = 262144
 kv = "q8"
 chunk = 2048
 mtp = 2
+copy_drafts = true  # off in the 8 GB profiles: not measured there
 cache_ram = 3072
 temp = 1.0
 top_p = 0.95
