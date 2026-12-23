@@ -193,7 +193,7 @@ enum Mixer {
         snap: Option<(Buf, Buf, Buf, Buf, Buf)>,
     },
     /// `kc`, `vc`: the KV cache per slot.
-    Attn { q: GpuTensor, k: GpuTensor, v: GpuTensor, qn: Option<GpuTensor>, kn: Option<GpuTensor>, gate: Option<GpuTensor>, o: GpuTensor, kc: Vec<Buf>, vc: Vec<Buf>, qsa: Option<Qsa>, sink: Option<GpuTensor> },
+    Attn { q: GpuTensor, k: GpuTensor, v: GpuTensor, qn: Option<GpuTensor>, kn: Option<GpuTensor>, gate: Option<GpuTensor>, o: GpuTensor, post: Option<GpuTensor>, kc: Vec<Buf>, vc: Vec<Buf>, qsa: Option<Qsa>, sink: Option<GpuTensor> },
 }
 
 /// QSA indexer of an attention layer (qwen4exp, see `Model::qsa`): projections and norms, the pooled keys (128 floats
@@ -224,7 +224,8 @@ struct Shared { gate_inp: Option<GpuTensor>, gate: GpuTensor, up: GpuTensor, dow
 struct LoraDown { mult: f32, rank: usize, nexp: usize, a: Buf, b: Buf }
 
 enum Ffn {
-    Dense { gate: GpuTensor, up: GpuTensor, down: GpuTensor },
+    /// `post`: the norm on the output (`ModelConfig::post_norm_eps`), as `Mixer::Attn`'s.
+    Dense { gate: GpuTensor, up: GpuTensor, down: GpuTensor, post: Option<GpuTensor> },
     Moe { router: GpuTensor, shared: Option<Shared>, bias: Option<GpuTensor> },
 }
 
@@ -1250,6 +1251,13 @@ impl<'a> GpuModel<'a> {
             lt_cache.borrow_mut().insert((p, s.to_string()), gt.clone());
             Ok(gt)
         };
+        // A Q or K tensor whose heads turn by adjacent pairs, with its rows (a norm's values) in the kernels' order.
+        let lt_rope = |il: usize, s: &str| -> anyhow::Result<GpuTensor> {
+            if !c.rope_adjacent { return lt(il, s); }
+            let t = m.w.layer(il, s)?;
+            arena.upload(&*gpu, &crate::weights::Tensor { data: &t.pairs_to_halves(c.head_dim)?, ..t })
+        };
+        let post_norm = |il: usize, s: &str| -> anyhow::Result<Option<GpuTensor>> { (c.post_norm_eps > 0.0).then(|| lt(il, s)).transpose() };
         let mhc_rows = chunk.min(ctx).max(TMAX);
         let mhc_cache = std::cell::RefCell::new(HashMap::<(usize, String), MhcRouter>::new());
         let mhc_load = |il: usize, prefix: &str| -> anyhow::Result<MhcRouter> {
@@ -1344,11 +1352,11 @@ impl<'a> GpuModel<'a> {
                 let cpu_reads = !head && !qsa_layer && !c.attn_sinks && !c.swa.get(il).copied().unwrap_or(false)
                     && !std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0");
                 Mixer::Attn {
-                    q: lt(il, "attn_q.weight")?, k: lt(il, "attn_k.weight")?, v: lt(il, "attn_v.weight")?,
-                    qn: if c.arch == "minicpm5_moe" { None } else { Some(lt(il, "attn_q_norm.weight")?) },
-                    kn: if c.arch == "minicpm5_moe" { None } else { Some(lt(il, "attn_k_norm.weight")?) },
-                    gate: if c.arch == "minicpm5_moe" { Some(lt(il, "attn_gate.weight")?) } else { None },
-                    o: lt(il, "attn_output.weight")?,
+                    q: lt_rope(il, "attn_q.weight")?, k: lt_rope(il, "attn_k.weight")?, v: lt(il, "attn_v.weight")?,
+                    qn: if c.arch == "minicpm5_moe" { None } else { Some(lt_rope(il, "attn_q_norm.weight")?) },
+                    kn: if c.arch == "minicpm5_moe" { None } else { Some(lt_rope(il, "attn_k_norm.weight")?) },
+                    gate: if c.attn_gate { Some(lt(il, "attn_gate.weight")?) } else { None },
+                    o: lt(il, "attn_output.weight")?, post: post_norm(il, "mixer_post_norm.weight")?,
                     sink: if c.attn_sinks { Some(lt(il, "attn_sinks.weight")?) } else { None },
                     kc: (0..ns).map(|_| if head { gpu.alloc(gpu.kv_words(kv0 * kv, c.head_dim) * 2) } else { kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv0 * kv, c.head_dim) * 2, cpu_reads) }).collect::<anyhow::Result<_>>()?,
                     vc: (0..ns).map(|_| if head { gpu.alloc(gpu.kv_words_v(kv0 * kv, c.head_dim) * 2) } else { kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv0 * kv, c.head_dim) * 2, cpu_reads) }).collect::<anyhow::Result<_>>()?,
@@ -1371,7 +1379,7 @@ impl<'a> GpuModel<'a> {
                 } else { None };
                 Ffn::Moe { router: lt(il, "ffn_gate_inp.weight")?, shared, bias: if c.arch == "minicpm5_moe" { Some(lt(il, "exp_probs_b.bias")?) } else { None } }
             } else {
-                Ffn::Dense { gate: lt(il, "ffn_gate.weight")?, up: lt(il, "ffn_up.weight")?, down: lt(il, "ffn_down.weight")? }
+                Ffn::Dense { gate: lt(il, "ffn_gate.weight")?, up: lt(il, "ffn_up.weight")?, down: lt(il, "ffn_down.weight")?, post: post_norm(il, "ffn_post_norm.weight")? }
             };
             let hc = if c.hc_n > 0 { Some([hc_read(&format!("blk.{il}.hc_attn_"))?, hc_read(&format!("blk.{il}.hc_ffn_"))?]) } else { None };
             let mk = c.mhc_layer_kinds.get(il).copied().unwrap_or(0);
@@ -1562,6 +1570,7 @@ impl<'a> GpuModel<'a> {
                         kn: Some(lt(il, "nextn.hnorm.weight")?),
                         gate: None,
                         o: lt(il, "attn_output.weight")?,
+                        post: None,
                         // The head's cache stays in VRAM: its verify rows decode on the GPU, and a host-backed head
                         // would run its whole cache on the CPU every step (see `mtp_forward`).
                         kc: (0..ns).map(|_| gpu.alloc(gpu.kv_words(ctx * eg_kv, ec.head_dim) * 2)).collect::<anyhow::Result<_>>()?,
@@ -1573,6 +1582,7 @@ impl<'a> GpuModel<'a> {
                         gate: lt(il, "ffn_gate.weight")?,
                         up: lt(il, "ffn_up.weight")?,
                         down: lt(il, "ffn_down.weight")?,
+                        post: None,
                     },
                 };
                 let attp_len = ec.n_head * ATT_SPLITS * (ec.head_dim + 2);
@@ -1655,6 +1665,7 @@ impl<'a> GpuModel<'a> {
             ("ffq", ff * 9 / 32), ("shq", c.n_ff_shexp * 9 / 32), ("attq", att_dim * 9 / 32),
             ("oq", c.ssm_d_inner * 9 / 32),
         ];
+        if c.attn_gate { sizes.push(("ag", att_dim)); }
         if qsa_on { sizes.extend([("ik", QSA_D), ("iq", QSA_H * QSA_D), ("iqn", QSA_H * QSA_D)]); }
         if c.hc_n > 0 {
             let d = c.hc_n * c.n_embd;
@@ -1864,7 +1875,7 @@ impl<'a> GpuModel<'a> {
                 && c.rope_layer.get(range.start + il).copied().unwrap_or(true));
         let bt = match &pf {
             // MiniCPM5 interleaves independent slots without a shared row forward for prefill or decode.
-            Some(p) if ns > STEP_ROWS && plain && gpu.kv_rows() && c.arch != "minicpm5_moe" => {
+            Some(p) if ns > STEP_ROWS && plain && gpu.kv_rows() && !c.attn_gate => {
                 // ponytail: 128 rows a forward, the size of the CUDA argmax scratch; split the argmax to go past it.
                 let cap = ns.min(pf_rows).min(128);
                 let rows = pf_rows;
@@ -2377,8 +2388,8 @@ impl<'a> GpuModel<'a> {
 
     pub fn is_moe(&self) -> bool { self.m.cfg.is_moe() }
 
-    /// MiniCPM5's attention path currently steps each slot separately instead of batching rows.
-    pub fn serial_decode_only(&self) -> bool { self.m.cfg.arch == "minicpm5_moe" }
+    /// The attention paths with a separate gate step each slot separately instead of batching rows.
+    pub fn serial_decode_only(&self) -> bool { self.m.cfg.attn_gate }
 
 
 
@@ -3964,10 +3975,17 @@ impl<'a> GpuModel<'a> {
             g.rms_norm(df.x.addr(), ne, df.hidden_norm.ptr, df.th.addr(), ne, ne, nt, df.cfg.eps)?;
         }
         if out_gemm {
-            g.gemm_dense(out_w, nt, p("h"), ne, self.logits.addr(), c.n_vocab, 0)
+            g.gemm_dense(out_w, nt, p("h"), ne, self.logits.addr(), c.n_vocab, 0)?;
         } else {
-            g.gemvq(out_w, p(if dense.is_some() { "hr" } else { "h" }), ne, p("hq"), self.logits.addr(), c.n_vocab, nt)
+            g.gemvq(out_w, p(if dense.is_some() { "hr" } else { "h" }), ne, p("hq"), self.logits.addr(), c.n_vocab, nt)?;
         }
+        self.softcap(nt)
+    }
+
+    /// The cap on the `nt` rows of logits, where the model has one.
+    fn softcap(&self, nt: usize) -> anyhow::Result<()> {
+        let c = &self.m.cfg;
+        if c.logit_softcap > 0.0 { self.gpu.softcap(self.logits.addr(), nt * c.n_vocab, c.logit_softcap) } else { Ok(()) }
     }
 
     fn hc_at(&self) -> HcAt {
@@ -4350,8 +4368,8 @@ impl<'a> GpuModel<'a> {
             let df = self.tail().dflash.as_ref().unwrap();
             (df.cfg.mask_token_id, df.cfg.input_embedding_scale, df.cfg.output_multiplier)
         };
-        let t_emb = self.m.embed(t);
-        let mask_emb = self.m.embed(mask_id);
+        let raw = |t: u32| { let mut e = vec![0f32; self.m.cfg.n_embd]; self.m.embed_raw(t, &mut e); e };
+        let (t_emb, mask_emb) = (raw(t), raw(mask_id));
         let mut x_host = Vec::with_capacity(b_len * t_emb.len());
         if (emb_scale - 1.0).abs() < 1e-6 {
             x_host.extend_from_slice(&t_emb);
@@ -4404,7 +4422,7 @@ impl<'a> GpuModel<'a> {
                     let anchor = ((k_eff * pass) / refine_steps).clamp(1, k_eff - 1);
                     for i in 0..anchor {
                         let tok_i = short_ids.map_or(am_pass[i] as u32, |ids| ids[am_pass[i] as usize]);
-                        let emb_i = self.m.embed(tok_i);
+                        let emb_i = raw(tok_i);
                         let dst = &mut x_host[(i + 1) * ne_df..(i + 2) * ne_df];
                         if (emb_scale - 1.0).abs() < 1e-6 {
                             dst.copy_from_slice(&emb_i);
@@ -5126,7 +5144,7 @@ impl<'a> GpuModel<'a> {
                 g.add(x, hid, nt * ne)?;
             }
             let Mixer::Attn { q, k, v, o, kc, vc, .. } = &h.layer.mixer else { unreachable!() };
-            let Ffn::Dense { gate, up, down } = &h.layer.ffn else { unreachable!() };
+            let Ffn::Dense { gate, up, down, .. } = &h.layer.ffn else { unreachable!() };
             g.batch(&mut || {
                 self.mv(q, eh, 2 * ne, eg.q.addr(), nh * hd, nt)?;
                 self.mv(k, eh, 2 * ne, eg.k.addr(), kv, nt)?;
@@ -5383,17 +5401,25 @@ impl<'a> GpuModel<'a> {
                     g.sigmoid_mul(p("att"), p("q"), nt * nh * hd)?;
                     mv(o, "att", nh * hd, "mix", ne)?;
                 }
-                Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, .. } => {
+                Mixer::Attn { q, k, v, qn, kn, gate, o, post, kc, vc, qsa, .. } => {
+                    ensure!(gate.is_none() || self.rows.is_empty(), "a model with an attention gate decodes one slot at a time");
                     let (qn, kn) = (qn.as_ref().context("missing Q normalization")?, kn.as_ref().context("missing K normalization")?);
                     let qs = if c.q_gate { 2 * hd } else { hd };
                     if mixer_gemm {
                         g.gemm_dense(q, nt, p("h"), ne, p("qg"), nh * qs, 0)?;
                         g.batch(&mut || {
                             g.gemm_dense(k, nt, p("h"), ne, p("kraw"), kv, crate::backend::SAME_X)?;
-                            g.gemm_dense(v, nt, p("h"), ne, p("v"), kv, crate::backend::SAME_X)
+                            g.gemm_dense(v, nt, p("h"), ne, p("v"), kv, crate::backend::SAME_X)?;
+                            if let Some(gate) = gate { g.gemm_dense(gate, nt, p("h"), ne, p("ag"), nh * hd, crate::backend::SAME_X)?; }
+                            Ok(())
                         })?;
                     } else {
-                        g.batch(&mut || { mv2(q, k, "qg", "kraw")?; mv(v, "h", ne, "v", kv) })?;
+                        g.batch(&mut || {
+                            mv2(q, k, "qg", "kraw")?;
+                            mv(v, "h", ne, "v", kv)?;
+                            if let Some(gate) = gate { mv(gate, "h", ne, "ag", nh * hd)?; }
+                            Ok(())
+                        })?;
                     }
                     if !self.rows.is_empty() {
                         // One token per slot (`step_rows`): each row reads and extends its own slot's KV.
@@ -5497,7 +5523,8 @@ impl<'a> GpuModel<'a> {
                     let host = sel == 0 && sink_addr == 0 && win == 0 && il < c.n_layer && crate::host_attn::on_host(il)
                         && g.attn_host(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), nt)?;
                     let aq = if host { 0 } else { g.attn_decode_q(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
-                                             1.0 / (hd as f32).sqrt(), gq, nt, if out_gemm || dense.is_some() { 0 } else { p("attq") }, sel, sst, sink_addr, win)? };
+                                             1.0 / (hd as f32).sqrt(), gq, nt, if out_gemm || dense.is_some() || gate.is_some() { 0 } else { p("attq") }, sel, sst, sink_addr, win)? };
+                    let aq = if gate.is_some() { g.sigmoid_mul_q(p("att"), p("ag"), nh * hd, nt, if out_gemm { 0 } else { p("attq") })? } else { aq };
                     if out_gemm {
                         g.gemm_dense(o, nt, p("att"), nh * hd, p("mix"), ne, 0)?;
                     } else if aq != 0 {
@@ -5505,6 +5532,7 @@ impl<'a> GpuModel<'a> {
                     } else {
                         mv(o, rot("att", nh * hd, 0)?, nh * hd, "mix", ne)?;
                     }
+                    if let Some(n) = post { g.rms_norm(p("mix"), ne, n.ptr, p("mix"), ne, ne, nt, c.post_norm_eps)?; }
                     }
                 }
             }
@@ -5535,7 +5563,7 @@ impl<'a> GpuModel<'a> {
         }
         {
             match &l.ffn {
-                Ffn::Dense { gate, up, down } => {
+                Ffn::Dense { gate, up, down, post } => {
                     debug_assert!(!resume);
                     if vg && ne % 64 == 0 && down.cols % 64 == 0 {
                         g.gemm_dense(gate, nt, p("h"), ne, p("ge"), down.cols, 0)?;
@@ -5551,6 +5579,7 @@ impl<'a> GpuModel<'a> {
                             g.gemvq(down, p("ge"), down.cols, q, p("ye"), ne, nt)?;
                         }
                     }
+                    if let Some(n) = post { g.rms_norm(p("ye"), ne, n.ptr, p("ye"), ne, ne, nt, c.post_norm_eps)?; }
                     if let Some((mk, _, mhc_f)) = &l.mhc {
                         let leave_bit = if mk & 2 != 0 { 0x200 } else { 0 };
                         let code_f = 0x100 | leave_bit | c.mhc_streams | (mhc_f.out_dim << 16);

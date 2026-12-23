@@ -1323,12 +1323,6 @@ impl Engine {
             }
             return;
         }
-        // Muse Glimmer drafts with its bundled DFlash2 file (`--draft-model`); it has no MTP head or n-grams.
-        if arch == rustystrata::muse_glimmer::ARCH {
-            if mtp { say!("warning: '{arch}' models have no MTP drafts: --mtp and --mtp-model are ignored"); }
-            if self.spec_type != "none" { say!("warning: '{arch}' models do not support --spec-type: ignored"); }
-            return;
-        }
         // Inkling 2 drafts with a DSpark file (`--draft-model`) and with n-grams (`--spec-type`); it has no MTP head.
         if rustystrata::inkling2::is_arch(arch) {
             if mtp { say!("warning: '{arch}' models have no MTP drafts: --mtp and --mtp-model are ignored"); }
@@ -2942,7 +2936,6 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             if arch == rustystrata::gigachat4::ARCH { score_tokenwise!(rustystrata::gigachat4::chat, rustystrata::gigachat4::forward::GigaChat4Model) }
             if arch == rustystrata::nemochonk::ARCH { score_tokenwise!(rustystrata::nemochonk::chat, rustystrata::nemochonk::forward::NemoModel) }
             if rustystrata::inkling2::is_arch(arch) { score_tokenwise!(rustystrata::inkling2::chat, rustystrata::inkling2::forward::Inkling2Model) }
-            if arch == rustystrata::muse_glimmer::ARCH { score_tokenwise!(rustystrata::muse_glimmer, rustystrata::muse_glimmer::forward::MuseModel) }
             let aux_g = open_mtp_gguf(engine.aux_model_path())?;
             let m = engine.load_text_model(&g, aux_g.as_ref())?;
             if let Some(&t) = prompt.iter().chain(&cont).find(|&&t| t as usize >= m.vocab()) {
@@ -2982,17 +2975,6 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let mmproj = mmproj.as_deref().context("--image needs --mmproj")?;
                 let input = load_images(mmproj, &image)?;
                 return rustystrata::gemma4::generate_image(&g, &prompt, &input.grids, &input.embeddings, n);
-            }
-            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rustystrata::muse_glimmer::ARCH) {
-                anyhow::ensure!(video.is_none(), "--video is not supported for muse-glimmer");
-                let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
-                let input = if image.is_empty() { None } else {
-                    let mmproj = engine.mmproj_for(&model);
-                    let mmproj = mmproj.as_deref().context("--image needs --mmproj")?;
-                    Some(load_images(mmproj, &image)?)
-                };
-                let _live = term::Live::start();
-                return rustystrata::muse_glimmer::generate(&g, &prompt, n, input.as_ref().map(|i| (&i.grids[..], &i.embeddings[..])), engine.draft_model.as_deref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("glm5-next") {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for glm5-next");
@@ -3126,8 +3108,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let n_chunk = (ids.len() / n).min(chunks.unwrap_or(usize::MAX));
             anyhow::ensure!(n >= 4 && n_chunk > 0, "{} tokens: need at least one chunk of --ctx-len {n} (>= 4)", ids.len());
             engine.ctx = engine.ctx.max(n);
-            // Inkling 2 and Muse Glimmer run their own forwards (`Model` does not load those architectures); they
-            // score the same way, so `--kld-base` compares them with another build the same as it compares
+            // Inkling 2 runs its own forward (`Model` does not load that architecture); it
+            // scores the same way, so `--kld-base` compares them with another build the same as it compares
             // llama.cpp with the others.
             let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
             let mut ink = if rustystrata::inkling2::is_arch(arch) {
@@ -3138,23 +3120,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             } else {
                 None
             };
-            let mut muse = if arch == rustystrata::muse_glimmer::ARCH {
-                rustystrata::muse_glimmer::gpu_defaults();
-                engine.ds_env()?;
-                engine.own_reserve(&g);
-                let mut mu = rustystrata::muse_glimmer::forward::MuseModel::new(&g)?;
-                mu.cfg.n_ctx = mu.cfg.n_ctx.max(n);
-                Some(mu)
-            } else {
-                None
-            };
-            let aux_g = if ink.is_none() && muse.is_none() { open_mtp_gguf(engine.aux_model_path())? } else { None };
-            let m = if ink.is_none() && muse.is_none() { Some(engine.load_text_model(&g, aux_g.as_ref())?) } else { None };
+            let aux_g = if ink.is_none() { open_mtp_gguf(engine.aux_model_path())? } else { None };
+            let m = if ink.is_none() { Some(engine.load_text_model(&g, aux_g.as_ref())?) } else { None };
             let mut r = match &m { Some(m) => Some(engine.text_runner(m, &model)?), None => None };
-            let nv = match (&ink, &muse, &m) {
-                (Some(im), _, _) => im.cfg.n_vocab,
-                (_, Some(mu), _) => mu.cfg.n_vocab,
-                (_, _, Some(m)) => m.vocab(),
+            let nv = match (&ink, &m) {
+                (Some(im), _) => im.cfg.n_vocab,
+                (_, Some(m)) => m.vocab(),
                 _ => unreachable!(),
             };
             let mut out = kld_base.map(|p| std::fs::File::create(p).map(std::io::BufWriter::new)).transpose()?;
@@ -3166,18 +3137,16 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let (mut nll, mut count, mut row) = (0f64, 0usize, Vec::new());
             let first = n / 2;
             for c in ids.chunks_exact(n).take(n_chunk) {
-                let mut logits = match (&mut ink, &mut muse, &mut r) {
-                    (Some(im), _, _) => { im.reset(); im.prefill(&c[..=first]) }
-                    (_, Some(mu), _) => { mu.reset(); mu.prefill(&c[..=first]) }
-                    (_, _, Some(run)) => { run.reset()?; run.prefill(&c[..=first])? }
+                let mut logits = match (&mut ink, &mut r) {
+                    (Some(im), _) => { im.reset(); im.prefill(&c[..=first]) }
+                    (_, Some(run)) => { run.reset()?; run.prefill(&c[..=first])? }
                     _ => unreachable!(),
                 };
                 for i in first..n - 1 {
                     if i > first {
-                        logits = match (&mut ink, &mut muse, &mut r) {
-                            (Some(im), _, _) => im.step(c[i]),
-                            (_, Some(mu), _) => mu.step(c[i]),
-                            (_, _, Some(run)) => run.step(c[i])?,
+                        logits = match (&mut ink, &mut r) {
+                            (Some(im), _) => im.step(c[i]),
+                            (_, Some(run)) => run.step(c[i])?,
                             _ => unreachable!(),
                         };
                     }
@@ -3205,7 +3174,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let needed = pp.iter().max().unwrap().checked_add(tg).context("benchmark context overflow")?;
             engine.ctx = engine.ctx.max(needed);
             if let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) {
-                if arch == "deepseek41" || arch == "glm5-next" || arch == "gemma4" || arch == rustystrata::hy4::ARCH || arch == rustystrata::kolibri::ARCH || arch == rustystrata::gigachat4::ARCH || arch == rustystrata::raon::ARCH || arch == rustystrata::nemochonk::ARCH || arch == rustystrata::muse_glimmer::ARCH || rustystrata::inkling2::is_arch(arch) {
+                if arch == "deepseek41" || arch == "glm5-next" || arch == "gemma4" || arch == rustystrata::hy4::ARCH || arch == rustystrata::kolibri::ARCH || arch == rustystrata::gigachat4::ARCH || arch == rustystrata::raon::ARCH || arch == rustystrata::nemochonk::ARCH || rustystrata::inkling2::is_arch(arch) {
                     engine.ds_env()?;
                     // A --ctx below the test grows to fit it, as on the main engine.
                     if rustystrata::CTX.load(std::sync::atomic::Ordering::Relaxed) != 0 { rustystrata::CTX.store(engine.ctx, std::sync::atomic::Ordering::Relaxed); }
@@ -3225,8 +3194,6 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         bench_nemochonk(&g, &model, &pp, tg, reps, json_out, &mut engine)
                     } else if arch == rustystrata::raon::ARCH {
                         bench_raon(&g, &model, &pp, tg, reps, json_out, &mut engine)
-                    } else if arch == rustystrata::muse_glimmer::ARCH {
-                        bench_muse(&g, &model, &pp, tg, reps, json_out, &mut engine)
                     } else if rustystrata::inkling2::is_arch(arch) {
                         bench_inkling2(&g, &model, &pp, tg, reps, json_out, &mut engine)
                     } else {
@@ -3406,11 +3373,6 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 println!("check: raon1 ok: {} layers, {} experts ({} used), {} tensors, every tensor of the forward is present", m.cfg.n_layer, m.cfg.n_expert, m.cfg.n_used, g.tensors.len());
                 return Ok(());
             }
-            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rustystrata::muse_glimmer::ARCH) {
-                let m = rustystrata::muse_glimmer::forward::MuseModel::new(&g)?;
-                println!("check: muse-glimmer ok: {} layers, {} heads ({} kv), hidden {}, {} tensors, every tensor of the forward is present", m.cfg.n_layer, m.cfg.n_head, m.cfg.n_head_kv, m.cfg.n_embd, g.tensors.len());
-                return Ok(());
-            }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("deepseek41") {
                 let c = rustystrata::deepseek::DsConfig::from_gguf(&g)?;
                 c.validate(&g)?;
@@ -3497,16 +3459,6 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     Some(i) => rustystrata::gemma4::chat(&g, system, n, think, Some((&i.grids, &i.embeddings))),
                     None => rustystrata::gemma4::chat(&g, system, n, think, None),
                 };
-            }
-            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rustystrata::muse_glimmer::ARCH) {
-                anyhow::ensure!(video.is_none(), "--video is not supported for muse-glimmer");
-                let input = if image.is_empty() { None } else {
-                    let mmproj = engine.mmproj_for(&model);
-                    let mmproj = mmproj.as_deref().context("--image needs --mmproj")?;
-                    Some(load_images(mmproj, &image)?)
-                };
-                let _live = term::Live::start();
-                return rustystrata::muse_glimmer::chat(&g, system, n, think, input.as_ref().map(|i| (&i.grids[..], &i.embeddings[..])), engine.draft_model.as_deref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("glm5-next") {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for glm5-next");
@@ -4343,7 +4295,6 @@ bench_tokenwise!(bench_gigachat4, rustystrata::gigachat4::forward::GigaChat4Mode
     k
 }, rustystrata::gigachat4::MTP.load(std::sync::atomic::Ordering::Relaxed) as usize);
 bench_tokenwise!(bench_raon, rustystrata::raon::forward::RaonModel);
-bench_tokenwise!(bench_muse, rustystrata::muse_glimmer::forward::MuseModel);
 
 /// `strata bench` for Gemma 4, with the `gpu_defaults` of its generate and chat paths.
 fn bench_gemma4(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out: Option<PathBuf>, engine: &mut Engine) -> anyhow::Result<()> {
@@ -4855,7 +4806,7 @@ fn own_chunk_with(arch: &str, var: impl Fn(&str) -> Option<usize>) -> usize {
     if let Some(n) = var(key) { return n; }
     // The default each own forward reads when the variable is unset (`forward.rs` of the architecture). Inkling 2's
     // GPU chunk is `device::pf_tokens()` (2048 on one device, 512 on two); its reserve is 0 here either way.
-    if arch == "gemma4" || arch == rustystrata::raon::ARCH || arch == rustystrata::nemochonk::ARCH || arch == rustystrata::muse_glimmer::ARCH { 256 }
+    if arch == "gemma4" || arch == rustystrata::raon::ARCH || arch == rustystrata::nemochonk::ARCH { 256 }
     else if arch == "glm5-next" || arch == "deepseek41" { 512 }
     else if rustystrata::inkling2::is_arch(arch) { 2048 }
     else { 1024 }  // Hy4, Kolibri, GigaChat 4
@@ -4864,7 +4815,7 @@ fn own_chunk_with(arch: &str, var: impl Fn(&str) -> Option<usize>) -> usize {
 /// The chunk a user gets without a calibration file. `None`: the engine prefills one token at a time and reads no
 /// chunk at all, so there is no chunk to search and none to write.
 fn arch_default_chunk(arch: &str) -> Option<usize> {
-    if arch == "gemma4" || arch == rustystrata::nemochonk::ARCH || arch == rustystrata::muse_glimmer::ARCH { Some(256) }
+    if arch == "gemma4" || arch == rustystrata::nemochonk::ARCH { Some(256) }
     else if arch == "glm5-next" { Some(512) }
     else if arch == rustystrata::hy4::ARCH || arch == rustystrata::kolibri::ARCH || arch == rustystrata::gigachat4::ARCH { Some(1024) }
     else if rustystrata::inkling2::is_arch(arch) { Some(256) }  // its GPU prefill clamps to 256
@@ -6482,7 +6433,6 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
             rustystrata::gigachat4::ARCH => rustystrata::gigachat4::chat::serve(&g, &tok, &name)?,
             rustystrata::raon::ARCH => rustystrata::raon::chat::serve(&g, &tok, &name)?,
             rustystrata::nemochonk::ARCH => rustystrata::nemochonk::chat::serve(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default)?,
-            rustystrata::muse_glimmer::ARCH => rustystrata::muse_glimmer::serve(&g, &tok, &name, mmproj, engine.draft_model.clone(), engine.think_default)?,
             _ => rustystrata::inkling2::chat::serve(&g, &tok, &name, rustystrata::inkling2::chat::Inkling2Opts {
                 max_ctx: 0, sampler: engine.sampler(), seed: engine.seed, thinking_budget: engine.thinking_budget, think_default: engine.think_default,
                 mmproj, draft_model: engine.draft_model.clone(), ngram_cfg: engine.ngram_config()? })?,
@@ -6959,20 +6909,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         ("POST", "/v1/messages/count_tokens") => {
             let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
             // An image the server cannot use (no projector, a URL that is not an image) gets a 400 like a malformed body.
-            let muse = matches!(l.r, Runner::Own(_)) && rustystrata::gguf::Gguf::arch(&l.target.path).as_deref() == Some(rustystrata::muse_glimmer::ARCH);
-            if !muse && anthropic_refused(&mut w, &l.r) { return Ok(()); }
+            if anthropic_refused(&mut w, &l.r) { return Ok(()); }
             let n = serve::messages_body(&body).and_then(|b| serve::chat_request(&b)).and_then(|mut req| {
                 req.default_effort(e.reasoning_effort.as_deref());
-                if muse {
-                    let effort = rustystrata::muse_glimmer::effort_for(Some(req.think.unwrap_or(e.think_default)), req.reasoning_effort.as_deref());
-                    let prompt = rustystrata::muse_glimmer::render(&req.messages, &req.tools, effort);
-                    let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
-                    if images.is_empty() { return rustystrata::muse_glimmer::count_prompt_tokens(l.tok, &prompt, &[]); }
-                    let mmproj = e.mmproj_for(&l.target.path);
-                    let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
-                    let grids = media_grids(mmproj, &images, false)?.grids;
-                    return rustystrata::muse_glimmer::count_prompt_tokens(l.tok, &prompt, &grids);
-                }
                 let (tpl, think) = l.tpl.with_effort(req.reasoning_effort.as_deref(), req.think);
                 let (_, prompt) = tpl.generation_prompt(l.jinja, &req.messages, &req.tools, think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking))?;
                 let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();

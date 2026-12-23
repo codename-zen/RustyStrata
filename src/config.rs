@@ -82,6 +82,9 @@ fn arch(name: &str) -> Option<Arch> {
         "qwen3next" => Arch { hybrid: true, q_gate: true, k_interleave: true, aliases: &[] },
         // Recursive Flint: Qwen-style attention with sliding windows, per-head QK norms and attention sinks.
         "flint" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
+        // Muse Glimmer 1.5: dense, sliding windows, QK norms, a separate attention gate and a norm after each branch.
+        // `Weights` gives its norms their canonical names, since `post_attention_norm` means something else here.
+        crate::muse_glimmer::ARCH => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: &[] },
         "qwen3" | "qwen3moe" | "minicpm5_moe" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
         _ => return None,
     })
@@ -337,6 +340,16 @@ pub struct ModelConfig {
     pub rope_layer: Vec<bool>,
     /// Per-head learned attention sinks (`blk.N.attn_sinks.weight`).
     pub attn_sinks: bool,
+    /// The attention output is multiplied by the sigmoid of its own matrix (`blk.N.attn_gate.weight`).
+    pub attn_gate: bool,
+    /// RoPE turns the pairs (2i, 2i + 1) of a head (llama.cpp's NORM type), not (i, i + n_rot / 2).
+    pub rope_adjacent: bool,
+    /// Epsilon of the norms on the mixer and FFN outputs (`mixer_post_norm`, `ffn_post_norm`); 0 without them.
+    pub post_norm_eps: f32,
+    /// The input embeddings go through a weightless RMS norm.
+    pub embd_norm: bool,
+    /// Logits become `cap * tanh(logit / cap)` (0 = off).
+    pub logit_softcap: f32,
     /// DeltaNet sizes, 0 without DeltaNet layers.
     pub ssm_d_inner: usize,
     pub ssm_d_state: usize,
@@ -369,7 +382,7 @@ pub struct ModelConfig {
 }
 
 /// Architectures with their own forward and server outside `ModelConfig` (`src/main.rs` dispatches on them).
-pub const OWN_ARCHS: [&str; 11] = ["gemma4", "glm5-next", "deepseek41", crate::hy4::ARCH, crate::kolibri::ARCH, crate::gigachat4::ARCH, crate::inkling2::ARCH, crate::inkling2::ARCH_RUNS, crate::raon::ARCH, crate::nemochonk::ARCH, crate::muse_glimmer::ARCH];
+pub const OWN_ARCHS: [&str; 10] = ["gemma4", "glm5-next", "deepseek41", crate::hy4::ARCH, crate::kolibri::ARCH, crate::gigachat4::ARCH, crate::inkling2::ARCH, crate::inkling2::ARCH_RUNS, crate::raon::ARCH, crate::nemochonk::ARCH];
 
 /// Whether `serve` / `chat` / `generate` can load a model with this `general.architecture`.
 pub fn is_supported_arch(name: &str) -> bool {
@@ -381,7 +394,7 @@ impl ModelConfig {
         let arch = g.get("general.architecture")?.as_str().context("general.architecture")?.to_string();
         let Some(a) = self::arch(&arch) else {
             ensure!(!OWN_ARCHS.contains(&arch.as_str()), "'{arch}' models run with chat, generate, bench and serve only");
-            bail!("unsupported architecture '{arch}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, sensenova_loop, minicpm5_moe)")
+            bail!("unsupported architecture '{arch}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, sensenova_loop, minicpm5_moe, muse-glimmer)")
         };
         let opt = |k: &str| g.meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let req = |k: &str| -> anyhow::Result<usize> {
@@ -490,8 +503,11 @@ impl ModelConfig {
                 il
             }
         }).collect();
-        let swa = flags("attention.sliding_window_pattern")?.unwrap_or_else(|| vec![false; n_layer]);
-        let rope_layer = flags("attention.rope_pattern")?.unwrap_or_else(|| vec![true; n_layer]);
+        let muse = arch == crate::muse_glimmer::ARCH;
+        if muse { crate::muse_glimmer::check_shapes(g, n_layer)?; }
+        let swa = flags("attention.sliding_window_pattern")?.unwrap_or_else(|| (0..n_layer).map(|il| muse && il % 4 != 3).collect());
+        // Only Muse's sliding-window layers turn their heads by position.
+        let rope_layer = flags("attention.rope_pattern")?.unwrap_or_else(|| if muse { swa.clone() } else { vec![true; n_layer] });
         let n_swa = opt("attention.sliding_window");
         anyhow::ensure!(!swa.contains(&true) || n_swa > 0, "sliding-window layers without attention.sliding_window");
         let emb = g.tensors.get("token_embd.weight").context("missing tensor token_embd.weight")?;
@@ -525,6 +541,11 @@ impl ModelConfig {
             swa,
             rope_layer,
             attn_sinks: g.tensors.contains_key("blk.0.attn_sinks.weight"),
+            attn_gate: muse || arch == "minicpm5_moe",
+            rope_adjacent: muse,
+            post_norm_eps: if muse { 1e-8 } else { 0.0 },
+            embd_norm: muse,
+            logit_softcap: if muse { f("final_logit_softcapping").unwrap_or(0.0) } else { 0.0 },
             ssm_d_inner: ssm("ssm.inner_size")?,
             ssm_d_state: ssm("ssm.state_size")?,
             ssm_n_group: ssm("ssm.group_count")?,

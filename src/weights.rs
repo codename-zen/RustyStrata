@@ -35,6 +35,23 @@ impl<'a> Tensor<'a> {
         }
     }
 
+    /// The bytes of a Q or K projection (or, one row, of their norm) with each head's outputs reordered from the pairs
+    /// (2i, 2i + 1) RoPE turns in some models to the (i, i + hd / 2) the GPU kernels turn. Attention only sees dot
+    /// products of the two, which the same reordering of both keeps.
+    pub fn pairs_to_halves(&self, hd: usize) -> anyhow::Result<Vec<u8>> {
+        // Whole rows of a matrix, or the values of a norm.
+        let (n, unit) = if self.rows > 1 { (self.rows, self.row_bytes()) } else { (self.cols, 4) };
+        anyhow::ensure!(n % hd == 0 && self.data.len() == n * unit && (self.rows > 1 || self.ty == GgmlType::F32),
+            "a {} {}x{} tensor has no heads of {hd} to reorder", self.ty.name(), self.rows, self.cols);
+        let mut out = Vec::with_capacity(self.data.len());
+        for r in 0..n {
+            let (head, i) = (r / hd * hd, r % hd);
+            let from = head + if i < hd / 2 { 2 * i } else { 2 * i - hd + 1 };
+            out.extend_from_slice(&self.data[from * unit..(from + 1) * unit]);
+        }
+        Ok(out)
+    }
+
     /// Borrow the native F32 values when the mapped tensor needs no conversion.
     pub(crate) fn as_f32(&self) -> Option<&'a [f32]> {
         if self.ty != GgmlType::F32 || self.scale != 1.0 || !cfg!(target_endian = "little") { return None; }
@@ -153,7 +170,7 @@ pub struct Weights<'a> {
     /// leaking the F32 copy; `built` is cleared before `baked` so no tensor outlives its bytes.
     baked: HashMap<String, Box<[u8]>>,
     pub lora_baked: std::collections::HashSet<String>,
-    /// Heap storage of the PTQ1_0 tensors `repack_ptq1_0` put in `built`. Declared after `built`, so it is dropped
+    /// Heap storage of tensors the loader rewrote and put in `built` (`repack_ptq1_0`, Muse's scaled output norm). Declared after `built`, so it is dropped
     /// after the tensors that point into it, and `clear_baked` does not touch it.
     repacked: Vec<Box<[u8]>>,
 }
@@ -230,6 +247,23 @@ impl<'a> Weights<'a> {
                 w.built.insert(format!("blk.{il}.hc_{m}_down.weight"), Tensor { rows: c.hc_rank, data: &di.data[..split_at], ..di });
                 w.built.insert(format!("blk.{il}.hc_{m}_inject.weight"), Tensor { rows: c.hc_n, data: &di.data[split_at..], ..di });
             }
+        }
+        if c.arch == crate::muse_glimmer::ARCH {
+            // The canonical `post_attention_norm` is the norm before the FFN; this file gives that name to the one after attention.
+            for il in 0..c.n_layer {
+                let after = w.layer(il, "post_attention_norm.weight")?;
+                for (name, t) in [("mixer_post_norm", after), ("ffn_post_norm", w.layer(il, "post_ffw_norm.weight")?), ("post_attention_norm", w.layer(il, "ffn_norm.weight")?)] {
+                    w.built.insert(format!("blk.{il}.{name}.weight"), t);
+                }
+            }
+            // The logit scale goes into the last norm's weights: the head is linear.
+            let scale = g.meta.get("muse-glimmer.logit_scale").and_then(|v| v.as_f32()).unwrap_or(1.0);
+            let norm = w.get("output_norm.weight")?;
+            let bytes: Box<[u8]> = norm.to_f32().iter().flat_map(|v| (v * scale).to_le_bytes()).collect();
+            // SAFETY: `repacked` keeps the bytes until `self` drops, after `built`.
+            let data: &'a [u8] = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
+            w.built.insert("output_norm.weight".into(), Tensor { ty: GgmlType::F32, data, scale: 1.0, ..norm });
+            w.repacked.push(bytes);
         }
         // Standalone llama.cpp DFlash / DFlash2 GGUF (`general.architecture = "dflash"` with unprefixed tensors).
         if let Some(ag) = aux_g.filter(|ag| {

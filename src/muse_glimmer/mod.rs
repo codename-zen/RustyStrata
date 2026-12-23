@@ -2,15 +2,9 @@
 //! QK-norm, NORM RoPE on the local layers only, post-norms, logit scaling and tanh softcap.
 //! Separate CPU/CUDA-matvec forward (mirrors llama.cpp `muse-glimmer.cpp`), ViT-G/14 perception encoder for images
 //! (`muse-glimmer-1.5` projector) and the bundled DFlash2 drafter (`--draft-model`).
-pub mod dflash;
-pub mod forward;
-
 use crate::chat::{Json, Msg, IMAGE_MARK};
 use crate::gguf::Gguf;
-use crate::tokenizer::Tokenizer;
 use anyhow::{Context, Result, bail, ensure};
-use std::io::{BufRead, Write};
-use std::path::Path;
 
 pub const ARCH: &str = "muse-glimmer";
 
@@ -23,7 +17,32 @@ const IMAGE_START: &str = "<|image_start|>";
 const IMAGE_END: &str = "<|image_end|>";
 const PATCH: &str = "<|patch|>";
 
-pub use crate::deepseek::chat::gpu_defaults;
+/// Refuse a conversion whose tensors do not have the shapes the metadata gives, before any weight is loaded.
+pub fn check_shapes(g: &Gguf, n_layer: usize) -> Result<()> {
+    let u = |k: &str| -> Result<u64> { g.get(&format!("{ARCH}.{k}"))?.as_u64().with_context(|| k.to_string()) };
+    let (n, f, d) = (u("embedding_length")?, u("feed_forward_length")?, u("attention.key_length")?);
+    let (nh, nkv) = (u("attention.head_count")?, u("attention.head_count_kv")?);
+    ensure!(nh > 0 && nkv > 0 && nh % nkv == 0 && d > 0 && d % 2 == 0, "bad attention shape: {nh}/{nkv} heads of {d}");
+    ensure!(u("attention.value_length")? == d, "key and value head widths differ");
+    let check = |name: &str, dims: &[u64]| -> Result<()> {
+        let t = g.tensors.get(name).with_context(|| format!("missing tensor {name}"))?;
+        ensure!(t.dims.strip_prefix(dims).is_some_and(|tail| tail.iter().all(|&d| d == 1)), "{name}: expected {dims:?}, got {:?}", t.dims);
+        Ok(())
+    };
+    let v = *g.tensors.get("token_embd.weight").and_then(|t| t.dims.get(1)).context("expected a token_embd.weight matrix")?;
+    check("token_embd.weight", &[n, v])?;
+    check("output.weight", &[n, v])?;
+    check("output_norm.weight", &[n])?;
+    for i in 0..n_layer {
+        for name in ["attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm"] { check(&format!("blk.{i}.{name}.weight"), &[n])?; }
+        for name in ["attn_q_norm", "attn_k_norm"] { check(&format!("blk.{i}.{name}.weight"), &[d])?; }
+        for (name, cols, rows) in [("attn_q", n, nh * d), ("attn_k", n, nkv * d), ("attn_v", n, nkv * d), ("attn_gate", n, nh * d),
+            ("attn_output", nh * d, n), ("ffn_gate", n, f), ("ffn_up", n, f), ("ffn_down", f, n)] {
+            check(&format!("blk.{i}.{name}.weight"), &[cols, rows])?;
+        }
+    }
+    Ok(())
+}
 
 fn escape(s: &str) -> String {
     s.replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>")
@@ -323,79 +342,6 @@ pub fn effort_for(think: Option<bool>, requested: Option<&str>) -> &'static str 
     }
 }
 
-/// Expand `<|patch|>` image markers into `<|image_start|>`, projector rows and `<|image_end|>`, prepending BOS when absent.
-pub fn prompt_seq<'a>(
-    tok: &Tokenizer,
-    text: &str,
-    images: Option<(&[(usize, usize)], &'a [Vec<Vec<f32>>])>,
-) -> Result<Vec<(u32, Option<&'a [f32]>)>> {
-    let (grids, embs) = images.unwrap_or((&[], &[]));
-    let parts: Vec<&str> = text.split(PATCH).collect();
-    let n_mark = parts.len().saturating_sub(1);
-    if n_mark == 0 && !grids.is_empty() {
-        // No marker in the text: images go in front.
-        let text2 = format!("{}{}", PATCH.repeat(grids.len()), text);
-        return prompt_seq(tok, &text2, Some((grids, embs)));
-    }
-    ensure!(n_mark == grids.len(), "prompt has {n_mark} image placeholder(s) for {} image(s)", grids.len());
-    ensure!(embs.len() == grids.len(), "image count mismatch");
-    let img_start = tok.token_id(IMAGE_START).context("tokenizer has no <image_start|>")?;
-    let img_end = tok.token_id(IMAGE_END).context("tokenizer has no <image_end|>")?;
-    let soft = tok.token_id(PATCH).or_else(|| tok.token_id(IMAGE_START)).context("tokenizer has no <patch>")?;
-    let mut seq: Vec<(u32, Option<&'a [f32]>)> = Vec::new();
-    for (i, part) in parts.iter().enumerate() {
-        if i > 0 {
-            seq.push((img_start, None));
-            let (nx, ny) = grids[i - 1];
-            let rows = &embs[i - 1];
-            ensure!(rows.len() == nx * ny, "image {}: {} rows for {nx}x{ny} tokens", i - 1, rows.len());
-            for r in rows { seq.push((soft, Some(r.as_slice()))); }
-            seq.push((img_end, None));
-        }
-        if !part.is_empty() {
-            for id in tok.encode(part)? { seq.push((id, None)); }
-        }
-    }
-    let bos = tok.token_id(BOS).unwrap_or(200000);
-    if seq.first().map(|x| x.0) != Some(bos) { seq.insert(0, (bos, None)); }
-    Ok(seq)
-}
-
-/// Token count of the prompt `prompt_seq` would build, without allocating projector-row buffers.
-pub fn count_prompt_tokens(tok: &Tokenizer, text: &str, grids: &[(usize, usize)]) -> Result<usize> {
-    let parts: Vec<&str> = text.split(PATCH).collect();
-    let n_mark = parts.len().saturating_sub(1);
-    if n_mark == 0 && !grids.is_empty() {
-        return count_prompt_tokens(tok, &format!("{}{}", PATCH.repeat(grids.len()), text), grids);
-    }
-    ensure!(n_mark == grids.len(), "prompt has {n_mark} image placeholder(s) for {} image(s)", grids.len());
-    let img_start = tok.token_id(IMAGE_START).context("tokenizer has no <image_start|>")?;
-    let img_end = tok.token_id(IMAGE_END).context("tokenizer has no <image_end|>")?;
-    let soft = tok.token_id(PATCH).unwrap_or(img_start);
-    let bos = tok.token_id(BOS).unwrap_or(200000);
-    let mut ids: Vec<u32> = Vec::new();
-    for (i, part) in parts.iter().enumerate() {
-        if i > 0 {
-            ids.push(img_start);
-            let (nx, ny) = grids[i - 1];
-            ensure!(nx > 0 && ny > 0, "image {} has an empty grid", i - 1);
-            ids.extend(std::iter::repeat_n(soft, nx * ny));
-            ids.push(img_end);
-        }
-        if !part.is_empty() { ids.extend(tok.encode(part)?); }
-    }
-    if ids.first() != Some(&bos) { ids.insert(0, bos); }
-    Ok(ids.len())
-}
-
-fn raw_prompt_with_images(prompt: &str, n_images: usize) -> String {
-    if n_images == 0 { return prompt.to_string(); }
-    if prompt.contains(PATCH) { return prompt.to_string(); }
-    if prompt.contains(IMAGE_MARK) { return prompt.replace(IMAGE_MARK, PATCH); }
-    if prompt.contains("<image>") { return prompt.replace("<image>", PATCH); }
-    format!("{}{}", PATCH.repeat(n_images), prompt)
-}
-
 // ---------------------------------------------------------------------------------------------------------------
 // Reply parsing
 // ---------------------------------------------------------------------------------------------------------------
@@ -510,308 +456,9 @@ pub fn parse_reply(text: &str, tools_allowed: bool) -> ParsedReply {
     out
 }
 
-// ---------------------------------------------------------------------------------------------------------------
-// Decoding
-// ---------------------------------------------------------------------------------------------------------------
-
-// Count the anchor in the block size. Grow only on a full match and back off
-// when most proposals were wasted. Keep the decision local to this response.
-fn next_block(block: usize, accepted: usize, max: usize) -> (usize, usize) {
-    // A miss even at one proposal costs a full draft pass. Decode four
-    // tokens directly before probing with one proposal again.
-    if accepted + 1 == block {
-        ((block * 2).min(max), 0)
-    } else if block == 2 {
-        (2, 4)
-    } else if accepted < block / 2 {
-        // Fall back to a single four-row GPU launch after a wide miss.
-        (if block > 4 { 4 } else { 2 }, 0)
-    } else {
-        (block, 0)
-    }
-}
-
-fn decode_tokens(
-    m: &mut forward::MuseModel,
-    mut df: Option<&mut dflash::MuseDFlash>,
-    tok: &Tokenizer,
-    lim: &mut Option<crate::grammar::Constraint>,
-    mut logits: Vec<f32>,
-    n: usize,
-    drafts: &mut (usize, usize),
-    mut piece: impl FnMut(&str) -> bool,
-) -> (Vec<u32>, bool) {
-    let eos = tok.eos_ids();
-    let spec_on = lim.is_none() && std::env::var("STRATA_MUSE_SPEC").ok().as_deref() != Some("0");
-    if lim.is_some() { df = None; }
-    let fixed = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|v| v.parse::<usize>().ok());
-    let max_block = df.as_ref().map_or(2, |d| d.block_size.max(2));
-    let mut block = fixed.unwrap_or(4).clamp(2, max_block);
-    let mut pause = 0;
-    let has_drafter = df.is_some() && spec_on;
-    if !has_drafter { m.take_pending_feats(); }
-    let (mut out, mut shown) = (Vec::new(), 0usize);
-    let mut emit = |out: &[u32], shown: &mut usize| -> bool {
-        let s = tok.decode(out).unwrap_or_default();
-        if !s.ends_with('\u{FFFD}') && s.len() > *shown && s.is_char_boundary(*shown) {
-            if !piece(&s[*shown..]) { return false; }
-            *shown = s.len();
-        }
-        true
-    };
-    while out.len() < n {
-        let next = crate::grammar::greedy(lim, &mut logits);
-        if eos.contains(&next) { return (out, true); }
-        out.push(next);
-        if !emit(&out, &mut shown) { break; }
-        if out.len() >= n { break; }
-        let rem = n - out.len();
-        if pause > 0 {
-            // Keep the target features. The next draft commits them in a single batch.
-            pause -= 1;
-        } else if let Some(dflash) = df.as_deref_mut() && spec_on && rem >= 2 {
-            let feats = m.take_pending_feats();
-            dflash.commit_ctx(&feats);
-            let k_eff = rem.min(block - 1);
-            let draft = dflash.draft_block(next, m, k_eff);
-            if !draft.is_empty() {
-                let (accepted, next_logits) = m.verify_greedy(next, &draft, &eos);
-                if fixed.is_none() && draft.len() == block - 1 {
-                    (block, pause) = next_block(block, accepted.len(), max_block);
-                }
-                drafts.0 += draft.len();
-                drafts.1 += accepted.len();
-                logits = next_logits;
-                for t in accepted {
-                    out.push(t);
-                    if !emit(&out, &mut shown) { return (out, false); }
-                    if out.len() >= n { return (out, false); }
-                }
-                continue;
-            }
-        }
-        logits = m.step(next);
-        if !has_drafter { m.take_pending_feats(); }
-    }
-    (out, false)
-}
-
-fn show(s: &str) -> bool {
-    print!("{s}");
-    std::io::stdout().flush().is_ok()
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// generate / chat / serve
-// ---------------------------------------------------------------------------------------------------------------
-
-pub fn generate(
-    g: &Gguf,
-    prompt: &str,
-    n: usize,
-    images: Option<(&[(usize, usize)], &[Vec<Vec<f32>>])>,
-    draft_model: Option<&Path>,
-) -> Result<()> {
-    gpu_defaults();
-    let tok = Tokenizer::from_gguf(g)?;
-    let mut m = forward::MuseModel::new(g)?;
-    let mut df = draft_model.map(dflash::MuseDFlash::open).transpose()?;
-    if let Some(d) = &df { m.set_capture_layers(d.target_layers.clone()); }
-    let max_ctx = m.cfg.n_ctx;
-    let imgs = images.unwrap_or((&[], &[]));
-    let text = raw_prompt_with_images(prompt, imgs.0.len());
-    let seq = prompt_seq(&tok, &text, (!imgs.0.is_empty()).then_some(imgs))?;
-    ensure!(!seq.is_empty() && seq.len() < max_ctx, "{}", crate::serve::too_long(seq.len(), max_ctx));
-    let logits = m.prefill_seq_with(&seq, |m| {
-        if let Some(d) = df.as_mut() { let feats = m.take_pending_feats(); d.commit_ctx(&feats); }
-    });
-    let mut drafts = (0, 0);
-    let mut no_lim = None;
-    decode_tokens(&mut m, df.as_mut(), &tok, &mut no_lim, logits, n.min(max_ctx - seq.len()), &mut drafts, show);
-    println!();
-    Ok(())
-}
-
-pub fn chat(
-    g: &Gguf,
-    system: Option<String>,
-    n: usize,
-    think: bool,
-    images: Option<(&[(usize, usize)], &[Vec<Vec<f32>>])>,
-    draft_model: Option<&Path>,
-) -> Result<()> {
-    gpu_defaults();
-    let tok = Tokenizer::from_gguf(g)?;
-    let mut m = forward::MuseModel::new(g)?;
-    let mut df = draft_model.map(dflash::MuseDFlash::open).transpose()?;
-    if let Some(d) = &df { m.set_capture_layers(d.target_layers.clone()); }
-    let max_ctx = m.cfg.n_ctx;
-    let effort = effort_for(Some(think), None);
-    let stdin = std::io::stdin();
-    let mut history: Vec<Msg> = system.into_iter().map(|s| Msg::new("system", &s)).collect();
-    let imgs = images.unwrap_or((&[], &[]));
-    let mut images_placed = false;
-    loop {
-        print!("{}", crate::term::prompt());
-        std::io::stdout().flush()?;
-        let mut line = String::new();
-        if stdin.lock().read_line(&mut line)? == 0 { break; }
-        let line = line.trim_end();
-        if line.is_empty() { continue; }
-        let mut msg = Msg::new("user", line);
-        if !images_placed && !imgs.0.is_empty() {
-            msg.content = format!("{}{}", IMAGE_MARK.repeat(imgs.0.len()), line);
-            msg.images = vec![String::new(); imgs.0.len()];
-            images_placed = true;
-        }
-        history.push(msg);
-        let text = render(&history, &[], effort);
-        let seq = prompt_seq(&tok, &text, (!imgs.0.is_empty()).then_some(imgs))?;
-        if seq.len() >= max_ctx {
-            println!("context is full ({max_ctx} tokens); restart the chat");
-            break;
-        }
-        let ids: Vec<u32> = seq.iter().map(|x| x.0).collect();
-        let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
-            m.toks.len()
-        } else {
-            m.reset();
-            if let Some(d) = df.as_mut() { d.reset(); }
-            0
-        };
-        let logits = m.prefill_seq_with(&seq[keep..], |m| {
-            if let Some(d) = df.as_mut() { let feats = m.take_pending_feats(); d.commit_ctx(&feats); }
-        });
-        let mut drafts = (0, 0);
-        let mut no_lim = None;
-        let (out, _) = decode_tokens(&mut m, df.as_mut(), &tok, &mut no_lim, logits, n.min(max_ctx - seq.len()), &mut drafts, |_| true);
-        let raw = tok.decode(&out).unwrap_or_default();
-        let parsed = parse_reply(&raw, false);
-        let shown = if parsed.content.is_empty() { parsed.reasoning.trim() } else { parsed.content.trim() };
-        println!("{shown}");
-        let mut assist = Msg::new("assistant", parsed.content.trim());
-        assist.reasoning = (!parsed.reasoning.is_empty()).then_some(parsed.reasoning.trim().to_string());
-        history.push(assist);
-    }
-    Ok(())
-}
-
-pub fn serve<'a>(
-    g: &'a Gguf,
-    tok: &'a Tokenizer,
-    name: &'a str,
-    mmproj: Option<std::path::PathBuf>,
-    draft_model: Option<std::path::PathBuf>,
-    think_default: bool,
-) -> Result<crate::serve::Own<'a>> {
-    use serde_json::json;
-    gpu_defaults();
-    let mut m = forward::MuseModel::new(g)?;
-    let mut df = draft_model.as_deref().map(dflash::MuseDFlash::open).transpose()?;
-    if let Some(d) = &df { m.set_capture_layers(d.target_layers.clone()); }
-    crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); if let Some(d) = df.as_mut() { d.reset(); } })?;
-    let projector = mmproj.as_deref().map(crate::vision::VisionProjector::open).transpose()?;
-    if let Some(p) = &projector { crate::vision::validate_projection(p.cfg(), m.cfg.n_embd)?; }
-    let max_ctx = m.cfg.n_ctx;
-    let mut state_has_images = false;
-    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
-        let (mut grids, mut embs) = (vec![], vec![]);
-        for msg in &q.messages {
-            for src in &msg.images {
-                let p = projector.as_ref().context("this server has no --mmproj")?;
-                let img = crate::vision::load_image(src)?;
-                let (feats, nx, ny) = crate::vision::encode_image(p, &img)?;
-                grids.push((nx, ny));
-                embs.push(feats);
-            }
-        }
-        let has_images = !grids.is_empty();
-        let effort = effort_for(Some(q.think.unwrap_or(think_default)), q.reasoning_effort.as_deref());
-        let text = render(&q.messages, &q.tools, effort);
-        let seq = prompt_seq(tok, &text, has_images.then_some((&grids[..], &embs[..])))?;
-        let ids: Vec<u32> = seq.iter().map(|x| x.0).collect();
-        ensure!(!ids.is_empty(), "cannot encode prompt");
-        ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
-        let mut lim = crate::grammar::Constraint::new(q, tok)?;
-        let t = std::time::Instant::now();
-        let keep = if !has_images && !state_has_images && m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
-            m.toks.len()
-        } else {
-            m.reset();
-            if let Some(d) = df.as_mut() { d.reset(); }
-            0
-        };
-        state_has_images = has_images;
-        let keep_seq = if has_images { 0 } else { keep };
-        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = crate::serve::alive(c, q.stream, || m.prefill_seq_with(&seq[keep_seq..], |m| {
-            if let Some(d) = df.as_mut() { let feats = m.take_pending_feats(); d.commit_ctx(&feats); }
-        }));
-        let prefill_s = t.elapsed().as_secs_f64();
-        let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
-        let mut drafts = (0, 0);
-        let mut alive = std::time::Instant::now();
-        let (out, stopped) = decode_tokens(&mut m, df.as_mut(), tok, &mut lim, logits, n, &mut drafts,
-            |_| !q.stream || crate::serve::held(c, &mut alive));
-        let raw = tok.decode(&out).unwrap_or_default();
-        let tools_allowed = q.tool_calls && !q.tools.is_empty();
-        let mut parsed = parse_reply(&raw, tools_allowed);
-        let mut stop_hit = stopped;
-        for s in &q.stop {
-            let cut = |v: &mut String| {
-                if let Some(p) = v.find(s.as_str()) { v.truncate(p); true } else { false }
-            };
-            if cut(&mut parsed.content) | cut(&mut parsed.reasoning) { stop_hit = true; }
-        }
-        let calls: Vec<_> = parsed.calls.iter().enumerate().map(|(k, (f, a))| {
-            let mut c = json!({"id": format!("call_{k}"), "type": "function", "function": {"name": f, "arguments": a.dump()}});
-            if q.stream { c["index"] = k.into(); }
-            c
-        }).collect();
-        let done = if !calls.is_empty() { "tool_calls" } else if stop_hit { "stop" } else { "length" };
-        let draft_info = (drafts.0 > 0).then(|| ("DFlash", drafts.0, drafts.1));
-        let d = crate::serve::Done { prompt: ids.len(), cached: keep_seq, completion: out.len(), prefill_s, finish: done, drafts: draft_info };
-        let timings = d.timings(t);
-        let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep_seq}});
-        let chunk = |delta: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": delta, "finish_reason": fin}]});
-        if q.stream {
-            if !parsed.reasoning.is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"reasoning_content": parsed.reasoning}), None)); }
-            if !parsed.content.is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"content": parsed.content}), None)); }
-            if !calls.is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"tool_calls": calls}), None)); }
-            let mut last = chunk(json!({}), Some(done));
-            last["usage"] = usage.clone();
-            last["timings"] = timings;
-            let _ = write!(c, "data: {last}\n\n");
-            if q.include_usage { let _ = write!(c, "data: {}\n\n", json!({"object": "chat.completion.chunk", "model": name, "choices": [], "usage": usage})); }
-            let _ = write!(c, "data: [DONE]\n\n");
-        } else {
-            let mut message = json!({"role": "assistant", "content": parsed.content});
-            if !parsed.reasoning.is_empty() { message["reasoning_content"] = parsed.reasoning.into(); }
-            if !calls.is_empty() { message["tool_calls"] = calls.into(); }
-            let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": message, "finish_reason": done}], "usage": usage, "timings": timings});
-            crate::serve::send(c, "200 OK", "application/json", &b.to_string());
-        }
-        Ok(d)
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn muse_block_tracks_acceptance_within_drafter_limits() {
-        let mut b = 4;
-        for (accepted, expected) in [(3, 8), (7, 16), (15, 16), (11, 16), (3, 4),
-                                     (1, 2), (0, 2), (1, 4), (2, 4)] {
-            (b, _) = next_block(b, accepted, 16);
-            assert_eq!(b, expected);
-        }
-        assert_eq!(next_block(4, 3, 6), (6, 0));
-        assert_eq!(next_block(2, 1, 2), (2, 0));
-        assert_eq!(next_block(2, 0, 16), (2, 4));
-        assert_eq!(next_block(2, 1, 16), (4, 0));
-    }
 
     #[test]
     fn renders_system_and_user_turns() {

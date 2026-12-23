@@ -204,6 +204,10 @@ fn plan_with(m: &Model, chunk: usize, ple_rows: usize) -> Plan {
         (hg, mix, mo) = (take(md), take(ne), take(ne));
         total = at;
     }
+    if c.post_norm_eps > 0.0 {
+        mix = total;
+        total += ne * chunk;
+    }
     let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
     let sec = STAGE * stage_bytes;
     let groups = if c.is_moe() { stage_groups(chunk) } else { STAGE_GROUPS };
@@ -383,6 +387,7 @@ impl GpuModel<'_> {
         }
         let h = s.dense_head(h, 1)?;
         g.gemv(s.output.as_ref().unwrap(), h, s.logits.addr())?;
+        s.softcap(1)?;
         g.get::<f32>(&s.logits, 0, s.m.cfg.n_vocab)
     }
 
@@ -1007,7 +1012,7 @@ impl GpuModel<'_> {
             // Hyper-connections / mHC: mixer and FFN outputs go to "mix" and "mo", then into the streams.
             // A batched step (`rows`) may take the decode GEMM; one request keeps the prefill GEMM's bits.
             let bf = if rows.is_some() { BATCHED } else { 0 };
-            let (mx, mact) = if c.hc_n > 0 || ly.mhc.is_some() { (at(l.mix), 0) } else { (x, 2) };
+            let (mx, mact) = if c.hc_n > 0 || ly.mhc.is_some() || c.post_norm_eps > 0.0 { (at(l.mix), 0) } else { (x, 2) };
             if let Some(pl) = &ly.ple { self.ple(pl, x, step, t, &ha, ple_rows)?; }
             if let Some((mk, mhc_a, _)) = &ly.mhc {
                 let s = c.mhc_streams;
@@ -1131,7 +1136,7 @@ impl GpuModel<'_> {
                                 sink.as_ref().map_or(0, |s| s.ptr), win, kvt, splits)?;
                     g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact | BATCHED)?;
                 }
-                Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, sink, .. } => {
+                Mixer::Attn { q, k, v, qn, kn, gate, o, post, kc, vc, qsa, sink, .. } => {
                     let (qn, kn) = (qn.as_ref().context("missing Q normalization")?, kn.as_ref().context("missing K normalization")?);
                     // A sliding K/V window (`kv_reserve`): `step` holds rows. None opens with an MTP head, so the draft layer has none.
                     let (kw, kd) = if il < c.n_layer { self.kv_window() } else { (0, 0) };
@@ -1144,6 +1149,8 @@ impl GpuModel<'_> {
                     if use_rope { self.rope_chunk(at(l.b), hd, t, nh, rope)?; }
                     g.gemm_dense(k, t, hm, ne, kraw, kv, SAME_X)?;
                     g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X)?;
+                    let ag = at(l.a + n * nh * hd);  // region a is two query rows wide
+                    if let Some(gate) = gate { g.gemm_dense(gate, t, hm, ne, ag, nh * hd, SAME_X)?; }
                     g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
                     if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
                     g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
@@ -1209,7 +1216,9 @@ impl GpuModel<'_> {
                     probe(&mut tr, "k", &pf.slab, kk, kv, t)?;
                     probe(&mut tr, "v", &pf.slab, vv, kv, t)?;
                     probe(&mut tr, "attn", &pf.slab, at(l.d), nh * hd, t)?;
+                    if gate.is_some() { g.sigmoid_mul_q(at(l.d), ag, nh * hd, t, 0)?; }
                     g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact)?;
+                    if let Some(n) = post { g.rms_norm(mx, ne, n.ptr, mx, ne, ne, t, c.post_norm_eps)?; }
                     pp.mark(&**g, pf_prof::ATTN)?;
                 }
             }
@@ -1229,7 +1238,7 @@ impl GpuModel<'_> {
                 g.rms_norm(h, ne, ly.post_norm.as_ref().unwrap().ptr, h, ne, ne, t, eps)?;
             } else {
                 match (&ly.post_norm, &ly.hc) {
-                    (Some(pn), _) => g.rms_norm(x, ne, pn.ptr, h, ne, ne, t, eps)?,
+                    (Some(pn), _) => g.rms_norm_q(x, ne, pn.ptr, h, ne, ne, t, eps, 0, if mact == 0 { mx } else { 0 })?,
                     (None, Some(hr)) => {
                         g.hc_write(x, mx, at(l.inj), ne, c.hc_n, t, false)?;
                         self.hc_read(&hr[1], x, t, &ha, None)?;
@@ -1240,7 +1249,7 @@ impl GpuModel<'_> {
             if dense.is_some() { rot(h, ne, 0, t)?; }
             pp.mark(&**g, pf_prof::POST)?;
             match &ly.ffn {
-                Ffn::Dense { gate, up, down } => {
+                Ffn::Dense { gate, up, down, post } => {
                     g.gemm_dense(gate, t, hm, ne, at(l.ge), c.n_ff, bf)?;
                     g.gemm_dense(up, t, hm, ne, at(l.ge), c.n_ff, 1 | SAME_X | bf)?;
                     probe(&mut tr, "gate_up", &pf.slab, at(l.ge), c.n_ff, t)?;
@@ -1256,6 +1265,10 @@ impl GpuModel<'_> {
                     } else if ly.hc.is_some() {
                         g.gemm_dense(down, t, at(l.ge), c.n_ff, at(l.mo), ne, 0)?;
                         g.hc_write(x, at(l.mo), at(l.inj), ne, c.hc_n, t, false)?;
+                    } else if let Some(pn) = post {
+                        g.gemm_dense(down, t, at(l.ge), c.n_ff, mx, ne, 0)?;
+                        g.rms_norm(mx, ne, pn.ptr, mx, ne, ne, t, c.post_norm_eps)?;
+                        for r0 in (0..t).step_by(1024) { g.add(x + (4 * r0 * ne) as u64, mx + (4 * r0 * ne) as u64, 1024.min(t - r0) * ne)?; }
                     } else {
                         g.gemm_dense(down, t, at(l.ge), c.n_ff, x, ne, 2 | bf)?;
                     }
@@ -1764,7 +1777,7 @@ impl GpuModel<'_> {
             anyhow::ensure!(t * splits <= bt.cap * crate::backend::ATT_SPLITS, "step_batch: {t} rows at {splits} splits");
             let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
             for (i, ly) in self.layers.iter().enumerate() {
-                let (Mixer::Attn { q, k, v, qn, kn, o, sink, .. }, Ffn::Dense { gate, up, down }) = (&ly.mixer, &ly.ffn) else { unreachable!() };
+                let (Mixer::Attn { q, k, v, qn, kn, o, sink, .. }, Ffn::Dense { gate, up, down, post: None }) = (&ly.mixer, &ly.ffn) else { unreachable!() };
                 let (qn, kn) = (qn.as_ref().context("missing Q normalization")?, kn.as_ref().context("missing K normalization")?);
                 let kvt = bt.kvt.addr() + (8 * i * 2 * bt.rows) as u64;
                 g.rms_norm(x, ne, ly.attn_norm.as_ref().unwrap().ptr, h, ne, ne, t, eps)?;

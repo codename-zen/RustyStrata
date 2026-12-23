@@ -219,10 +219,12 @@ impl<'a> Model<'a> {
             xs.iter().map(|x| { let mut h = vec![0f32; c.n_embd]; ops::rms_norm(x, &w, c.eps, &mut h); h }).collect::<Vec<_>>()
         };
         let hs = norm("attn_norm.weight", xs);
-        let mix = self.mixer_batch(il, &hs, ls, pos, rope);
+        let mut mix = self.mixer_batch(il, &hs, ls, pos, rope);
+        for m in &mut mix { self.post_norm(il, "mixer_post_norm.weight", m); }
         for (x, m) in xs.iter_mut().zip(&mix) { for (a, b) in x.iter_mut().zip(m) { *a += b; } }
         let hs = norm("post_attention_norm.weight", xs);
-        let ffn = self.ffn_layer_batch(il, &hs);
+        let mut ffn = self.ffn_layer_batch(il, &hs);
+        for f in &mut ffn { self.post_norm(il, "ffn_post_norm.weight", f); }
         for (x, f) in xs.iter_mut().zip(&ffn) { for (a, b) in x.iter_mut().zip(f) { *a += b; } }
     }
 
@@ -250,7 +252,7 @@ impl<'a> Model<'a> {
                     let cells = cells.unwrap_or_else(|| self.cells(il, pos + t));
                     self.attn_mix(il, &qg[t], &kraw[t], &vv[t], k, v, &cells, pos + t, rope[t])
                 }).collect();
-                if self.cfg.arch == "minicpm5_moe" {
+                if self.cfg.attn_gate {
                     for (y, gate) in out.iter_mut().zip(self.mm(&self.t(il, "attn_gate.weight"), &hr, &qr)) {
                         for (v, g) in y.iter_mut().zip(gate) { *v *= ops::sigmoid(g); }
                     }
@@ -697,6 +699,19 @@ impl<'a> Model<'a> {
     }
 
     pub fn embed_into(&self, token: u32, out: &mut [f32]) {
+        self.embed_raw(token, out);
+        self.norm_input(out);
+    }
+
+    /// The norm a model puts on its input embeddings, image rows included (`ModelConfig::embd_norm`).
+    pub fn norm_input(&self, x: &mut [f32]) {
+        if !self.cfg.embd_norm { return; }
+        let s = 1.0 / (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32 + self.cfg.eps).sqrt();
+        for v in x { *v *= s; }
+    }
+
+    /// The token's row of the embedding table, before `norm_input`: what a DFlash drafter reads.
+    pub fn embed_raw(&self, token: u32, out: &mut [f32]) {
         debug_assert_eq!(out.len(), self.cfg.n_embd);
         let idx = (token as usize).min(self.cfg.n_vocab.saturating_sub(1));
         self.w.get("token_embd.weight").unwrap().row(idx, out);
@@ -1071,14 +1086,23 @@ impl<'a> Model<'a> {
         let c = &self.cfg;
         let mut h = vec![0f32; c.n_embd];
         ops::rms_norm(x, &self.f(il, "attn_norm.weight"), c.eps, &mut h);
-        let mix = match ls {
+        let mut mix = match ls {
             LayerState::Recurrent { conv, s } => self.deltanet(il, &h, conv, s),
             LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, pos, rope_pos),
         };
+        self.post_norm(il, "mixer_post_norm.weight", &mut mix);
         for (a, b) in x.iter_mut().zip(&mix) { *a += b; }
         ops::rms_norm(x, &self.f(il, "post_attention_norm.weight"), c.eps, &mut h);
-        let ffn = if c.is_moe_layer(il) { self.moe(il, &h) } else { self.dense_ffn(il, &h) };
+        let mut ffn = if c.is_moe_layer(il) { self.moe(il, &h) } else { self.dense_ffn(il, &h) };
+        self.post_norm(il, "ffn_post_norm.weight", &mut ffn);
         for (a, b) in x.iter_mut().zip(&ffn) { *a += b; }
+    }
+
+    /// The norm on a branch's output, where the model has one (`ModelConfig::post_norm_eps`).
+    fn post_norm(&self, il: usize, name: &str, y: &mut [f32]) {
+        if self.cfg.post_norm_eps == 0.0 { return; }
+        let x = y.to_vec();
+        ops::rms_norm(&x, &self.f(il, name), self.cfg.post_norm_eps, y);
     }
 
     /// Logits of the output head on rms_norm(x) with weights `norm`.
@@ -1088,7 +1112,10 @@ impl<'a> Model<'a> {
         let head = self.w.get("output.weight").or_else(|_| self.w.get("token_embd.weight")).unwrap();
         // A dense rotated file's head is rotated, for the trunk and the MTP draft alike.
         let h = match self.cfg.hadamard.as_ref().filter(|r| r.dense) { Some(r) => r.rotated(&h), None => h };
-        self.mv(&head, &h)
+        let mut y = self.mv(&head, &h);
+        let cap = self.cfg.logit_softcap;
+        if cap > 0.0 { for v in &mut y { *v = cap * (*v / cap).tanh(); } }
+        y
     }
 
     /// The rotation (`config::Hadamard`) the matrices of block `il` read: none in the MTP draft block of a dense file,
@@ -1368,6 +1395,7 @@ impl<'a> Model<'a> {
     fn rope(&self, x: &mut [f32], kv_pos: usize, rope_pos: [i32; 4]) {
         match self.cfg.mrope_sections {
             Some(sections) => ops::rope_mrope(x, self.cfg.n_rot, rope_pos, sections, self.cfg.rope_base),
+            None if self.cfg.rope_adjacent => ops::rope_norm(x, self.cfg.n_rot, kv_pos, self.cfg.rope_base),
             None => ops::rope_neox(x, self.cfg.n_rot, kv_pos, self.cfg.rope_base),
         }
     }
@@ -1445,7 +1473,7 @@ impl<'a> Model<'a> {
         let kraw = self.mv_cached(&self.t(il, "attn_k.weight"), h, &q);
         let v = self.mv_cached(&self.t(il, "attn_v.weight"), h, &q);
         let mut out = self.attn_mix(il, &qg, &kraw, &v, kc, vc, &cells, pos, rope_pos);
-        if self.cfg.arch == "minicpm5_moe" {
+        if self.cfg.attn_gate {
             for (v, g) in out.iter_mut().zip(self.mv_cached(&self.t(il, "attn_gate.weight"), h, &q)) { *v *= ops::sigmoid(g); }
         }
         self.mv(&self.t(il, "attn_output.weight"), &self.dense_rot(il, &out))

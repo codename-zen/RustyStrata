@@ -93,6 +93,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("rope_neox", include_bytes!("spv/rope_neox.spv")),
     ("router_topk", include_bytes!("spv/router_topk.spv")),
     ("ssm_gates", include_bytes!("spv/ssm_gates.spv")),
+    ("sigmoid_mul_q", include_bytes!("spv/sigmoid_mul_q.spv")),
     ("situ", include_bytes!("spv/situ.spv")),
     ("situ_q", include_bytes!("spv/situ_q.spv")),
     ("softcap", include_bytes!("spv/softcap.spv")),
@@ -128,6 +129,7 @@ const SPV_NOFP64: &[(&str, &[u8])] = &[
     ("quant_xq", include_bytes!("spv/quant_xq_nofp64.spv")),
     ("rms_norm", include_bytes!("spv/rms_norm_nofp64.spv")),
     ("rope_neox", include_bytes!("spv/rope_neox_nofp64.spv")),
+    ("sigmoid_mul_q", include_bytes!("spv/sigmoid_mul_q_nofp64.spv")),
     ("situ_q", include_bytes!("spv/situ_q_nofp64.spv")),
     ("swiglu_q", include_bytes!("spv/quant_xq_nofp64.spv")),
     ("vit_rope", include_bytes!("spv/vit_rope_nofp64.spv")),
@@ -1900,6 +1902,10 @@ impl Backend for Vk {
     }
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> { self.run("add", &[], [n.div_ceil(256), 1, 1], &[&x, &y, &(n as u32)]) }
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()> { self.run("swiglu", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32)]) }
+    fn sigmoid_mul_q(&self, x: u64, gate: u64, n: usize, rows: usize, xq: u64) -> anyhow::Result<u64> {
+        self.run("sigmoid_mul_q", &[self.0.llama], [n.div_ceil(256), rows, 1], &[&x, &xq, &gate, &(n as u32)])?;
+        Ok(xq)
+    }
     fn relu_sqr(&self, x: u64, n: usize, lim: f32) -> anyhow::Result<()> { self.run("relu_sqr", &[], [n.div_ceil(256), 1, 1], &[&x, &(n as u32), &lim]) }
     fn nemo_read(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32) -> anyhow::Result<()> {
         self.run("nemo_read", &[], [1, 1, 1], &[&x, &w, &norm, &o, &(n as u32), &eps])

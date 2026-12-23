@@ -958,7 +958,13 @@ pub trait Backend: Send {
     }
     /// Multiply an attention output by the sigmoid of a separate, equally sized gate.
     fn sigmoid_mul(&self, _x: u64, _gate: u64, _n: usize) -> anyhow::Result<()> {
-        anyhow::bail!("{}: MiniCPM5 attention gate is not implemented", self.name())
+        anyhow::bail!("{}: a separate attention gate is not implemented", self.name())
+    }
+    /// `sigmoid_mul` of `rows` rows of n, which with `xq` not 0 may also quantize the result as `quant_xq` does: returns
+    /// `xq` then, 0 when it left that to the GEMV.
+    fn sigmoid_mul_q(&self, x: u64, gate: u64, n: usize, rows: usize, _xq: u64) -> anyhow::Result<u64> {
+        self.sigmoid_mul(x, gate, n * rows)?;
+        Ok(0)
     }
     /// Decode routing: `router_topk`, the expert cache lookup (slots[j] = table[ids[j]], -1 = not resident; wh[j] =
     /// wts[j] on a hit, else 0), then the routing and (on a miss) `h` (rows of nh) written to the layer mailbox at
