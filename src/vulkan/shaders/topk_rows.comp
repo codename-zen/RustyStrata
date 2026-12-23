@@ -6,6 +6,8 @@ layout(local_size_x = 256) in;
 // FINAL = true:  grid = (rows, 1, 1). Reduces PARTS * k (<= 2048) candidates in shared memory to global top-k in `o`.
 // Ties break by smaller index (matching ops::argmax / ops::cands). Non-finite/NaN values are skipped (idx = n).
 layout(constant_id = 1) const bool FINAL = false;
+// Candidates of the final pass. Its shared memory passes 16 KB only for k > 32.
+layout(constant_id = 2) const uint CAP = 1024;
 const uint PARTS = 32;
 const uint LMAX = 8;
 
@@ -14,8 +16,8 @@ layout(push_constant) uniform P { F32 x; I32 part; I32 o; uint n; uint k; } p;
 shared float sv[8];
 shared int si[8];
 shared int s_win;
-shared float cv[2048];
-shared int ci[2048];
+shared float cv[CAP];
+shared int ci[CAP];
 
 bool is_better(float a, int ia, float b, int ib, int n) {
     if (ia >= n || isnan(a)) return false;

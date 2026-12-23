@@ -572,4 +572,61 @@ mod tests {
         assert!(full.contains("<|start|>tool write<|message|><tool_output name=\"write\">\ndone\n</tool_output><|eot|><|start|>tool now<|message|>"));
         assert!(full.starts_with(&render(&msgs[..5], &tools(), "high", false)));
     }
+
+    /// The GPU forward against the CPU one past the short caches' end (`WinKv`: the prompt and the decode both move the
+    /// window), a saved state taken back after the window moved on, every size of a verify, and copied drafts.
+    #[test]
+    fn gpu_matches_cpu_past_the_window() {
+        use crate::{gguf::Gguf, gpu_model::GpuModel, model::{Model, State}, ops::Sampler};
+        let path = std::env::temp_dir().join(format!("strata_muse_{}.gguf", std::process::id()));
+        crate::testutil::make_muse(&path);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        let Ok(gpu) = crate::vulkan::Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return };
+        let mut gm = GpuModel::load_part_snap(&m, Box::new(gpu), 4096, 64, 0, 0, 0..m.cfg.n_layer, 1, None, true).unwrap();
+        assert!(gm.has_short_kv(), "the sliding layers keep their whole cache");
+        let toks: Vec<u32> = (0..1800u32).map(|i| (i * i * 7 + i / 5) % 64).collect();
+        let near = |a: &[f32], b: &[f32], what: &str| {
+            let worst = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+            assert!(worst < 0.05, "{what}: logits off by {worst}");
+        };
+        // The prompt in chunks, then single steps, against the CPU.
+        let mut st = State::new(&m.cfg);
+        let n = 1500;
+        near(&gm.prefill(&toks[..n]).unwrap(), &m.prefill(&mut st, &toks[..n], &mut |_| {}), "prompt");
+        gm.save_state().unwrap();
+        let mut cpu = Vec::new();
+        for &t in &toks[n..] { cpu.push(m.step(&mut st, t)); }
+        for (i, &t) in toks[n..n + 40].iter().enumerate() { near(&gm.step(t).unwrap(), &cpu[i], "step"); }
+        // On past the end of the short caches, so that the saved window is no longer in them.
+        for ch in toks.iter().cycle().take(1400).copied().collect::<Vec<_>>().chunks(64) { gm.prefill(ch).unwrap(); }
+        gm.restore_state().unwrap();
+        // Verifies of every size from the restored state.
+        let mut at = 0;
+        for nt in (1..=17).chain([3, 16, 8]) {
+            for (i, l) in gm.verify(&toks[n + at..n + at + nt]).unwrap().iter().enumerate() { near(l, &cpu[at + i], &format!("verify of {nt}, row {i}")); }
+            at += nt;
+        }
+        // Copied drafts give the greedy reply. A repeating prompt, so that there is something to copy.
+        gm.restore_state().unwrap();
+        let mut greedy = vec![toks[n]];
+        for _ in 0..60 { let t = gm.step_greedy(*greedy.last().unwrap()).unwrap(); greedy.push(t); }
+        gm.restore_state().unwrap();
+        assert!(gm.copies_alone());
+        let mut copy = crate::draft_policy::CopyDrafts::new(vec![], gm.draft_steps().0, true);
+        copy.push(&toks[..n]);
+        copy.push(&greedy);
+        copy.push(&greedy);
+        gm.copy = Some(copy);
+        let (mut out, mut next, mut smp) = (vec![], toks[n], Sampler::greedy());
+        while out.len() < 60 {
+            let (fed, nx, _) = gm.copy_spec_step(next, 0, 60, &mut smp).unwrap();
+            out.extend(fed);
+            next = nx;
+        }
+        assert_eq!(out[..60], greedy[..60]);
+        assert!(gm.drafts.1 > 0, "no copy was accepted");
+        drop(gm);
+        std::fs::remove_file(&path).ok();
+    }
 }

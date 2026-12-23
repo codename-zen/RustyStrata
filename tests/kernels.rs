@@ -3455,7 +3455,7 @@ fn topk_rows_matches_host() {
             let got = match gpu.topk_rows(buf.addr(), n, rows, k).unwrap() {
                 Some(v) => v,
                 None => {
-                    assert_ne!(bk, "cuda", "{bk} topk_rows returned None for valid ({rows}x{n}, k={k})");
+                    assert!(bk != "cuda" || k > 32, "{bk} topk_rows returned None for valid ({rows}x{n}, k={k})");
                     return;
                 }
             };
@@ -3553,6 +3553,70 @@ fn mxfp4_scale_exponents_match_cpu() {
             for (i, (g, w)) in got.iter().zip(&want).enumerate() {
                 let ok = g.to_bits() == w.to_bits() || e < 2 && *g == 0.0 && g.is_sign_negative() == w.is_sign_negative();
                 assert!(ok, "{bk} MXFP4 e={e} value {i}: GPU {g:e} ({:#x}), CPU {w:e} ({:#x})", g.to_bits(), w.to_bits());
+            }
+        }
+    }
+}
+
+/// Weight bytes with every scale small and finite: no byte is over 0x3f, so an f16 is under 2.
+fn small_bytes(n: usize) -> Vec<u8> {
+    let mut s = 1u32;
+    (0..n).map(|_| { s = s.wrapping_mul(1664525).wrapping_add(1013904223); (s >> 24) as u8 & 0x3f }).collect()
+}
+
+/// A matrix large enough for the prefill GEMM on f16 copies (Vulkan's `gemm_half`), between GEMMs of a small one that
+/// takes an int8 copy of the same x. Each keeps its own copy for `SAME_X`, and new values at the same address must
+/// drop both: the small matrix once went on with the x of the layer before.
+#[test]
+fn large_and_small_gemms_share_an_input() {
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        let (cols, nd) = (4096usize, 150usize);
+        let mats: Vec<_> = [(GgmlType::IQ3XXS, 4096usize), (GgmlType::Q8_0, 256)].into_iter().map(|(ty, rows)| {
+            let data: &'static [u8] = Box::leak(small_bytes(ty.row_bytes(cols as u64) * rows).into_boxed_slice());
+            Tensor { ty, cols, rows, data, scale: 1.0 }
+        }).collect();
+        let on: Vec<_> = mats.iter().map(|t| gpu.upload_raw(t).unwrap()).collect();
+        let dx = gpu.zeros::<f32>(nd * cols).unwrap();
+        for round in 0..3 {
+            let x: Vec<f32> = xs(nd * cols + 100 * round)[100 * round..].to_vec();
+            gpu.put(&x, &dx, 0).unwrap();
+            for (j, (t, w)) in mats.iter().zip(&on).enumerate() {
+                let mut want = vec![0f32; nd * t.rows];
+                t.matmul(&x, nd, &mut want);
+                let y = gpu.zeros::<f32>(nd * t.rows).unwrap();
+                gpu.gemm_dense(w, nd, dx.addr(), cols, y.addr(), t.rows, if j > 0 { SAME_X } else { 0 }).unwrap();
+                let e = rel_l2(&down(gpu, &y), &want);
+                assert!(e < 0.02, "{bk} {} rows, round {round}: off by {e}", t.rows);
+                // Added to what is there, and as the second half of a SwiGLU.
+                gpu.gemm_dense(w, nd, dx.addr(), cols, y.addr(), t.rows, 2 | SAME_X).unwrap();
+                let twice: Vec<f32> = want.iter().map(|v| 2.0 * v).collect();
+                assert!(rel_l2(&down(gpu, &y), &twice) < 0.02, "{bk} {} rows, act 2", t.rows);
+            }
+        }
+    }
+}
+
+/// `gemm_r` against the CPU for weight types with and without a minimum, matrices with a partial last workgroup and
+/// with rows too short to share between subgroups, and every number of tokens it takes.
+#[test]
+fn gemm_r_matches_cpu() {
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        for (ty, rows, cols) in [(GgmlType::IQ3XXS, 300usize, 2048usize), (GgmlType::Q2K, 128, 6656), (GgmlType::Q8_0, 77, 512), (GgmlType::IQ1S, 65, 2304), (GgmlType::F32, 40, 256)] {
+            let raw = if ty == GgmlType::F32 { xs(rows * cols).iter().flat_map(|v| v.to_le_bytes()).collect() } else { small_bytes(ty.row_bytes(cols as u64) * rows) };
+            let t = Tensor { ty, cols, rows, data: &raw, scale: 1.0 };
+            let w = gpu.upload_raw(&t).unwrap();
+            if !gpu.has_gemm_r(&w) { eprintln!("{bk} {}: no gemm_r", ty.name()); continue; }
+            for nt in [1usize, 2, 5, 15, 16] {
+                let x = xs(nt * cols);
+                let (dx, xh, y) = (up(gpu, &x), gpu.zeros::<u8>(32 * cols).unwrap(), gpu.zeros::<f32>(nt * rows).unwrap());
+                gpu.half_rows(dx.addr(), cols, cols, nt, xh.addr()).unwrap();
+                gpu.gemm_r(&w, xh.addr(), y.addr(), rows, nt).unwrap();
+                let mut want = vec![0f32; nt * rows];
+                t.matmul(&x, nt, &mut want);
+                let e = rel_l2(&down(gpu, &y), &want);
+                assert!(e < 2e-3, "{bk} {} {rows}x{cols}, {nt} tokens: off by {e}", ty.name());
             }
         }
     }

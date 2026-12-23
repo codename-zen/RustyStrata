@@ -1923,10 +1923,12 @@ impl Backend for Vk {
         if n_out * 8 > PART_OFF || PART_OFF + rows * PARTS * k * 8 > XQ {
             return Ok(None);
         }
+        let fin = [0, 1, if k > 32 { 2048 } else { 1024 }];
+        if spv_smem::shared_bytes("topk_rows", &fin, 0)? > self.0.smem_limit { return Ok(None); }
         let out = self.1.addr();
         let part = out + PART_OFF as u64;
         self.run("topk_rows", &[0, 0], [PARTS, rows, 1], &[&x, &part, &out, &(n as u32), &(k as u32)])?;
-        self.run("topk_rows", &[0, 1], [rows, 1, 1], &[&x, &part, &out, &(n as u32), &(k as u32)])?;
+        self.run("topk_rows", &fin, [rows, 1, 1], &[&x, &part, &out, &(n as u32), &(k as u32)])?;
         let mut raw = [[0i32; 2]; MAX_ROWS * MAX_K];
         let dst = unsafe { std::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<u8>(), n_out * 8) };
         self.dtoh(&self.1, 0, dst)?;
@@ -2608,7 +2610,6 @@ mod tests {
         let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
         let n = 248_320usize;
         let rows = 4usize;
-        let k = 32usize;
         let mut data = vec![0f32; rows * n];
         let mut s = 0x9e37_79b9_7f4a_7c15u64;
         for v in &mut data {
@@ -2622,15 +2623,17 @@ mod tests {
         let buf = vk.alloc(rows * n * 4).unwrap();
         let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), data.len() * 4) };
         vk.htod(bytes, &buf, 0).unwrap();
-        let got = vk.topk_rows(buf.addr(), n, rows, k).unwrap().expect("Some topk");
-        assert_eq!(got.len(), rows * k);
-        for r in 0..rows {
-            let row = &data[r * n..(r + 1) * n];
-            let mut idx: Vec<(u32, f32)> = row.iter().enumerate().map(|(i, &v)| (i as u32, v)).collect();
-            idx.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-            let expect = &idx[..k];
-            let actual = &got[r * k..(r + 1) * k];
-            assert_eq!(actual, expect, "row {r} mismatch");
+        for k in [32usize, 64] {
+            let got = vk.topk_rows(buf.addr(), n, rows, k).unwrap().expect("Some topk");
+            assert_eq!(got.len(), rows * k);
+            for r in 0..rows {
+                let row = &data[r * n..(r + 1) * n];
+                let mut idx: Vec<(u32, f32)> = row.iter().enumerate().map(|(i, &v)| (i as u32, v)).collect();
+                idx.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                let expect = &idx[..k];
+                let actual = &got[r * k..(r + 1) * k];
+                assert_eq!(actual, expect, "row {r} mismatch");
+            }
         }
     }
 }

@@ -2569,6 +2569,8 @@ impl<'a> GpuModel<'a> {
             _ => b.addr(),
         }
     }
+    /// Whether the sliding-window layers keep only their window (`WinKv`).
+    pub fn has_short_kv(&self) -> bool { self.win.is_some() }
     fn is_swa(&self, il: usize) -> bool { il < self.m.cfg.n_layer && self.m.cfg.swa.get(il).copied().unwrap_or(false) }
     /// Whether this part's layer `i` has a short cache.
     fn short(&self, i: usize) -> bool { self.win.is_some() && self.is_swa(self.first + i) }

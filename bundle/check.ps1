@@ -54,7 +54,7 @@ try {
     "context $($h.max_context) tokens"
   }
   Step 'Reply' {
-    $answer = (Ask 'What is 6 times 7? Reply with the number only.' 20).message.content
+    $answer = (Ask 'What is 6 times 7? Reply with the number only.' 400).message.content
     if ($answer -notmatch '42') { throw "unexpected answer: $answer" }
     $answer.Trim()
   }
@@ -67,7 +67,7 @@ try {
   }
   Step 'Image' {
     $url = "data:image/png;base64,$(New-TestImage)"
-    $answer = (Ask @(@{ type = 'text'; text = 'Which number is in the image? Reply with the number only.' }, @{ type = 'image_url'; image_url = @{ url = $url } }) 20).message.content
+    $answer = (Ask @(@{ type = 'text'; text = 'Which number is in the image? Reply with the number only.' }, @{ type = 'image_url'; image_url = @{ url = $url } }) 400).message.content
     if ($answer -notmatch '7315') { throw "unexpected answer: $answer" }
     "read $($answer.Trim())"
   }

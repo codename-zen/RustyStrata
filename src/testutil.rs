@@ -149,3 +149,58 @@ pub(crate) fn make_qwen3moe_sized(path: &Path, layers: usize, n_expert: usize) {
     gg.extend(body);
     std::fs::write(path, &gg).unwrap();
 }
+
+/// Write a tiny `muse-glimmer` to `path`: 4 blocks (sliding windows of 96 tokens, the last one global), 256 wide, 4 heads
+/// of 64 over 2 K/V heads, vocab 64, every tensor F32 with pseudo-random values.
+pub(crate) fn make_muse(path: &Path) {
+    const N: u64 = 256;
+    let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
+    let mut kvs = Vec::new();
+    let mut n_kv = 0u64;
+    let mut kv = |k: &str, t: u32, p: &[u8]| { w_s(&mut kvs, k); kvs.extend(t.to_le_bytes()); kvs.extend(p); n_kv += 1; };
+    let mut arch = Vec::new();
+    w_s(&mut arch, "muse-glimmer");
+    kv("general.architecture", 8, &arch);
+    for (k, v) in [("block_count", 4u32), ("embedding_length", N as u32), ("feed_forward_length", 512), ("attention.head_count", 4), ("attention.head_count_kv", 2),
+        ("attention.key_length", 64), ("attention.value_length", 64), ("attention.sliding_window", 96)] {
+        kv(&format!("muse-glimmer.{k}"), 4, &v.to_le_bytes());
+    }
+    for (k, v) in [("attention.layer_norm_rms_epsilon", 1e-5f32), ("rope.freq_base", 500000.0), ("logit_scale", 0.2), ("final_logit_softcapping", 20.0)] {
+        kv(&format!("muse-glimmer.{k}"), 6, &v.to_le_bytes());
+    }
+    let (mut hdr, mut body, mut n_t, mut seed) = (Vec::new(), Vec::new(), 0u64, 7u32);
+    // Norms are near 1, matrices of zero mean.
+    let mut add = |name: &str, dims: &[u64]| {
+        w_s(&mut hdr, name);
+        hdr.extend((dims.len() as u32).to_le_bytes());
+        for d in dims { hdr.extend(d.to_le_bytes()); }
+        hdr.extend(0u32.to_le_bytes());
+        hdr.extend((body.len() as u64).to_le_bytes());
+        for _ in 0..dims.iter().product::<u64>() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let r = (seed >> 8) as f32 / 16777216.0 * 2.0 - 1.0;
+            body.extend_from_slice(&(if dims.len() == 1 { 1.0 + 0.3 * r } else { 0.15 * r }).to_le_bytes());
+        }
+        while body.len() % 32 != 0 { body.push(0); }
+        n_t += 1;
+    };
+    add("token_embd.weight", &[N, 64]);
+    add("output.weight", &[N, 64]);
+    add("output_norm.weight", &[N]);
+    for i in 0..4 {
+        for (s, dims) in [("attn_norm", &[N][..]), ("post_attention_norm", &[N]), ("ffn_norm", &[N]), ("post_ffw_norm", &[N]), ("attn_q_norm", &[64]), ("attn_k_norm", &[64]),
+            ("attn_q", &[N, 256]), ("attn_k", &[N, 128]), ("attn_v", &[N, 128]), ("attn_gate", &[N, 256]), ("attn_output", &[256, N]),
+            ("ffn_gate", &[N, 512]), ("ffn_up", &[N, 512]), ("ffn_down", &[512, N])] {
+            add(&format!("blk.{i}.{s}.weight"), dims);
+        }
+    }
+    let mut g = b"GGUF".to_vec();
+    g.extend(3u32.to_le_bytes());
+    g.extend(n_t.to_le_bytes());
+    g.extend(n_kv.to_le_bytes());
+    g.extend(kvs);
+    g.extend(hdr);
+    while g.len() % 32 != 0 { g.push(0); }
+    g.extend(body);
+    std::fs::write(path, &g).unwrap();
+}

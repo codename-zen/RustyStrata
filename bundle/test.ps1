@@ -11,6 +11,7 @@ foreach ($script in Get-ChildItem "$PSScriptRoot\*.ps1") {
 foreach ($preset in Get-ChildItem "$PSScriptRoot\profiles\*.toml") {
   $vars = Get-Content ($preset.FullName -replace 'toml$', 'env') -Raw | ConvertFrom-StringData
   if ([int]$vars.GPU_FREE_MB -le [int]$vars.STRATA_EXPERT_MB) { throw "$($preset.BaseName).env: GPU_FREE_MB must be above STRATA_EXPERT_MB" }
+  $null = Get-ModelFiles $vars.MODEL
   $ErrorActionPreference = 'Continue'
   $output = & $Exe serve --preset $preset.FullName --help 2>&1
   $ErrorActionPreference = 'Stop'

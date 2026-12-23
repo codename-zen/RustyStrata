@@ -1,0 +1,12 @@
+# Muse Glimmer 1.5 30B on a 16 GB card, 128K context. The whole model is on the card.
+alias = "muse-glimmer"
+gpu = true
+backend = "vulkan"
+ctx = 131072
+kv = "q8"
+chunk = 1024      # 2048 reads long prompts 7% faster and needs 0.2 GB more
+copy_drafts = true
+cache_ram = 1024
+temp = 1.0
+top_p = 0.95
+top_k = 64

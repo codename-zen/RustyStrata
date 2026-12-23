@@ -7102,6 +7102,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 let cached_prefix = r.cached_image_prefix(&p.cache_keys(&media.hashes), keep);
                 let needed: Vec<bool> = p.images.iter().map(|s| s.start + s.n_tokens() > cached_prefix).collect();
                 let embeddings = encode_images_for(mmproj, &images, &media, &needed, |need, f| r.with_vram_room(need, f))?;
+                // The projector's file pages, unless the CPU runs experts from mapped files too.
+                if matches!(r, Runner::Gpu(g) if !g.is_moe()) { rustystrata::weights::trim_working_set(); }
                 let ids = p.ids.clone();
                 Ok((Some(ImageInput { grids: media.grids, embeddings, hashes: media.hashes }), Some((p, keep)), ids))
             })() {

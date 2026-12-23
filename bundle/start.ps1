@@ -29,12 +29,11 @@ function Find-Model([string]$Pattern) {
   if ($found.Count -gt 1) { throw "More than one $Pattern in $Models. Keep one of them there." }
   $found[0].FullName
 }
-$model = Find-Model "*$($vars.MODEL)-00001-of-00002.gguf"
-$table = Find-Model '*UD-IQ4_XS-00002-of-00002.gguf'
-$mmproj = Find-Model 'mmproj*.gguf'
+$modelArgs = Get-ModelFiles $vars.MODEL | ForEach-Object { $_.Flag; "`"$(Find-Model $_.Pattern)`"" }
 
 $needMB = [int]$vars.GPU_FREE_MB
 $expertMB = [int]$vars.STRATA_EXPERT_MB
+if ($GpuFreeGB -and -not $expertMB) { throw "Profile $Profile keeps its whole model on the card: -GpuFreeGB does not apply to it." }
 if ($GpuFreeGB) {
   $expertMB += [int]($GpuFreeGB * 1024) - $needMB
   $needMB = [int]($GpuFreeGB * 1024)
@@ -54,22 +53,22 @@ if ($ramMB -lt [int]$vars.RAM_FREE_MB) {
 }
 
 New-KeyFile
-$launch = @{ STRATA_API_KEY = Get-Key; STRATA_EXPERT_MB = "$expertMB" }
+$launch = @{ STRATA_API_KEY = Get-Key }
+if ($expertMB) { $launch.STRATA_EXPERT_MB = "$expertMB" }
 $vars.Keys | Where-Object { $_ -like 'STRATA_*' -and $_ -ne 'STRATA_EXPERT_MB' } | ForEach-Object { $launch[$_] = $vars[$_] }
 $before = @{}
 $launch.Keys | ForEach-Object { $before[$_] = [Environment]::GetEnvironmentVariable($_) }
 try {
   $launch.Keys | ForEach-Object { [Environment]::SetEnvironmentVariable($_, $launch[$_]) }
-  $p = Start-Process $Exe -WindowStyle Hidden -PassThru -RedirectStandardError $LogFile -RedirectStandardOutput "$LogFile.out" -ArgumentList @(
-    'serve', '--preset', "`"$preset`"", '--addr', "127.0.0.1:$Port",
-    '--model', "`"$model`"", '--ple', "`"$table`"", '--mmproj', "`"$mmproj`"")
+  $p = Start-Process $Exe -WindowStyle Hidden -PassThru -RedirectStandardError $LogFile -RedirectStandardOutput "$LogFile.out" -ArgumentList (@(
+    'serve', '--preset', "`"$preset`"", '--addr', "127.0.0.1:$Port") + $modelArgs)
 } finally {
   $before.Keys | ForEach-Object { [Environment]::SetEnvironmentVariable($_, $before[$_]) }
 }
 $null = $p.Handle
 @{ pid = $p.Id; started = $p.StartTime.Ticks; port = $Port; profile = $Profile } | ConvertTo-Json | Set-Content $StateFile
 
-Write-Host "Loading the model (profile $Profile, $expertMB MB of experts on the card)..."
+Write-Host "Loading the model (profile $Profile$(if ($expertMB) { ", $expertMB MB of experts on the card" }))..."
 $deadline = (Get-Date).AddMinutes(10)
 while ($true) {
   if ($p.HasExited) {
