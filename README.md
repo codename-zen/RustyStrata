@@ -64,7 +64,7 @@ Now the chat is kept, and the next reply starts in seconds.
 <details>
 <summary><b>What changed in the code</b></summary>
 
-This fork starts from RustingStrata 1.8.8 and adds three commits:
+This fork starts from the original project's code of 22 December 2026 (4 commits after 1.8.8) and adds three code commits:
 
 | Commit | Change |
 |---|---|
