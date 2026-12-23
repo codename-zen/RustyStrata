@@ -291,6 +291,10 @@ struct Layer { attn_norm: Option<GpuTensor>, post_norm: Option<GpuTensor>, hc: O
 /// `n` positions in `saved[slot]`, one buffer a cache.
 struct WinKv { n: usize, rows: usize, drop: Vec<usize>, saved: Vec<Vec<Buf>> }
 
+/// Fewest tokens a forward gives `Backend::gemm_r`. RX 9070 XT, Muse Glimmer 30B: 4 tokens take 40 ms with GEMVs and 49
+/// with it, 8 take 70 and 54, 16 take 175 and 63.
+const GEMM_R_MIN: usize = 5;
+
 /// Rows are dropped in steps of this many: the prefill kernels read keys in whole blocks of 32.
 const WIN_STEP: usize = 128;
 
@@ -1015,6 +1019,8 @@ pub struct GpuModel<'a> {
     kv_win: Vec<usize>,
     kv_drop: Vec<usize>,
     win: Option<WinKv>,
+    /// Every matrix of the forward takes `Backend::gemm_r`, and the layers are the plain kind that uses it.
+    gemm_r: bool,
     /// Whether a slot that cannot grow may open such a window (`STRATA_KV_WINDOW=1`); off, it keeps the error.
     kv_window_on: bool,
     /// The (slot, position) of each token of the `step_rows` forward being run (empty otherwise).
@@ -1695,7 +1701,11 @@ impl<'a> GpuModel<'a> {
             ("ffq", ff * 9 / 32), ("shq", c.n_ff_shexp * 9 / 32), ("attq", att_dim * 9 / 32),
             ("oq", c.ssm_d_inner * 9 / 32),
         ];
-        if c.attn_gate { sizes.push(("ag", att_dim)); }
+        if c.attn_gate {
+            sizes.push(("ag", att_dim));
+            // Room for the f16 rows of `Backend::half_rows`.
+            for (name, n) in &mut sizes { if matches!(*name, "hq" | "ffq" | "attq") { *n = *n * 16 / 9; } }
+        }
         if qsa_on { sizes.extend([("ik", QSA_D), ("iq", QSA_H * QSA_D), ("iqn", QSA_H * QSA_D)]); }
         if c.hc_n > 0 {
             let d = c.hc_n * c.n_embd;
@@ -1944,6 +1954,10 @@ impl<'a> GpuModel<'a> {
             },
             _ => None,
         };
+        let gemm_r = c.attn_gate && output.as_ref().is_some_and(|o| gpu.has_gemm_r(o)) && layers.iter().all(|l| match (&l.mixer, &l.ffn) {
+            (Mixer::Attn { q, k, v, gate: Some(g), o, qn: Some(_), .. }, Ffn::Dense { gate, up, down, .. }) => [q, k, v, g, o, gate, up, down].iter().all(|w| gpu.has_gemm_r(w)),
+            _ => false,
+        });
         let win = if win_on {
             let mut w = WinKv { n: win_n, rows: win_rows, drop: vec![0; ns], saved: vec![] };
             for s in 0..ns {
@@ -2082,7 +2096,7 @@ impl<'a> GpuModel<'a> {
         crate::weights::trim_working_set();
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, copy: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
-                      kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] }, win,
+                      kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] }, win, gemm_r,
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
     }
 
@@ -2160,10 +2174,14 @@ impl<'a> GpuModel<'a> {
 
     fn verify_gemm(&self, nt: usize) -> bool {
         // MiniCPM5 decodes one token per slot with GEMV. Its GEMM path is prefill only.
-        if self.serial_decode_only() { return false; }
+        if self.m.cfg.arch == "minicpm5_moe" { return false; }
         let min = std::env::var("STRATA_VERIFY_GEMM").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
         min > 0 && nt >= min && self.rows.is_empty()
     }
+
+    /// Whether a forward of `nt` tokens multiplies with `Backend::gemm_r`.
+    /// Fewer tokens than `GEMM_R_MIN` are faster with a GEMV each.
+    fn in_registers(&self, nt: usize) -> bool { self.gemm_r && (GEMM_R_MIN..=crate::backend::GEMM_R_MAX).contains(&nt) && self.rows.is_empty() && !self.verify_gemm(nt) }
 
     pub(super) fn reset_shortlist(&self) {
         let t = self.tail();
@@ -4058,7 +4076,7 @@ impl<'a> GpuModel<'a> {
         let out_gemm = vg && self.output_hc.is_none() && out_w.cols % 64 == 0 && dense.is_none();
         match (&self.output_norm, &self.output_hc) {
             (Some(on), _) => {
-                let hq = if out_gemm || dense.is_some() { 0 } else { p("hq") };
+                let hq = if out_gemm || dense.is_some() || self.in_registers(nt) { 0 } else { p("hq") };
                 g.rms_norm_q(x, ne, on.ptr, p("h"), ne, ne, nt, eps, hq, res)?;
                 if let Some((s, r)) = dense {
                     g.hadamard(p("h"), 0, s[0].addr(), 0, p("hr"), ne, r.block, nt)?;
@@ -4082,6 +4100,9 @@ impl<'a> GpuModel<'a> {
         }
         if out_gemm {
             g.gemm_dense(out_w, nt, p("h"), ne, self.logits.addr(), c.n_vocab, 0)?;
+        } else if self.in_registers(nt) {
+            g.half_rows(p("h"), ne, ne, nt, p("hq"))?;
+            g.gemm_r(out_w, p("hq"), self.logits.addr(), c.n_vocab, nt)?;
         } else {
             g.gemvq(out_w, p(if dense.is_some() { "hr" } else { "h" }), ne, p("hq"), self.logits.addr(), c.n_vocab, nt)?;
         }
@@ -5363,9 +5384,11 @@ impl<'a> GpuModel<'a> {
             Ok("hr")
         };
         // Inputs from "h" are quantized once ("hq", after each norm) instead of once per GEMV block.
+        // `it`: "hq", "attq" and "ffq" hold f16 rows (`half_rows`), and every matrix of the layer reads one.
+        let it = self.in_registers(nt);
         let mv = |w: &GpuTensor, x: &str, xs: usize, y: &str, ys: usize|
-            if x == "h" { g.gemvq(w, p(hx), xs, p("hq"), p(y), ys, nt) } else { self.mv(w, p(x), xs, p(y), ys, nt) };
-        let mv2 = |a: &GpuTensor, b: &GpuTensor, ya: &str, yb: &str| g.gemvq2(a, b, p(hx), ne, p("hq"), p(ya), p(yb), nt);
+            if it { g.gemm_r(w, p(match x { "h" => "hq", "att" => "attq", _ => "ffq" }), p(y), ys, nt) } else if x == "h" { g.gemvq(w, p(hx), xs, p("hq"), p(y), ys, nt) } else { self.mv(w, p(x), xs, p(y), ys, nt) };
+        let mv2 = |a: &GpuTensor, b: &GpuTensor, ya: &str, yb: &str| if it { mv(a, "h", ne, ya, a.rows)?; mv(b, "h", ne, yb, b.rows) } else { g.gemvq2(a, b, p(hx), ne, p("hq"), p(ya), p(yb), nt) };
         // The SwiGLU for a down GEMV of type `ty` (float weights read g itself). Returns the xq for the GEMV.
         let sw = |ty: GgmlType, ga: &str, ua: &str, n: usize, rows: usize, q: &str| -> anyhow::Result<u64> {
             if ty.float_x() { g.swiglu(p(ga), p(ua), rows * n)?; return Ok(0); }
@@ -5409,12 +5432,13 @@ impl<'a> GpuModel<'a> {
                 g.rms_norm_q(p("h"), ne, l.attn_norm.as_ref().unwrap().ptr, p("h"), ne, ne, nt, eps, if mixer_gemm { 0 } else { p("hq") }, 0)?;
             } else {
                 match (&l.attn_norm, &l.hc) {
-                    (Some(an), _) => g.rms_norm_q(x, ne, an.ptr, p("h"), ne, ne, nt, eps, if mixer_gemm || dense.is_some() { 0 } else { p("hq") }, res)?,
+                    (Some(an), _) => g.rms_norm_q(x, ne, an.ptr, p("h"), ne, ne, nt, eps, if mixer_gemm || dense.is_some() || it { 0 } else { p("hq") }, res)?,
                     (None, Some(hc)) => self.hc_read(&hc[0], x, nt, &ha, pre)?,
                     _ => unreachable!(),
                 }
             }
             rot_h()?;
+            if it { g.half_rows(p("h"), ne, ne, nt, p("hq"))?; }
             match &l.mixer {
                 Mixer::Delta { qkv, gate, beta, alpha, dt_bias, a, conv_w, norm, out, conv, s, snap } => {
                     // Every allocated snapshot, not `self.k` of them: the count is baked into the captured graph.
@@ -5631,7 +5655,8 @@ impl<'a> GpuModel<'a> {
                         && g.attn_host(p("q"), kca, vca, if c.q_gate { p("qg") } else { 0 }, p("att"), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), nt)?;
                     let aq = if host { 0 } else { g.attn_decode_q(p("q"), kca, vca, if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
                                              1.0 / (hd as f32).sqrt(), gq, nt, if out_gemm || dense.is_some() || gate.is_some() { 0 } else { p("attq") }, sel, sst, sink_addr, win)? };
-                    let aq = if gate.is_some() { g.sigmoid_mul_q(p("att"), p("ag"), nh * hd, nt, if out_gemm { 0 } else { p("attq") })? } else { aq };
+                    let aq = if gate.is_some() { g.sigmoid_mul_q(p("att"), p("ag"), nh * hd, nt, if out_gemm || it { 0 } else { p("attq") })? } else { aq };
+                    if it { g.half_rows(p("att"), nh * hd, nh * hd, nt, p("attq"))?; }
                     if out_gemm {
                         g.gemm_dense(o, nt, p("att"), nh * hd, p("mix"), ne, 0)?;
                     } else if aq != 0 {
@@ -5644,7 +5669,7 @@ impl<'a> GpuModel<'a> {
                 }
             }
             let post_hq = match &l.ffn {
-                _ if dense.is_some() => 0,
+                _ if dense.is_some() || it => 0,
                 Ffn::Dense { down, .. } if vg && ne % 64 == 0 && down.cols % 64 == 0 => 0,
                 _ => p("hq"),
             };
@@ -5667,6 +5692,7 @@ impl<'a> GpuModel<'a> {
                 }
             }
             rot_h()?;
+            if it { g.half_rows(p("h"), ne, ne, nt, p("hq"))?; }
         }
         {
             match &l.ffn {
@@ -5681,6 +5707,10 @@ impl<'a> GpuModel<'a> {
                         if let Some((s, r)) = dense {
                             g.hadamard(p("ge"), p("ue"), s[1].addr(), 0, p("ge"), down.cols, r.block, nt)?;
                             self.mv(down, p("ge"), down.cols, p("ye"), ne, nt)?;
+                        } else if it {
+                            g.swiglu(p("ge"), p("ue"), nt * down.cols)?;
+                            g.half_rows(p("ge"), down.cols, down.cols, nt, p("ffq"))?;
+                            mv(down, "ge", down.cols, "ye", ne)?;
                         } else {
                             let q = sw(down.ty, "ge", "ue", down.cols, nt, "ffq")?;
                             g.gemvq(down, p("ge"), down.cols, q, p("ye"), ne, nt)?;

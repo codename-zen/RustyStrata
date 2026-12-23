@@ -1,13 +1,15 @@
 #version 460
-// x rows to q8 rows for gemmi, as quant_q8 in kernels.cu: workgroup r quantizes x row r into out row r of
-// cols int8, then cols / 32 f32 scales, then cols / 16 f32 sums d * sum(q).
+// x rows to q8 rows for gemmi, as quant_q8 in kernels.cu: workgroup (r, s) quantizes values 4096 s .. of x row r (the
+// whole row when there is one s: many rows fill the device by themselves) into out row r of cols int8, then cols / 32 f32 scales, then cols / 16 f32 sums d * sum(q).
 layout(local_size_x = 256) in;
 #include "common.glsl"
 layout(push_constant) uniform P { F32 x; U32 o; uint xs; uint cols; } p;
 
 void main() {
     uint xo = gl_WorkGroupID.x * p.xs, oo = gl_WorkGroupID.x * (p.cols + p.cols / 8 + p.cols / 4) / 4, tid = gl_LocalInvocationID.x;
-    for (uint i = tid * 16; i < p.cols; i += 256 * 16) {
+    bool parts = gl_NumWorkGroups.y > 1;
+    uint end = parts ? min(p.cols, (gl_WorkGroupID.y + 1) * 4096) : p.cols;
+    for (uint i = gl_WorkGroupID.y * 4096 + tid * 16; i < end; i += 256 * 16) {
         float v[16], mx = 0.0;
         for (uint j = 0; j < 16; j++) { v[j] = p.x.v[xo + i + j]; mx = max(mx, abs(v[j])); }
         float d, id;

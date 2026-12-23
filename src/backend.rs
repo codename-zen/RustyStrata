@@ -17,6 +17,8 @@ pub fn att_gqa_min() -> i32 {
     *M.get_or_init(|| std::env::var("STRATA_ATT_GQA_MIN").ok().and_then(|v| v.parse().ok()).filter(|&v: &i32| v >= 0).unwrap_or(ATT_GQA_MIN))
 }
 const _: () = assert!(ATT_SPLITS <= 256); // attn_merge keeps one weight per split in a 256-thread block
+/// Most tokens `Backend::gemm_r` takes: a cooperative matrix has 16 rows.
+pub const GEMM_R_MAX: usize = 16;
 /// Positions per GEMM tile. Prefill cuts its tile lists at this size.
 pub const GEMM_BM: usize = 128;
 
@@ -973,6 +975,12 @@ pub trait Backend: Send {
     /// Whether attention over a sliding window reads no K/V row before the window (rounded down to 32 rows), for heads of
     /// `hd` values: `GpuModel` then keeps only the window in memory.
     fn windowed_kv(&self, _hd: usize) -> bool { false }
+    /// Whether `gemm_r` takes a matrix like `w` on this device.
+    fn has_gemm_r(&self, _w: &GpuTensor) -> bool { false }
+    /// `nt` rows of n floats of x as f16 rows of n at `out`, for `gemm_r`.
+    fn half_rows(&self, _x: u64, _x_stride: usize, _n: usize, _nt: usize, _out: u64) -> anyhow::Result<()> { anyhow::bail!("{}: no f16 rows", self.name()) }
+    /// `gemvq` for 2 to `GEMM_R_MAX` tokens, with x from `half_rows`, in about the time of 1.5 of them.
+    fn gemm_r(&self, _w: &GpuTensor, _xh: u64, _y: u64, _y_stride: usize, _nt: usize) -> anyhow::Result<()> { anyhow::bail!("{}: no gemm_r", self.name()) }
     /// `sigmoid_mul` of `rows` rows of n, which with `xq` not 0 may also quantize the result as `quant_xq` does: returns
     /// `xq` then, 0 when it left that to the GEMV.
     fn sigmoid_mul_q(&self, x: u64, gate: u64, n: usize, rows: usize, _xq: u64) -> anyhow::Result<u64> {

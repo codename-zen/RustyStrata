@@ -1,0 +1,78 @@
+#version 460
+#pragma use_vulkan_memory_model
+// y[t * ys + row] = W[row] . x[t] for the NT <= 16 tokens of a verify, x as f16 from half_t, on 16 x 16 x 16
+// cooperative matrices. A subgroup makes 16 rows. It decodes 64 columns of them with loads that each touch few rows' cache
+// lines (which is what makes the decode fast), turns them in shared memory only it uses, and builds the matrices from registers. So nothing waits for a workgroup barrier, and the time hardly depends on
+// NT. It needs the element layout that coop_probe checks: lane l has values 8 (l / 16) .. + 7 of the inner dimension, of
+// position (A) or row (B) l % 16. SPLIT subgroups share 16 rows, each taking every SPLIT-th super-block, so that matrices
+// of few rows fill the device.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+#include "common.glsl"
+#define SHARED_TABLES
+#include "deq.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer H8 { uvec4 v[]; };
+layout(push_constant) uniform P { U8 w; H8 x; F32 y; uint ys; uint rows; uint cols; float sc; } p;
+layout(constant_id = 5) const uint NT = 1;
+layout(constant_id = 6) const uint SPLIT = 1;
+// A load covers R rows by LR lanes of 8 columns: more rows cost cache lines, fewer cost shared memory and with it waves in
+// flight. R = 4 was the fastest on RDNA 4. ROW has one more, so that the 16 rows a load reads lie on different banks.
+const uint R = 4, LR = 32 / R, ROW = LR + 1;
+shared uvec4 sm[4 * 16 * ROW];
+shared float sums[4 * 256];
+void main() {
+    uint rpw = 64 / SPLIT, part = WARP % SPLIT, lane = LANE, l = lane & 15, half_ = lane >> 4, at = WARP * 16 * ROW;
+    uint r0 = gl_WorkGroupID.x * rpw + WARP / SPLIT * 16;
+    load_tables();
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    for (uint s = part; s < p.cols / 256; s += SPLIT) for (uint c = 0; c < R; c++) {
+        for (uint r = 0; r < 16; r += 4 * R) {
+            float v[4][8];
+            uint sub = c * LR + lane % LR;
+            [[unroll]] for (uint j = 0; j < 4; j++) {
+                uint row = r + j * R + lane / LR;
+                [[unroll]] for (uint i = 0; i < 8; i++) v[j][i] = 0.0;
+                if (r0 + row < p.rows) deq8(p.w, (r0 + row) * rowb(p.cols) + s * SBB, sub, v[j]);
+            }
+            [[unroll]] for (uint j = 0; j < 4; j++) {
+                uint row = r + j * R + lane / LR;
+                uvec4 h;
+                [[unroll]] for (uint i = 0; i < 4; i++) h[i] = packFloat2x16(f16vec2(v[j][2 * i], v[j][2 * i + 1]));
+                sm[at + row * ROW + lane % LR] = h;
+            }
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        for (uint h = 0; h < 16 / R; h += 4) {
+            uvec4 xv[4], wv[4];
+            [[unroll]] for (uint j = 0; j < 4; j++) {
+                uint sub = 2 * (h + j) + half_;
+                xv[j] = l < NT ? p.x.v[(s * 16 + c * (16 / R) + h + j) * 32 + lane] : uvec4(0);
+                wv[j] = sm[at + l * ROW + sub];
+            }
+            [[unroll]] for (uint j = 0; j < 4; j++) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> am;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bm;
+                [[unroll]] for (uint i = 0; i < 8; i++) {
+                    am[i] = unpackFloat2x16(xv[j][i / 2])[i & 1];
+                    bm[i] = unpackFloat2x16(wv[j][i / 2])[i & 1];
+                }
+                acc = coopMatMulAdd(am, bm, acc);
+            }
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+    }
+    coopMatStore(acc, sums, WARP * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    // Row r0 + i of token t is sums[(i / 16 * SPLIT + k) * 256 + t * 16 + i % 16].
+    [[unroll]] for (uint q = 0; q < 8; q++) {
+        uint o = gl_LocalInvocationID.x + 128 * q, i = o % rpw, t = o / rpw, r = gl_WorkGroupID.x * rpw + i;
+        if (t >= NT || r >= p.rows) continue;
+        float a = 0.0;
+        [[unroll]] for (uint k = 0; k < SPLIT; k++) a += sums[(i / 16 * SPLIT + k) * 256 + t * 16 + i % 16];
+        p.y.v[t * p.ys + r] = a * p.sc;
+    }
+}

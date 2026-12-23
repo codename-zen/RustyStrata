@@ -3,7 +3,7 @@
 //! command buffer, which a host copy or `sync` submits and waits for. Every op ends with a full compute and transfer
 //! barrier, which also orders it before the work of later submissions.
 
-use crate::backend::{BATCHED, ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, HostSignal, SignalWaiter, SAME_X};
+use crate::backend::{GEMM_R_MAX, BATCHED, ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, HostSignal, SignalWaiter, SAME_X};
 use crate::quant::GgmlType;
 use anyhow::{Context, anyhow, ensure};
 use ash::vk;
@@ -93,6 +93,9 @@ const SPV: &[(&str, &[u8])] = &[
     ("rope_neox", include_bytes!("spv/rope_neox.spv")),
     ("router_topk", include_bytes!("spv/router_topk.spv")),
     ("ssm_gates", include_bytes!("spv/ssm_gates.spv")),
+    ("coop_probe", include_bytes!("spv/coop_probe.spv")),
+    ("half_t", include_bytes!("spv/half_t.spv")),
+    ("gemm_r", include_bytes!("spv/gemm_r.spv")),
     ("dequant_h", include_bytes!("spv/dequant_h.spv")),
     ("gemm_h", include_bytes!("spv/gemm_h.spv")),
     ("half_x", include_bytes!("spv/half_x.spv")),
@@ -140,8 +143,9 @@ const SPV_NOFP64: &[(&str, &[u8])] = &[
 
 /// The device, a scratch buffer of XQ bytes for x quantized by `quant_xq` when an op does that itself, the IQ lookup
 /// tables (`iq_tables`), the growable q8 rows for `gemmi` prefill, a fixed q8 buffer for `<= TMAX` graphed forwards,
-/// the split-K slices of batched-decode GEMMs (`SPLIT_SCR` bytes, made at first use), and the f16 copies `gemm_half` reads.
-pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, std::sync::OnceLock<Buf>, Mutex<Half>);
+/// the split-K slices of batched-decode GEMMs (`SPLIT_SCR` bytes, made at first use), the f16 copies `gemm_half` reads,
+/// and what `coop_probe` found.
+pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, std::sync::OnceLock<Buf>, Mutex<Half>, std::sync::OnceLock<bool>);
 
 /// Scratch of `gemm_half`: a slice of the weights and the inputs as f16, and which inputs those are.
 #[derive(Default)]
@@ -717,6 +721,7 @@ impl Vk {
             Buf::new(0, 0, ()),
             Mutex::new((Buf::new(0, 0, ()), None)),
             Mutex::new((Buf::new(0, 0, ()), None)),
+            Default::default(),
             Default::default(),
             Default::default(),
         );
@@ -1322,7 +1327,8 @@ impl Vk {
         let need = n_x * (cols + cols / 8 + cols / 4);
         if q8.0.len() < need { q8.0 = self.alloc(need)?; }  // dropping the old buffer waits for work that uses it
         let xq = q8.0.addr();
-        self.run("quant_q8", &[self.0.llama], [n_x, 1, 1], &[&x, &xq, &(x_stride as u32), &(cols as u32)])?;
+        let parts = if n_x < 128 { cols.div_ceil(4096) } else { 1 };
+        self.run("quant_q8", &[self.0.llama], [n_x, parts, 1], &[&x, &xq, &(x_stride as u32), &(cols as u32)])?;
         q8.1 = key;
         Ok(Some(xq))
     }
@@ -1441,6 +1447,7 @@ impl Backend for Vk {
             self.2.clone(),
             Mutex::new((Buf::new(0, 0, ()), None)),
             Mutex::new((Buf::new(0, 0, ()), None)),
+            Default::default(),
             Default::default(),
             Default::default(),
         );
@@ -1952,6 +1959,31 @@ impl Backend for Vk {
     }
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> { self.run("add", &[], [n.div_ceil(256), 1, 1], &[&x, &y, &(n as u32)]) }
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()> { self.run("swiglu", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32)]) }
+    fn has_gemm_r(&self, w: &GpuTensor) -> bool {
+        if !self.0.coop || self.0.llama != 0 || w.cols % 256 != 0 || w.ty.block_elems() > 256 { return false; }
+        *self.7.get_or_init(|| {
+            let probe = || -> anyhow::Result<bool> {
+                let b = self.alloc(4)?;
+                self.run("coop_probe", &[], [1, 1, 1], &[&b.addr()])?;
+                let mut v = [0u8; 4];
+                self.dtoh(&b, 0, &mut v)?;
+                Ok(i32::from_le_bytes(v) == 1)
+            };
+            let ok = probe().unwrap_or(false);
+            crate::detail!("vulkan: verify GEMM in registers: {}", if ok { "yes" } else { "no (another cooperative matrix layout)" });
+            ok
+        })
+    }
+    fn half_rows(&self, x: u64, x_stride: usize, n: usize, nt: usize, out: u64) -> anyhow::Result<()> {
+        self.run("half_t", &[], [n.div_ceil(2048), nt, 1], &[&x, &out, &(x_stride as u32), &(n as u32)])
+    }
+    fn gemm_r(&self, w: &GpuTensor, xh: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
+        ensure!((1..=GEMM_R_MAX).contains(&nt), "gemm_r: {nt} inputs (1 to {GEMM_R_MAX})");
+        // Subgroups that share 16 rows: more workgroups in flight, unless a row is too short to share.
+        let split = if w.cols >= 8 * 256 { 4 } else { 1 };
+        let spec = [&self.wspec(w.ty)[..], &[nt as u32, split as u32]].concat();
+        self.run("gemm_r", &spec, [w.rows.div_ceil(64 / split), 1, 1], &[&w.ptr, &xh, &y, &(y_stride as u32), &(w.rows as u32), &(w.cols as u32), &w.scale])
+    }
     fn windowed_kv(&self, hd: usize) -> bool {
         let name = match hd { 64 => "attn_prefill_64", 128 => "attn_prefill_128", 256 => "attn_prefill_256", _ => return false };
         self.0.llama == 0 && self.0.coop && spv_smem::shared_bytes_split(name, &[], self.0.kv_k_mode, self.0.kv_v_mode).is_ok_and(|b| b <= self.0.smem_limit)

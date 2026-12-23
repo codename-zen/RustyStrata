@@ -1,0 +1,17 @@
+#version 460
+// x rows (xs floats apart) of at most 16 tokens to f16 in the order gemm_r reads them: for every 16 columns the 32 lanes
+// of its A matrix, 8 values each (lane = token + 16 for the second eight). Workgroup = a token and 2048 columns.
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer UV4 { uvec4 v[]; };
+layout(push_constant) uniform P { F32 x; UV4 o; uint xs; uint cols; } p;
+void main() {
+    uint t = gl_WorkGroupID.y, e = gl_WorkGroupID.x * 256 + gl_LocalInvocationID.x;  // eight e of the row
+    if (e >= p.cols / 8) return;
+    uvec4 h;
+    [[unroll]] for (uint i = 0; i < 4; i++) {
+        uint a = t * p.xs + e * 8 + 2 * i;
+        h[i] = packFloat2x16(f16vec2(clamp(vec2(p.x.v[a], p.x.v[a + 1]), -65504.0, 65504.0)));
+    }
+    p.o.v[(e >> 1) * 32 + (e & 1) * 16 + t] = h;
+}
