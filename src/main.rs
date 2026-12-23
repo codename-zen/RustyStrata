@@ -2784,7 +2784,7 @@ fn start() -> anyhow::Result<()> {
         && sm.value_source("ctx") == Some(clap::parser::ValueSource::CommandLine) {
         rusting_strata::CTX.store(n, std::sync::atomic::Ordering::Relaxed);
     }
-    if let Some((_, sm)) = m.subcommand() && sm.value_source("device") == Some(clap::parser::ValueSource::CommandLine) {
+    if let Some((_, sm)) = m.subcommand() && sm.try_contains_id("device").is_ok() && sm.value_source("device") == Some(clap::parser::ValueSource::CommandLine) {
         DEVICE_GIVEN.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     // Read by `Gguf::open`, which every command calls before it looks at its engine flags.
