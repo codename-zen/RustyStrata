@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/media/logo-dark.svg">
-    <img src="docs/media/logo-light.svg" alt="RustingStrata" width="380">
+    <img src="docs/media/logo-light.svg" alt="RustyStrata" width="380">
   </picture>
 </p>
 
@@ -9,7 +9,12 @@
 <p align="center">A Rust engine for GGUF files, with a chat page and an API server.</p>
 
 <p align="center">
-  <a href="#this-fork">This fork</a> ·
+  RustyStrata is a modified version of <a href="https://github.com/RustingStudio/RustingStrata">RustingStrata</a> by Vasyl Trefilov.<br>
+  It is a separate project with its own maintainer, and the original author does not endorse it.
+</p>
+
+<p align="center">
+  <a href="#what-is-different">What is different</a> ·
   <a href="#install"><b>Install</b></a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#models">Models</a> ·
@@ -20,7 +25,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/RustingStudio/RustingStrata"><img src="https://img.shields.io/badge/fork_of-RustingStudio%2FRustingStrata_1.8.8-b7410e" alt="Fork of RustingStudio/RustingStrata 1.8.8"></a>
+  <a href="https://github.com/RustingStudio/RustingStrata"><img src="https://img.shields.io/badge/based_on-RustingStrata_1.8.8-b7410e" alt="Based on RustingStrata 1.8.8"></a>
   <a href="#install"><img src="https://img.shields.io/badge/Rust-1.95%2B-59636e" alt="Rust 1.95 or newer"></a>
   <a href="LICENSE.md"><img src="https://img.shields.io/badge/license-RustingStrata_1.0-59636e" alt="RustingStrata License 1.0"></a>
 </p>
@@ -28,7 +33,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/media/chat-page-dark.png">
-    <img src="docs/media/chat-page-light.png" width="720" alt="The RustingStrata chat page: a request for a book swap invitation and the model's reply, with the speed below it">
+    <img src="docs/media/chat-page-light.png" width="720" alt="The RustyStrata chat page: a request for a book swap invitation and the model's reply, with the speed below it">
   </picture>
   <br><sub>The chat page, running Qwen3.5-2B on a CPU.</sub>
 </p>
@@ -36,7 +41,7 @@
 ## How it works
 
 Many large models are made of small parts called experts, and each token needs only a few of them.
-RustingStrata keeps the busiest experts on the graphics card.
+RustyStrata keeps the busiest experts on the graphics card.
 The CPU runs the rest at the same time.
 
 <p align="center">
@@ -48,7 +53,9 @@ The CPU runs the rest at the same time.
 
 It runs on CUDA and Vulkan, and does not use ggml.
 
-## This fork
+## What is different
+
+Changes from the original RustingStrata:
 
 **Images no longer wipe saved chats.**
 With models that draft tokens ahead (`--mtp` or DFlash), an image in another request made the server read a long chat again from the start.
@@ -61,24 +68,32 @@ Now the chat is kept, and the next reply starts in seconds.
   </picture>
 </p>
 
-<details>
-<summary><b>What changed in the code</b></summary>
+**[A monitor](docs/USAGE.md#monitor)** shows a running server in the terminal: speed, graphics card, memory and the latest requests.
 
-This fork starts from the original project's code of 22 December 2026 (4 commits after 1.8.8) and adds three code commits:
+**[A ready-made setup](bundle/README.md)** runs Qwen4-35B-A3B on Windows, with profiles for 8 GB and 16 GB cards.
+
+**Its own name, folders and updater.** RustyStrata never installs a build of the original project.
+If you come from RustingStrata, [copy your folders first](docs/INSTALL.md#move-from-rustingstrata).
+
+<details>
+<summary><b>All changes, with their commits</b></summary>
+
+RustyStrata starts from the original project's code of 22 December 2026 (4 commits after 1.8.8).
+Its own version numbers start at 1.0.0.
 
 | Commit | Change |
 |---|---|
-| [`1c5bbd22`](https://github.com/codename-zen/RustingStrata/commit/1c5bbd22) | The fix. The server parks a chat's state before it switches to an image prompt, and takes it back afterwards. An image added to a chat continues that chat. |
-| [`f25cc879`](https://github.com/codename-zen/RustingStrata/commit/f25cc879) | Makes the server's progress tests reliable when tests run in parallel. |
-| [`f65d8f56`](https://github.com/codename-zen/RustingStrata/commit/f65d8f56) | Adds a test on Qwen4 that compares replies before and after an image. |
-
-More in [Prompt caching](docs/USAGE.md#prompt-caching).
+| [`1c5bbd22`](https://github.com/codename-zen/RustyStrata/commit/1c5bbd22) | The server parks a chat's state before it switches to an image prompt, and takes it back afterwards. An image added to a chat continues that chat. More in [Prompt caching](docs/USAGE.md#prompt-caching). |
+| [`f65d8f56`](https://github.com/codename-zen/RustyStrata/commit/f65d8f56) | Adds a test on Qwen4 that compares replies before and after an image. |
+| [`f25cc879`](https://github.com/codename-zen/RustyStrata/commit/f25cc879) | Makes the server's progress tests reliable when tests run in parallel. |
+| [`0652ee68`](https://github.com/codename-zen/RustyStrata/commit/0652ee68) | Commands start without `--device` in debug builds. |
+| [`2aefe4d5`](https://github.com/codename-zen/RustyStrata/commit/2aefe4d5) | Adds `monitor`. |
+| [`02279b5f`](https://github.com/codename-zen/RustyStrata/commit/02279b5f) | Adds the `bundle` folder with profiles for 8 GB and 16 GB cards. |
+| [`bd63e3fe`](https://github.com/codename-zen/RustyStrata/commit/bd63e3fe) | Adds a profile for 8 GB cards in PCs with 16 GB of RAM. |
+| [`6ad07c01`](https://github.com/codename-zen/RustyStrata/commit/6ad07c01) | New name, folders and version. |
+| [`b92a3f42`](https://github.com/codename-zen/RustyStrata/commit/b92a3f42) | `update` and the install scripts only use releases of this project. |
 
 </details>
-
-RustingStrata was created by **Vasyl Trefilov**.
-The original project is [RustingStudio/RustingStrata](https://github.com/RustingStudio/RustingStrata).
-This fork is maintained separately and is not endorsed by the original author.
 
 ## Install
 
@@ -86,17 +101,13 @@ You need [Git](https://git-scm.com) and [Rust](https://rustup.rs) 1.95 or newer.
 On Windows, install the Visual Studio C++ Build Tools first.
 
 ```bash
-git clone https://github.com/codename-zen/RustingStrata
-cd RustingStrata
+git clone https://github.com/codename-zen/RustyStrata
+cd RustyStrata
 cargo build --release --locked
 ```
 
-> [!WARNING]
-> Do not run `rustingstrata update` here.
-> It installs the original project's build, without this fork's fix.
-> The `install.ps1` and `install.sh` scripts and the AUR package do the same.
-
 To update, run `git pull` and build again.
+There are no release files yet, so `rustystrata update` and the install scripts only say so.
 [Full install guide](docs/INSTALL.md) · [Docker](docs/HOSTING.md#docker) · [Uninstall](docs/INSTALL.md#uninstall)
 
 ## Quick start
@@ -104,8 +115,8 @@ To update, run `git pull` and build again.
 Start it with no arguments:
 
 ```bash
-./target/release/rustingstrata        # Linux
-.\target\release\rustingstrata.exe    # Windows
+./target/release/rustystrata        # Linux
+.\target\release\rustystrata.exe    # Windows
 ```
 
 The chat page opens at `http://127.0.0.1:8080`.
@@ -114,20 +125,20 @@ Download a model from Hugging Face there, or pick one you already have.
 <details>
 <summary><b>Common commands</b></summary>
 
-These assume `rustingstrata` is on your `PATH`.
+These assume `rustystrata` is on your `PATH`.
 
 ```bash
 M=path/to/model.gguf
 
-rustingstrata interface                        # asks a few questions, then runs the command they make
-rustingstrata serve --gpu --open               # the chat page; it downloads models
-rustingstrata calibrate --model $M --dry-run   # preview what calibrate will measure
-rustingstrata calibrate --model $M             # once per model and machine: finds the fastest settings
-rustingstrata chat --model $M --gpu            # --think false turns thinking off, --temp 0.7 samples
-rustingstrata generate --model $M --gpu --prompt "Write a haiku about rivers." -n 128
-rustingstrata serve --model $M --gpu --addr 127.0.0.1:8080
-rustingstrata serve --model $M --gpu --pretty --graph --status-interval 250ms   # live metrics and speed graphs
-rustingstrata bench --model $M --gpu --pp 512,4096 --tg 128
+rustystrata interface                        # asks a few questions, then runs the command they make
+rustystrata serve --gpu --open               # the chat page; it downloads models
+rustystrata calibrate --model $M --dry-run   # preview what calibrate will measure
+rustystrata calibrate --model $M             # once per model and machine: finds the fastest settings
+rustystrata chat --model $M --gpu            # --think false turns thinking off, --temp 0.7 samples
+rustystrata generate --model $M --gpu --prompt "Write a haiku about rivers." -n 128
+rustystrata serve --model $M --gpu --addr 127.0.0.1:8080
+rustystrata serve --model $M --gpu --pretty --graph --status-interval 250ms   # live metrics and speed graphs
+rustystrata bench --model $M --gpu --pp 512,4096 --tg 128
 ```
 
 Without `--gpu` most models run on the CPU reference, which is slow and meant for checking.
@@ -187,7 +198,7 @@ The server speaks the OpenAI and Anthropic APIs.
 Start the server with a key, then use the same key here:
 
 ```bash
-rustingstrata serve --model model.gguf --gpu --api-key secret
+rustystrata serve --model model.gguf --gpu --api-key secret
 
 ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=secret ANTHROPIC_MODEL=local \
   ANTHROPIC_SMALL_FAST_MODEL=local claude
@@ -211,7 +222,7 @@ Add `--pretty --graph` to `serve` to watch the speed live:
 Or watch a server that already runs, with the graphics card, memory and the latest requests:
 
 ```sh
-rustingstrata monitor --api-key-file key.txt   # without the flag if the server has no key
+rustystrata monitor --api-key-file key.txt   # without the flag if the server has no key
 ```
 
 <p align="center">
@@ -219,7 +230,7 @@ rustingstrata monitor --api-key-file key.txt   # without the flag if the server 
   <br><sub>A test server with made-up requests and speeds. <a href="docs/USAGE.md#monitor">What it shows</a></sub>
 </p>
 
-Against llama.cpp, with a model that does not fit in 12 GB of graphics memory:
+The original RustingStrata against llama.cpp, with a model that does not fit in 12 GB of graphics memory:
 
 <p align="center">
   <picture>
@@ -232,7 +243,7 @@ Against llama.cpp, with a model that does not fit in 12 GB of graphics memory:
 <summary><b>The numbers and how they were measured</b></summary>
 
 These are the original project's measurements.
-They were not repeated for this fork.
+They were not repeated with RustyStrata.
 
 Qwen3.6-35B-A3B on an RTX 3060 12 GB (Ryzen 5 7600X, 32 GB RAM), CUDA, greedy, against llama.cpp tuned for the same file.
 
@@ -262,7 +273,7 @@ Decode is writing the reply, and prefill is reading the prompt.
 | [Two machines](docs/RPC.md) | Run some layers on another computer's graphics card |
 | [LoRA](docs/LORA.md) | LoRA adapters |
 
-[All docs](docs/README.md) · [Roadmap of the original project](ROADMAP.md) · [Thanks](THANKS.md)
+[All docs](docs/README.md) · [Thanks](THANKS.md) · [Report a problem](https://github.com/codename-zen/RustyStrata/issues)
 
 ## Development
 
@@ -289,6 +300,7 @@ CI only builds, so run the tests before a pull request.
 
 ## License
 
-[RustingStrata License 1.0](LICENSE.md), copyright (c) 2026 Vasyl Trefilov, the original author.
+[RustingStrata License 1.0](LICENSE.md), copyright (c) 2026 Vasyl Trefilov, the author of the original [RustingStrata](https://github.com/RustingStudio/RustingStrata).
+RustyStrata is a modified version and stays under the same license.
 You may use, change and share it, also for commercial services, as long as you keep the license and the credit.
-You may not sell RustingStrata itself.
+You may not sell RustingStrata or RustyStrata itself.
