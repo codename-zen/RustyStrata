@@ -122,7 +122,7 @@ impl VisionProjector {
         let n_patches = nx.saturating_mul(ny).saturating_mul(m).saturating_mul(m);
         let headroom = 128 << 20;
         match c.kind {
-            ProjectorKind::Qwen3Vl => {
+            ProjectorKind::Qwen3Vl | ProjectorKind::MuseGlimmer => {
                 let e = c.n_embd;
                 let ff = c.n_ff.next_multiple_of(64);
                 let act = 5usize.saturating_mul(4).saturating_mul(n_patches).saturating_mul(e)
@@ -265,7 +265,8 @@ fn encode_qwen3vl(p: &VisionProjector, img: &PreprocessedImage, img1: Option<&Pr
     let base = 10000.0f32;
     let scale = 1.0 / (c.d_head as f32).sqrt();
     static BLOCKS_OFF: AtomicBool = AtomicBool::new(false);
-    let on = on_gpu(&BLOCKS_OFF, |b| qwen3vl_blocks_gpu(b, p, &mut x, n_patches, mx)).is_some();
+    let tokens = VitTokens { windows: vec![Window { start: 0, len: n_patches, width: mx, x: 0, y: 0 }], every: 0, merge: m, split: false };
+    let on = on_gpu(&BLOCKS_OFF, |b| vit_blocks_gpu(b, p, &mut x, n_patches, &tokens)).is_some();
     for il in (0..c.n_layer).filter(|_| !on) {
         let ln1w = p.model.to_f32(&format!("v.blk.{il}.ln1.weight"))?;
         let ln1b = p.model.to_f32(&format!("v.blk.{il}.ln1.bias"))?;
@@ -855,7 +856,18 @@ fn encode_muse_glimmer(p: &VisionProjector, img: &PreprocessedImage) -> anyhow::
     let mut group_ranges = Vec::with_capacity(sp_slens.len());
     let mut off = 0usize;
     for &len in &sp_slens { group_ranges.push((off, off + len)); off += len; }
-    for il in 0..c.n_layer {
+    let windows = group_ranges.iter().map(|&(a, b)| {
+        let (x, y) = (sp_perm[a] % grid_w, sp_perm[a] / grid_w);
+        Window { start: a, len: b - a, width: win.min(grid_w - x), x, y }
+    }).collect();
+    let tokens = VitTokens { windows, every: sparse_factor, merge: 1, split: true };
+    static BLOCKS_OFF: AtomicBool = AtomicBool::new(false);
+    let on = c.rope_theta == 10000.0 && on_gpu(&BLOCKS_OFF, |b| {
+        let fits = tokens.windows.len() == 1 || b.vit_windows();
+        if fits { vit_blocks_gpu(b, p, &mut x, n_tok, &tokens)?; }
+        Ok(fits)
+    }) == Some(true);
+    for il in (0..c.n_layer).filter(|_| !on) {
         let ln1w = p.model.to_f32(&format!("v.blk.{il}.ln1.weight"))?;
         let ln1b = p.model.to_f32(&format!("v.blk.{il}.ln1.bias"))?;
         let h = layer_norm_all(&x, n_embd, &ln1w, &ln1b, c.eps);
@@ -1148,9 +1160,17 @@ fn upload_weight(b: &dyn Backend, w: &Tensor) -> anyhow::Result<(GpuTensor, usiz
     })
 }
 
-/// Qwen3-VL transformer blocks on the GPU, as the CPU loop in `encode_qwen3vl` does them. x goes up once and comes
+/// A run of tokens that attend to each other: `width` blocks a row, the first at block (`x`, `y`) of the image.
+struct Window { start: usize, len: usize, width: usize, x: usize, y: usize }
+
+/// How a tower's tokens lie, for `vit_blocks_gpu`. `every`: only each `every`-th layer and the last attend across the
+/// windows (0: they all do). `merge`: tokens come in blocks of `merge` x `merge`. `split`: Q, K and V are tensors of
+/// their own, and RoPE turns adjacent pairs, the first half of a head by the column.
+struct VitTokens { windows: Vec<Window>, every: usize, merge: usize, split: bool }
+
+/// Transformer blocks on the GPU, as the CPU loops in `encode_qwen3vl` and `encode_muse_glimmer` do them. x goes up once and comes
 /// back once: with each matmul and the attention on their own, the host copies took most of the time (RustingStrata#149).
-fn qwen3vl_blocks_gpu(b: &dyn Backend, p: &VisionProjector, x: &mut [f32], n: usize, mx: usize) -> anyhow::Result<()> {
+fn vit_blocks_gpu(b: &dyn Backend, p: &VisionProjector, x: &mut [f32], n: usize, tokens: &VitTokens) -> anyhow::Result<()> {
     let c = &p.model.cfg;
     let e = c.n_embd;
     anyhow::ensure!(n <= 65535 && x.len() == n * e && c.n_head * c.d_head == e, "vision: {n} patches or the head shape do not fit the GPU blocks");
@@ -1168,7 +1188,7 @@ fn qwen3vl_blocks_gpu(b: &dyn Backend, p: &VisionProjector, x: &mut [f32], n: us
     let f = |buf: &crate::backend::Buf, row: usize, width: usize| buf.addr() + (4 * row * width) as u64;
     // y = act(W src + bias) for rows r..r + m; src rows `xs` floats apart, y rows `ys`.
     let linear = |gw: &GpuTensor, bias: u64, m: usize, src: u64, xs: usize, y: u64, ys: usize, act: i32| -> anyhow::Result<()> {
-        b.gemm_dense(gw, m, src, xs, y, ys, 0)?;
+        b.gemm_dense(gw, m, src, xs, y, ys, crate::backend::FLOAT_X)?;
         b.vit_bias(y, ys, bias, m, gw.rows, act)
     };
     let scale = 1.0 / (c.d_head as f32).sqrt();
@@ -1182,24 +1202,51 @@ fn qwen3vl_blocks_gpu(b: &dyn Backend, p: &VisionProjector, x: &mut [f32], n: us
             anyhow::ensure!(t.cols == cols && t.rows == rows, "vision: {s} is {}x{}, not {cols}x{rows}", t.cols, t.rows);
             Ok(())
         };
-        for (s, cols, rows) in [("attn_qkv.weight", e, 3 * e), ("attn_out.weight", e, e), ("ffn_up.weight", e, c.n_ff), ("ffn_down.weight", c.n_ff, e)] {
+        let split = [("attn_q", 1), ("attn_k", 1), ("attn_v", 1)];
+        let proj: &[(&str, usize)] = if tokens.split { &split } else { &[("attn_qkv", 3)] };
+        for (s, m) in proj {
+            shape(&format!("{s}.weight"), e, m * e)?;
+            anyhow::ensure!(p.model.to_f32(&name(&format!("{s}.bias")))?.len() == m * e, "vision: {s}.bias is not {} long", m * e);
+        }
+        for (s, cols, rows) in [("attn_out.weight", e, e), ("ffn_up.weight", e, c.n_ff), ("ffn_down.weight", c.n_ff, e)] {
             shape(s, cols, rows)?;
         }
-        for (s, len) in [("ln1.weight", e), ("ln1.bias", e), ("ln2.weight", e), ("ln2.bias", e), ("attn_qkv.bias", 3 * e), ("attn_out.bias", e), ("ffn_up.bias", c.n_ff), ("ffn_down.bias", e)] {
+        for (s, len) in [("ln1.weight", e), ("ln1.bias", e), ("ln2.weight", e), ("ln2.bias", e), ("attn_out.bias", e), ("ffn_up.bias", c.n_ff), ("ffn_down.bias", e)] {
             anyhow::ensure!(p.model.to_f32(&name(s))?.len() == len, "vision: {s} is not {len} long");
         }
-        let qkv = p.model.tensor(&name("attn_qkv.weight"))?;
-        let qkv_b = vec(name("attn_qkv.bias"))?;
-        let rb = qkv.data.len() / qkv.rows;
         let mut keep = Vec::new();
-        for (j, dst) in [&q, &k, &v].into_iter().enumerate() {
-            let wj = Tensor { ty: qkv.ty, cols: qkv.cols, rows: e, data: &qkv.data[j * e * rb..(j + 1) * e * rb], scale: qkv.scale };
-            keep.push(upload_weight(b, &wj)?.0);
-            linear(&keep[j], qkv_b.addr() + (4 * j * e) as u64, n, h.addr(), e, dst.addr(), e, 0)?;
+        if tokens.split {
+            // The kernel turns (i, i + hd / 2), the first quarter by the row.
+            let (hd, half, sec) = (c.d_head, c.d_head / 2, c.d_head / 4);
+            let from = |i: usize| { let j = i % half; (if j < sec { half + 2 * j } else { 2 * (j - sec) }) + i / half };
+            for (s, dst) in [("attn_q", &q), ("attn_k", &k), ("attn_v", &v)] {
+                let (t, bias) = (p.model.tensor(&name(&format!("{s}.weight")))?, p.model.to_f32(&name(&format!("{s}.bias")))?);
+                let turned = s != "attn_v";
+                let (data, bias) = if turned {
+                    (std::borrow::Cow::Owned(t.reorder_heads(hd, from)?), (0..e).map(|i| bias[i / hd * hd + from(i % hd)]).collect())
+                } else { (std::borrow::Cow::Borrowed(t.data), bias) };
+                keep.push((upload_weight(b, &Tensor { data: &data, ..t })?.0, put(b, &bias)?));
+                let (gw, gb) = keep.last().unwrap();
+                linear(gw, gb.addr(), n, h.addr(), e, dst.addr(), e, 0)?;
+            }
+        } else {
+            let qkv = p.model.tensor(&name("attn_qkv.weight"))?;
+            let qkv_b = vec(name("attn_qkv.bias"))?;
+            let rb = qkv.data.len() / qkv.rows;
+            for (j, dst) in [&q, &k, &v].into_iter().enumerate() {
+                let wj = Tensor { ty: qkv.ty, cols: qkv.cols, rows: e, data: &qkv.data[j * e * rb..(j + 1) * e * rb], scale: qkv.scale };
+                keep.push((upload_weight(b, &wj)?.0, qkv_b.clone()));
+                linear(&keep[j].0, qkv_b.addr() + (4 * j * e) as u64, n, h.addr(), e, dst.addr(), e, 0)?;
+            }
         }
-        b.vit_rope(q.addr(), n, c.n_head, c.d_head, c.n_merge, mx, 10000.0)?;
-        b.vit_rope(k.addr(), n, c.n_head, c.d_head, c.n_merge, mx, 10000.0)?;
-        b.vit_attn(q.addr(), k.addr(), v.addr(), h.addr(), n, c.n_head, c.d_head, scale)?;
+        for w in &tokens.windows {
+            for buf in [&q, &k] { b.vit_rope_at(f(buf, w.start, e), w.len, c.n_head, c.d_head, tokens.merge, w.width, 10000.0, [w.x, w.y])?; }
+        }
+        if tokens.every == 0 || (il + 1) % tokens.every == 0 || il + 1 == c.n_layer {
+            b.vit_attn(q.addr(), k.addr(), v.addr(), h.addr(), n, c.n_head, c.d_head, scale)?;
+        } else {
+            for w in &tokens.windows { b.vit_attn(f(&q, w.start, e), f(&k, w.start, e), f(&v, w.start, e), f(&h, w.start, e), w.len, c.n_head, c.d_head, scale)?; }
+        }
         let (wo, ob) = (w("attn_out.weight")?, vec(name("attn_out.bias"))?);
         linear(&wo, ob.addr(), n, h.addr(), e, q.addr(), e, 0)?;
         b.add(xb.addr(), q.addr(), n * e)?;
@@ -1231,7 +1278,7 @@ fn matmul(w: &Tensor, x: &[f32], n: usize, out: &mut [f32]) {
             put(b, &p)?
         };
         let y = b.alloc(4 * out.len())?;
-        b.gemm_dense(&gw, n, xb.addr(), cols, y.addr(), w.rows, 0)?;
+        b.gemm_dense(&gw, n, xb.addr(), cols, y.addr(), w.rows, crate::backend::FLOAT_X)?;
         get(b, &y, out)
     });
     if done.is_none() { w.matmul_tiled(x, n, out); }

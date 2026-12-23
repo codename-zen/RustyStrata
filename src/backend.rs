@@ -117,6 +117,9 @@ pub const SAME_X: i32 = 4;
 /// that sums the products in another order than the prefill GEMM. Paths of a single request leave it clear: their bits
 /// do not change.
 pub const BATCHED: i32 = 8;
+/// `gemm_dense` flag: multiply x as f16 also for a weight type whose GEMM reads it as int8. The large outliers in the
+/// activations of some vision towers leave their neighbours no int8 steps. A backend may ignore it.
+pub const FLOAT_X: i32 = 64;
 /// Cache a MoE layer's gate/up input separately from the staged down projections on CUDA.
 pub const MOE_GATE_X: i32 = 16;
 
@@ -731,6 +734,13 @@ pub trait Backend: Send {
     fn vit_bias(&self, _y: u64, _stride: usize, _bias: u64, _rows: usize, _cols: usize, _act: i32) -> anyhow::Result<()> { anyhow::bail!("{}: vit_bias not implemented", self.name()) }
     /// `ops::rope_vision` of Qwen3-VL tokens in 2x2 merge order (`m` the merge size, `mx` merged blocks a row), x
     /// [n][nh][hd]. n <= 65535.
+    /// `vit_rope` of a window of the image whose first patch is at column `at[0]`, row `at[1]`.
+    fn vit_rope_at(&self, x: u64, n: usize, nh: usize, hd: usize, m: usize, mx: usize, base: f32, at: [usize; 2]) -> anyhow::Result<()> {
+        anyhow::ensure!(at == [0, 0], "{}: no vision RoPE for windows", self.name());
+        self.vit_rope(x, n, nh, hd, m, mx, base)
+    }
+    /// Whether `vit_rope_at` takes a window that does not start at the image's corner.
+    fn vit_windows(&self) -> bool { false }
     fn vit_rope(&self, _x: u64, _n: usize, _nh: usize, _hd: usize, _m: usize, _mx: usize, _base: f32) -> anyhow::Result<()> { anyhow::bail!("{}: vit_rope not implemented", self.name()) }
     fn vit_attn(&self, _q: u64, _k: u64, _v: u64, _out: u64, _n: usize, _nh: usize, _hd: usize, _scale: f32) -> anyhow::Result<()> { anyhow::bail!("{}: vision attention not implemented", self.name()) }
     /// Whether `ink_slots` and `ink_ffn_sum_mb` exist here.

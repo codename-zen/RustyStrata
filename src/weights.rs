@@ -35,21 +35,25 @@ impl<'a> Tensor<'a> {
         }
     }
 
-    /// The bytes of a Q or K projection (or, one row, of their norm) with each head's outputs reordered from the pairs
-    /// (2i, 2i + 1) RoPE turns in some models to the (i, i + hd / 2) the GPU kernels turn. Attention only sees dot
-    /// products of the two, which the same reordering of both keeps.
-    pub fn pairs_to_halves(&self, hd: usize) -> anyhow::Result<Vec<u8>> {
-        // Whole rows of a matrix, or the values of a norm.
+    /// The bytes of a Q or K projection (or, one row, of their norm or bias) with the outputs of each head of `hd`
+    /// reordered: output i comes from `from(i)`. Attention only sees dot products of the two, which the same order of
+    /// both keeps, so a model whose RoPE turns other pairs than the kernels do needs no kernels of its own.
+    pub fn reorder_heads(&self, hd: usize, from: impl Fn(usize) -> usize) -> anyhow::Result<Vec<u8>> {
+        // Whole rows of a matrix, or the values of a vector.
         let (n, unit) = if self.rows > 1 { (self.rows, self.row_bytes()) } else { (self.cols, 4) };
-        anyhow::ensure!(n % hd == 0 && self.data.len() == n * unit && (self.rows > 1 || self.ty == GgmlType::F32),
+        anyhow::ensure!(hd > 0 && n % hd == 0 && self.data.len() == n * unit && (self.rows > 1 || self.ty == GgmlType::F32),
             "a {} {}x{} tensor has no heads of {hd} to reorder", self.ty.name(), self.rows, self.cols);
         let mut out = Vec::with_capacity(self.data.len());
         for r in 0..n {
-            let (head, i) = (r / hd * hd, r % hd);
-            let from = head + if i < hd / 2 { 2 * i } else { 2 * i - hd + 1 };
-            out.extend_from_slice(&self.data[from * unit..(from + 1) * unit]);
+            let at = (r / hd * hd + from(r % hd)) * unit;
+            out.extend_from_slice(&self.data[at..at + unit]);
         }
         Ok(out)
+    }
+
+    /// `reorder_heads` from the pairs (2i, 2i + 1) that RoPE turns in some models to the (i, i + hd / 2) of the kernels.
+    pub fn pairs_to_halves(&self, hd: usize) -> anyhow::Result<Vec<u8>> {
+        self.reorder_heads(hd, |i| if i < hd / 2 { 2 * i } else { 2 * i - hd + 1 })
     }
 
     /// Borrow the native F32 values when the mapped tensor needs no conversion.

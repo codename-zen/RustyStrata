@@ -4,11 +4,12 @@
 use rustystrata::vision::{VisionProjector, use_gpu};
 use std::path::Path;
 
-const MMPROJS: [(&str, &str); 4] = [
+const MMPROJS: [(&str, &str); 5] = [
     ("STRATA_QWEN36_MMPROJ", "/home/vasylt/models/qwen36-mmproj/mmproj-BF16.gguf"),
     ("STRATA_INKLING2_MMPROJ", "/home/vasylt/models/inkling2/mmproj-F16.gguf"),
     ("STRATA_GEMMA4_MMPROJ", "/home/vasylt/models/gemma4-26b/mmproj-F16.gguf"),
     ("STRATA_GEMMA4UV_MMPROJ", "/home/vasylt/models/gemma4-uv-0.8b/gemma-4-unified-0.8B-tiny.mmproj-f16.gguf"),
+    ("STRATA_MUSE_MMPROJ", "/home/vasylt/models/muse-glimmer/mmproj-Q8_0.gguf"),
 ];
 
 #[test]
@@ -16,28 +17,36 @@ fn gpu_encode_matches_cpu() {
     // STRATA_TEST_BACKENDS=vulkan tests the Vulkan encoder; else CUDA.
     let kind = std::env::var("STRATA_TEST_BACKENDS").ok().filter(|k| k.as_str() == "vulkan");
     if let Err(e) = rustystrata::backend::open(kind.as_deref(), 0) { eprintln!("skip: no GPU ({e:#})"); return; }
-    let img = image::RgbImage::from_fn(448, 336, |x, y| image::Rgb([(x % 256) as u8, (y * 3 % 256) as u8, ((x ^ y) % 256) as u8]));
-    let projs: Vec<_> = MMPROJS.iter().filter_map(|(var, def)| {
+    let pattern = |w, h| image::RgbImage::from_fn(w, h, |x, y| image::Rgb([(x % 256) as u8, (y * 3 % 256) as u8, ((x ^ y) % 256) as u8]));
+    // The second is wider than Muse Glimmer's 64-patch window: most of its layers then attend window by window.
+    let imgs = [pattern(448, 336), pattern(1200, 160)];
+    let projs: Vec<(VisionProjector, image::RgbImage)> = MMPROJS.iter().filter_map(|(var, def)| {
         let p = std::env::var(var).unwrap_or_else(|_| def.to_string());
         if !Path::new(&p).exists() { eprintln!("skip: {p} missing"); return None; }
-        Some(VisionProjector::open(Path::new(&p)).expect("open mmproj"))
-    }).collect();
-    let pre: Vec<_> = projs.iter().map(|p| p.preprocess(&img).unwrap()).collect();
+        let open = || VisionProjector::open(Path::new(&p)).expect("open mmproj");
+        Some(imgs.iter().take(if *var == "STRATA_MUSE_MMPROJ" { 2 } else { 1 }).map(|i| (open(), i.clone())).collect::<Vec<_>>())
+    }).flatten().collect();
+    let pre: Vec<_> = projs.iter().map(|(p, img)| p.preprocess(img).unwrap()).collect();
+    let projs: Vec<_> = projs.into_iter().map(|p| p.0).collect();
     let cpu: Vec<_> = projs.iter().zip(&pre).map(|(p, i)| p.encode(i).unwrap()).collect();
     use_gpu(kind, 0, 0);
     for ((p, i), want) in projs.iter().zip(&pre).zip(&cpu) {
         let got = p.encode(i).unwrap();
         assert_eq!(got.len(), want.len());
+        let mut mean = 0f64;
         let worst = got.iter().zip(want).enumerate().map(|(row, (a, b))| {
             assert_eq!(a.len(), b.len());
             let dot: f64 = a.iter().zip(b).map(|(x, y)| (*x as f64) * (*y as f64)).sum();
             let n = |v: &[f32]| v.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
             let cosine = dot / (n(a) * n(b));
             assert!(cosine.is_finite(), "{}: non-finite cosine at token {row}", p.cfg().projector_type);
+            mean += cosine / got.len() as f64;
             cosine
         }).fold(1f64, f64::min);
-        eprintln!("{}: {} tokens, lowest cosine {worst:.6}", p.cfg().projector_type, got.len());
-        assert!(worst > 0.999, "{}: GPU token cosine {worst} vs the CPU", p.cfg().projector_type);
+        eprintln!("{}: {} tokens, lowest cosine {worst:.6}, mean {mean:.6}", p.cfg().projector_type, got.len());
+        // Muse Glimmer's 50 layers amplify the f16 rounding of x in a few tokens of a picture like these.
+        let (low, avg) = if p.cfg().projector_type.starts_with("muse") { (0.99, 0.999) } else { (0.999, 0.999) };
+        assert!(worst > low && mean > avg, "{}: GPU token cosine {worst} vs the CPU", p.cfg().projector_type);
     }
 }
 

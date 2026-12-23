@@ -1338,7 +1338,7 @@ impl Vk {
             return self.gemm_half(ty, rows, cols, wd, nd, x, x_stride, y, y_stride, act, w_scale);
         }
         let (spec, grid, nk) = (self.wspec(ty), [rows.div_ceil(64), n_tiles, 1], (cols / 64) as u32);
-        let (same, batched, act) = (act & SAME_X != 0, act & BATCHED != 0, act & 3);
+        let (same, batched, float_x, act) = (act & SAME_X != 0, act & BATCHED != 0, act & crate::backend::FLOAT_X != 0, act & 3);
         if !same { self.6.lock().unwrap().key = None; }
         let mut q8 = self.q8_mutex(n_x, cols).lock().unwrap();
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);  // as on CUDA
@@ -1346,7 +1346,7 @@ impl Vk {
         // A gemm inside a batch cannot quantize x (the quantize and the gemm would not be ordered): when the cached
         // q8 rows are not x's (or, without SAME_X, may not be), use the f16 kernel (as on CUDA).
         let int8 = crate::cuda::Gpu::mmq(ty) && cols.is_multiple_of(128);
-        let f = !int8 || (!reuse && self.0.st().batch) || (self.0.coop_i8 == 0 && !self.0.dp4);
+        let f = !int8 || float_x || (!reuse && self.0.st().batch) || (self.0.coop_i8 == 0 && !self.0.dp4);
         // A dense GEMM of few workgroups runs as gemm_fs/gemmi_s (cooperative matrices only), 32 positions a
         // workgroup (as on CUDA).
         let sm = tiles == 0 && grid[0] * grid[1] < 112 && if f { self.0.coop } else { self.0.coop_i8 != 0 };
@@ -2145,8 +2145,12 @@ impl Backend for Vk {
         self.run("vit_bias", &[], [cols.div_ceil(256), rows, 1], &[&y, &bias, &(stride as u32), &(cols as u32), &act])
     }
     fn vit_rope(&self, x: u64, n: usize, nh: usize, hd: usize, m: usize, mx: usize, base: f32) -> anyhow::Result<()> {
+        self.vit_rope_at(x, n, nh, hd, m, mx, base, [0, 0])
+    }
+    fn vit_windows(&self) -> bool { true }
+    fn vit_rope_at(&self, x: u64, n: usize, nh: usize, hd: usize, m: usize, mx: usize, base: f32, at: [usize; 2]) -> anyhow::Result<()> {
         let ts = base.powf(-2.0 / (hd / 2) as f32);
-        self.run("vit_rope", &[], [n, 1, 1], &[&x, &(nh as u32), &(hd as u32), &(m as u32), &(mx as u32), &ts])
+        self.run("vit_rope", &[], [n, 1, 1], &[&x, &(nh as u32), &(hd as u32), &(m as u32), &(mx as u32), &ts, &(at[0] as u32), &(at[1] as u32)])
     }
     fn vit_attn(&self, q: u64, k: u64, v: u64, out: u64, n: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
         ensure!(hd > 0 && hd <= 128, "vit_attn: head dim {hd} not supported");
