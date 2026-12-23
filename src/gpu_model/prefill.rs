@@ -772,6 +772,15 @@ impl GpuModel<'_> {
             }
             return Ok(logits);
         }
+        // A model that checks 16 tokens in the time of three reads a short prompt that way too.
+        if self.gemm_r && self.mtp.is_none() {
+            for ch in tokens.chunks(crate::backend::GEMM_R_MAX) {
+                logits = self.verify(ch)?.pop().unwrap();
+                // The last row's hidden state in row 0 of `x`, as after `step`.
+                if ch.len() > 1 { let ne = self.m.cfg.n_embd; self.gpu.dtod(&self.x, 4 * (ch.len() - 1) * ne, &self.x, 0, 4 * ne)?; }
+            }
+            return Ok(logits);
+        }
         for &t in tokens {
             // The draft head's entry for `t` pairs it with the hidden state of the token before (row 0 of `x`).
             if self.pos > 0 && self.mtp_synced() { let r = self.row_ptr(0); self.mtp_run(&[t], r, false)?; }
@@ -795,7 +804,7 @@ impl GpuModel<'_> {
         let chunk = match self.pf.as_ref() { Some(p) => p.chunk, None => anyhow::bail!("prefill pass without a prefill buffer") };
         anyhow::ensure!(toks.len() <= chunk, "prefill pass of {} tokens into a buffer of {chunk}", toks.len());
         let tl0 = std::time::Instant::now();
-        self.dflash_commit_ctx()?;
+        self.dflash_flush()?;
         if let Some((_, first)) = &self.pf_mrope {
             if self.pf_mrope_buf.is_none() { self.pf_mrope_buf = Some(self.gpu.zeros::<i32>(8 * self.pf_rows_max())?); }
             self.gpu.put(first, self.pf_mrope_buf.as_ref().unwrap(), 0)?;

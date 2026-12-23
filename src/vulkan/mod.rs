@@ -1283,7 +1283,7 @@ impl Vk {
     /// Whether a dense GEMM runs as `gemm_half`: a large matrix, and enough positions that writing its weights out as f16
     /// once costs less than decoding them again in every workgroup. Measured on RDNA 4 only, so only AMD's 16 x 16 x 16 cards.
     fn half_gemm(&self, rows: usize, cols: usize, nd: usize) -> bool {
-        self.0.coop_i8 == 16 && self.0.llama == 0 && rows * cols >= 16 << 20 && cols % 64 == 0 && rows % 4 == 0 && nd >= 256 && !self.0.st().batch
+        self.0.coop_i8 == 16 && self.0.llama == 0 && rows * cols >= 16 << 20 && cols % 64 == 0 && rows % 4 == 0 && nd >= 128 && !self.0.st().batch
             && std::env::var_os("STRATA_VK_NO_HALF").is_none()
     }
 
@@ -1913,7 +1913,7 @@ impl Backend for Vk {
     }
     fn topk_rows(&self, x: u64, n: usize, rows: usize, k: usize) -> anyhow::Result<Option<Vec<(u32, f32)>>> {
         const PARTS: usize = 32;
-        const MAX_K: usize = 32;
+        const MAX_K: usize = 64;
         const MAX_ROWS: usize = 32;
         const PART_OFF: usize = 65536;
         if k == 0 || k > n || k > MAX_K || rows == 0 || rows > MAX_ROWS || n == 0 || n > i32::MAX as usize {

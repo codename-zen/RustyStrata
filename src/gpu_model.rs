@@ -611,8 +611,12 @@ struct DFlashGpu {
     markov: Option<DSparkMarkov>,
     /// Number of verified target tokens already committed into `layers[*].kc/vc`.
     pos: usize,
-    /// Number of verified target rows (`0..=TMAX`) in `th` waiting to be committed to `layers[*].kc/vc`.
+    /// Rows of `feat` the last forward left that hold verified tokens (`0..=TMAX`).
     pend_ctx: usize,
+    /// Rows of verified tokens put aside from earlier forwards, and how many: `dflash_flush` adds them to the K/V
+    /// together when something reads it, since a row costs a sixteenth of what it does alone.
+    wait: Buf,
+    waiting: usize,
     short: Option<Shortlist>,
     short_oob: std::cell::Cell<u64>,
     use_short: std::cell::Cell<bool>,
@@ -1578,6 +1582,8 @@ impl<'a> GpuModel<'a> {
                     markov,
                     pos: 0,
                     pend_ctx: 0,
+                    wait: gpu.zeros::<f32>(TMAX * dc.target_layer_ids.len() * c.n_embd)?,
+                    waiting: 0,
                     short,
                     short_oob: std::cell::Cell::new(0),
                     use_short: std::cell::Cell::new(has_short),
@@ -1704,7 +1710,11 @@ impl<'a> GpuModel<'a> {
         if c.attn_gate {
             sizes.push(("ag", att_dim));
             // Room for the f16 rows of `Backend::half_rows`.
-            for (name, n) in &mut sizes { if matches!(*name, "hq" | "ffq" | "attq") { *n = *n * 16 / 9; } }
+            let fc = c.dflash.as_ref().map_or(0, |d| d.target_layer_ids.len() * c.n_embd);
+            for (name, n) in &mut sizes {
+                if *name == "ffq" { *n = (*n).max(fc * 9 / 32); }
+                if matches!(*name, "hq" | "ffq" | "attq") { *n = *n * 16 / 9; }
+            }
         }
         if qsa_on { sizes.extend([("ik", QSA_D), ("iq", QSA_H * QSA_D), ("iqn", QSA_H * QSA_D)]); }
         if c.hc_n > 0 {
@@ -2114,7 +2124,7 @@ impl<'a> GpuModel<'a> {
         }
         if let Some(df) = self.dflash.as_mut() {
             df.pos = 0;
-            df.pend_ctx = 0;
+            (df.pend_ctx, df.waiting) = (0, 0);
             df.short_oob.set(0);
             df.use_short.set(df.short.is_some());
             df.cur_block.set(df.cfg.block_size);
@@ -3172,19 +3182,19 @@ impl<'a> GpuModel<'a> {
     /// 2) Zero-clone `verify_flat` + in-place `pick_mut`/`accept_mut` fallback otherwise.
     fn verify_spec_sampled(&mut self, toks: &[u32], smp: &mut Sampler) -> anyhow::Result<(usize, u32)> {
         let (m, nvoc) = (toks.len() - 1, self.m.cfg.n_vocab);
-        const K_GPU: usize = 32;
-        if smp.can_use_topk(K_GPU) && std::env::var_os("STRATA_NO_GPU_TOPK").is_none() {
+        let k_gpu = if smp.can_use_topk(32) { 32 } else { 64 };
+        if smp.can_use_topk(k_gpu) && std::env::var_os("STRATA_NO_GPU_TOPK").is_none() {
             self.verify_run(toks)?;
             let t = self.tail();
-            let mut tk = t.gpu.topk_rows(t.logits.addr(), nvoc, toks.len(), K_GPU)?;
+            let mut tk = t.gpu.topk_rows(t.logits.addr(), nvoc, toks.len(), k_gpu)?;
             if t.finish(toks.len(), gq_min(self.pos, toks.len()), None)? {
-                tk = t.gpu.topk_rows(t.logits.addr(), nvoc, toks.len(), K_GPU)?;
+                tk = t.gpu.topk_rows(t.logits.addr(), nvoc, toks.len(), k_gpu)?;
             }
             self.after_forward(toks.len())?;
             if let Some(tk) = tk {
                 let mut n = 0;
                 loop {
-                    let row_tk = &tk[n * K_GPU..(n + 1) * K_GPU];
+                    let row_tk = &tk[n * k_gpu..(n + 1) * k_gpu];
                     if n == m {
                         if let Some(x) = smp.pick_topk(row_tk)? { return Ok((n, x as u32)); }
                         let mut row = self.tail().gpu.get::<f32>(&self.tail().logits, n * nvoc, nvoc)?;
@@ -3220,8 +3230,11 @@ impl<'a> GpuModel<'a> {
         }
     }
 
+    /// Whether `step_sampled` can draw from the GPU's top logits, so that a step does not copy back a whole row.
+    pub fn next_on_gpu(&self, smp: &Sampler) -> bool { smp.can_use_topk(64) && self.gpu.name() == "vulkan" }
+
     /// Single-token sampled step (`smp.temp > 0`) using GPU `topk_rows` when eligible.
-    fn step_sampled(&mut self, t: u32, smp: &mut Sampler) -> anyhow::Result<u32> {
+    pub fn step_sampled(&mut self, t: u32, smp: &mut Sampler) -> anyhow::Result<u32> {
         Ok(self.verify_spec_sampled(&[t], smp)?.1)
     }
 
@@ -3280,7 +3293,7 @@ impl<'a> GpuModel<'a> {
 
     /// Save the DeltaNet and conv states (KV needs no copy: rewinding `pos` is enough).
     pub fn save_state(&mut self) -> anyhow::Result<()> {
-        self.dflash_commit_ctx()?;
+        self.dflash_flush()?;
         let g = &self.gpu;
         if self.saved.is_empty() { self.saved = alloc_saved(&**g, &self.layers, self.seqs.len() > 1)?; }
         let mut it = self.saved.iter();
@@ -3988,7 +4001,7 @@ impl<'a> GpuModel<'a> {
         }
         if let Some(df) = self.dflash.as_mut() {
             df.pos = self.pos;
-            df.pend_ctx = 0;
+            (df.pend_ctx, df.waiting) = (0, 0);
         }
         for r in &mut self.rpc { r.send(rpc::RESTORE_STATE, &[])?; }
         if let Some(n) = self.next.as_mut() { n.restore_state()?; }
@@ -4088,15 +4101,6 @@ impl<'a> GpuModel<'a> {
         }
         if let Some(eg) = self.mtp.as_ref().and_then(|h| h.eagle.as_ref()) {
             self.mv(&eg.fc, eg.feat.addr(), 3 * ne, eg.cur_g.addr(), ne, nt)?;
-        }
-        if let Some(df) = &self.dflash {
-            let n_ids = df.cfg.target_layer_ids.len();
-            if vg && df.fc.cols % 64 == 0 {
-                g.gemm_dense(&df.fc, nt, df.feat.addr(), n_ids * ne, df.x.addr(), ne, 0)?;
-            } else {
-                self.mv(&df.fc, df.feat.addr(), n_ids * ne, df.x.addr(), ne, nt)?;
-            }
-            g.rms_norm(df.x.addr(), ne, df.hidden_norm.ptr, df.th.addr(), ne, ne, nt, df.cfg.eps)?;
         }
         if out_gemm {
             g.gemm_dense(out_w, nt, p("h"), ne, self.logits.addr(), c.n_vocab, 0)?;
@@ -4225,14 +4229,33 @@ impl<'a> GpuModel<'a> {
         Ok(t.gpu.get::<f32>(&t.logits, 0, self.m.cfg.n_vocab)?)
     }
 
+    /// Put the last forward's features aside for `dflash_flush`, before the next forward overwrites them.
     pub(super) fn dflash_commit_ctx(&mut self) -> anyhow::Result<()> {
-        if self.next.is_some() {
-            return self.tail_mut().dflash_commit_ctx();
-        }
+        if self.next.is_some() { return self.tail_mut().dflash_commit_ctx(); }
         let Some(df) = self.dflash.as_ref() else { return Ok(()) };
-        if df.pend_ctx == 0 { return Ok(()); }
         let nt = df.pend_ctx;
-        let start_pos = df.pos;
+        if nt == 0 { return Ok(()); }
+        if df.waiting > 0 && df.waiting + nt > crate::backend::GEMM_R_MAX.min(TMAX) { self.dflash_commit_waiting()?; }
+        let df = self.dflash.as_mut().unwrap();
+        let row = df.feat.len() / TMAX;
+        self.gpu.dtod(&df.feat, 0, &df.wait, df.waiting * row, nt * row)?;
+        df.waiting += nt;
+        df.pend_ctx = 0;
+        Ok(())
+    }
+
+    /// Everything verified so far into the drafter's K/V.
+    pub(super) fn dflash_flush(&mut self) -> anyhow::Result<()> {
+        if self.next.is_some() { return self.tail_mut().dflash_flush(); }
+        self.dflash_commit_ctx()?;
+        self.dflash_commit_waiting()
+    }
+
+    /// The rows `dflash_commit_ctx` put aside into the drafter's K/V.
+    fn dflash_commit_waiting(&mut self) -> anyhow::Result<()> {
+        let Some(df) = self.dflash.as_ref() else { return Ok(()) };
+        let (nt, start_pos) = (df.waiting, df.pos);
+        if nt == 0 { return Ok(()); }
         anyhow::ensure!(start_pos + nt <= self.ctx, "dflash KV full ({} + {nt} > {})", start_pos, self.ctx);
         let steps: Vec<i32> = (0..nt).flat_map(|t| [(start_pos + t) as i32, 0]).collect();
         self.gpu.put(&steps, &df.ctx_step, 0)?;
@@ -4244,7 +4267,7 @@ impl<'a> GpuModel<'a> {
         }
         let df = self.dflash.as_mut().unwrap();
         df.pos += nt;
-        df.pend_ctx = 0;
+        df.waiting = 0;
         Ok(())
     }
 
@@ -4254,11 +4277,21 @@ impl<'a> GpuModel<'a> {
         let g = &self.gpu;
         let (ne, nkv, hd, eps) = (dc.n_embd, dc.n_head_kv, dc.head_dim, dc.eps);
         let kv = nkv * hd;
-        let use_gemm = std::env::var_os("STRATA_DFLASH_GEMM").is_some_and(|v| v != "0") && nt >= 8 && df.layers[0].k.cols % 64 == 0;
+        let it = self.in_registers(nt);
+        let use_gemm = !it && std::env::var_os("STRATA_DFLASH_GEMM").is_some_and(|v| v != "0") && nt >= 8 && df.layers[0].k.cols % 64 == 0;
         let hq = self.bufs["hq"].addr();
-        if !use_gemm {
-            g.quant_xq(df.th.addr(), ne, ne, nt, hq)?;
+        let nf = dc.target_layer_ids.len() * self.m.cfg.n_embd;
+        if it {
+            // The f16 rows of the wide input go where the swiglu's do ("ffq", as wide as `fc` or wider: see `sizes`).
+            g.half_rows(df.wait.addr(), nf, nf, nt, self.bufs["ffq"].addr())?;
+            g.gemm_r(&df.fc, self.bufs["ffq"].addr(), df.x.addr(), ne, nt)?;
+        } else if self.verify_gemm(nt) && df.fc.cols % 64 == 0 {
+            g.gemm_dense(&df.fc, nt, df.wait.addr(), nf, df.x.addr(), ne, 0)?;
+        } else {
+            self.mv(&df.fc, df.wait.addr(), nf, df.x.addr(), ne, nt)?;
         }
+        g.rms_norm(df.x.addr(), ne, df.hidden_norm.ptr, df.th.addr(), ne, ne, nt, eps)?;
+        if it { g.half_rows(df.th.addr(), ne, ne, nt, hq)?; } else if !use_gemm { g.quant_xq(df.th.addr(), ne, ne, nt, hq)?; }
         let off = |li: usize| (4 * li * nt * kv) as u64;
         if use_gemm {
             for (li, dl) in df.layers.iter().enumerate() {
@@ -4276,7 +4309,10 @@ impl<'a> GpuModel<'a> {
             g.batch(&mut || {
                 for (li, dl) in df.layers.iter().enumerate() {
                     let o = off(li);
-                    g.gemvq2(&dl.k, &dl.v, df.th.addr(), ne, hq, df.k_ctx.addr() + o, df.v_ctx.addr() + o, nt)?;
+                    if it {
+                        g.gemm_r(&dl.k, hq, df.k_ctx.addr() + o, kv, nt)?;
+                        g.gemm_r(&dl.v, hq, df.v_ctx.addr() + o, kv, nt)?;
+                    } else { g.gemvq2(&dl.k, &dl.v, df.th.addr(), ne, hq, df.k_ctx.addr() + o, df.v_ctx.addr() + o, nt)?; }
                 }
                 Ok(())
             })?;
@@ -4303,22 +4339,31 @@ impl<'a> GpuModel<'a> {
         let (ne, nh, nkv, hd, eps) = (dc.n_embd, dc.n_head, dc.n_head_kv, dc.head_dim, dc.eps);
         let kv = nkv * hd;
         let scale = 1.0 / (hd as f32).sqrt();
-        let use_gemm = std::env::var_os("STRATA_DFLASH_GEMM").is_some_and(|v| v != "0") && b_len >= 8 && df.layers[0].q.cols % 64 == 0;
+        let it = self.in_registers(b_len);
+        let use_gemm = !it && std::env::var_os("STRATA_DFLASH_GEMM").is_some_and(|v| v != "0") && b_len >= 8 && df.layers[0].q.cols % 64 == 0;
         let hq = self.bufs["hq"].addr();
         let swa_step = df.step_swa.addr();
         let full_step = df.step_full.addr();
         let mut res = 0u64;
 
+        // An input of the matrices below, prepared at `q` (f16 rows for `gemm_r`, else int8), and a product with it.
+        let prep = |src: u64, n: usize, rows: usize, q: u64| if it { g.half_rows(src, n, n, rows, q) } else { g.quant_xq(src, n, n, rows, q) };
+        let mul = |w: &GpuTensor, src: u64, q: u64, y: u64, ys: usize, rows: usize| if it { g.gemm_r(w, q, y, ys, rows) } else { g.gemvq(w, src, w.cols, q, y, ys, rows) };
+        let norm_q = |x: u64, w: u64, rows: usize, res: u64| -> anyhow::Result<()> {
+            g.rms_norm_q(x, ne, w, df.h.addr(), ne, ne, rows, eps, if it { 0 } else { hq }, res)?;
+            if it { prep(df.h.addr(), ne, rows, hq)?; }
+            Ok(())
+        };
         let conv_prepare = |conv: Option<&DFlashConv>, in_buf: u64, is_gemm: bool, quantize: bool| -> anyhow::Result<u64> {
             let Some(cv) = conv else { return Ok(in_buf); };
             if is_gemm && cv.proj.cols % 64 == 0 {
                 g.gemm_dense(&cv.proj, b_len, in_buf, ne, df.conv_dyn.addr(), cv.proj.rows, 0)?;
             } else {
                 if is_gemm { g.quant_xq(in_buf, ne, ne, b_len, hq)?; }
-                g.gemvq(&cv.proj, in_buf, ne, hq, df.conv_dyn.addr(), cv.proj.rows, b_len)?;
+                mul(&cv.proj, in_buf, hq, df.conv_dyn.addr(), cv.proj.rows, b_len)?;
             }
             g.dflash2_conv(in_buf, df.conv_dyn.addr(), cv.base.ptr, df.h2.addr(), ne, dc.conv_group_size, dc.conv_kernel_size, b_len, 0)?;
-            if quantize { g.quant_xq(df.h2.addr(), ne, ne, b_len, hq)?; }
+            if quantize { prep(df.h2.addr(), ne, b_len, hq)?; }
             Ok(df.h2.addr())
         };
         let conv_finish = |conv: Option<&DFlashConv>, in_buf: u64| -> anyhow::Result<u64> {
@@ -4338,11 +4383,15 @@ impl<'a> GpuModel<'a> {
                     g.gemm_dense(&dl.v, b_len, q_in, ne, df.v_ctx.addr(), kv, crate::backend::SAME_X)
                 })?;
             } else {
-                g.rms_norm_q(df.x.addr(), ne, dl.attn_norm.ptr, df.h.addr(), ne, ne, b_len, eps, hq, res)?;
+                norm_q(df.x.addr(), dl.attn_norm.ptr, b_len, res)?;
                 res = 0;
                 let q_in = conv_prepare(dl.attn_conv.as_ref(), df.h.addr(), false, true)?;
                 g.batch(&mut || {
-                    g.gemvq(&dl.q, q_in, ne, hq, df.q.addr(), nh * hd, b_len)?;
+                    mul(&dl.q, q_in, hq, df.q.addr(), nh * hd, b_len)?;
+                    if it {
+                        mul(&dl.k, q_in, hq, df.k_ctx.addr(), kv, b_len)?;
+                        return mul(&dl.v, q_in, hq, df.v_ctx.addr(), kv, b_len);
+                    }
                     g.gemvq2(&dl.k, &dl.v, q_in, ne, hq, df.k_ctx.addr(), df.v_ctx.addr(), b_len)
                 })?;
             }
@@ -4391,19 +4440,27 @@ impl<'a> GpuModel<'a> {
                 }
             } else {
                 let attq = self.bufs["attq"].addr();
-                g.quant_xq(df.att.addr(), nh * hd, nh * hd, b_len, attq)?;
-                g.gemvq(&dl.o, df.att.addr(), nh * hd, attq, self.bufs["mix"].addr(), ne, b_len)?;
+                prep(df.att.addr(), nh * hd, b_len, attq)?;
+                mul(&dl.o, df.att.addr(), attq, self.bufs["mix"].addr(), ne, b_len)?;
                 let post_res = conv_finish(dl.attn_conv.as_ref(), self.bufs["mix"].addr())?;
-                g.rms_norm_q(df.x.addr(), ne, dl.post_norm.ptr, df.h.addr(), ne, ne, b_len, eps, hq, post_res)?;
+                norm_q(df.x.addr(), dl.post_norm.ptr, b_len, post_res)?;
                 let m_in = conv_prepare(dl.mlp_conv.as_ref(), df.h.addr(), false, true)?;
-                g.batch(&mut || g.gemvq2(&dl.gate, &dl.up, m_in, ne, hq, df.ge.addr(), df.ue.addr(), b_len))?;
-                let dq = if dl.down.ty.float_x() {
+                g.batch(&mut || {
+                    if !it { return g.gemvq2(&dl.gate, &dl.up, m_in, ne, hq, df.ge.addr(), df.ue.addr(), b_len); }
+                    mul(&dl.gate, m_in, hq, df.ge.addr(), dc.n_ff, b_len)?;
+                    mul(&dl.up, m_in, hq, df.ue.addr(), dc.n_ff, b_len)
+                })?;
+                let dq = if it {
+                    g.swiglu(df.ge.addr(), df.ue.addr(), b_len * dc.n_ff)?;
+                    prep(df.ge.addr(), dc.n_ff, b_len, self.bufs["ffq"].addr())?;
+                    self.bufs["ffq"].addr()
+                } else if dl.down.ty.float_x() {
                     g.swiglu(df.ge.addr(), df.ue.addr(), b_len * dc.n_ff)?;
                     0
                 } else {
                     g.swiglu_q(df.ge.addr(), df.ue.addr(), dc.n_ff, b_len, self.bufs["ffq"].addr())?
                 };
-                g.gemvq(&dl.down, df.ge.addr(), dc.n_ff, dq, self.bufs["ye"].addr(), ne, b_len)?;
+                mul(&dl.down, df.ge.addr(), dq, self.bufs["ye"].addr(), ne, b_len)?;
                 res = conv_finish(dl.mlp_conv.as_ref(), self.bufs["ye"].addr())?;
             }
         }
@@ -4417,17 +4474,17 @@ impl<'a> GpuModel<'a> {
         let x_draft = df.x.addr() + row_off;
         let res_draft = if res != 0 { res + row_off } else { 0 };
         let out_w = self.output.as_ref().unwrap();
-        let use_short = greedy && df.use_short.get() && df.short.is_some();
+        let use_short = greedy && !it && df.use_short.get() && df.short.is_some();
         let out_gemm = !use_short
             && std::env::var_os("STRATA_DFLASH_GEMM").is_some_and(|v| v != "0")
             && n_draft >= 8
             && out_w.cols % 64 == 0;
-        g.rms_norm_q(x_draft, ne, df.norm.ptr, df.h.addr(), ne, ne, n_draft, eps, if out_gemm { 0 } else { hq }, res_draft)?;
+        if out_gemm { g.rms_norm_q(x_draft, ne, df.norm.ptr, df.h.addr(), ne, ne, n_draft, eps, 0, res_draft)?; } else { norm_q(x_draft, df.norm.ptr, n_draft, res_draft)?; }
         if let Some(sel) = &df.selector {
             if out_gemm {
                 g.quant_xq(df.h.addr(), ne, ne, n_draft, hq)?;
             }
-            g.gemvq(&sel.hidden_proj, df.h.addr(), ne, hq, sel.h_proj.addr(), sel.rank, n_draft)?;
+            mul(&sel.hidden_proj, df.h.addr(), hq, sel.h_proj.addr(), sel.rank, n_draft)?;
         }
         if use_short {
             let sl = df.short.as_ref().unwrap();
@@ -4441,7 +4498,7 @@ impl<'a> GpuModel<'a> {
                 g.argmax_rows(self.logits.addr(), c.n_vocab, n_draft, self.amax.addr())?;
             }
         } else {
-            g.gemvq(out_w, df.h.addr(), ne, hq, self.logits.addr(), c.n_vocab, n_draft)?;
+            mul(out_w, df.h.addr(), hq, self.logits.addr(), c.n_vocab, n_draft)?;
             if greedy && df.selector.is_none() && df.markov.is_none() {
                 g.argmax_rows(self.logits.addr(), c.n_vocab, n_draft, self.amax.addr())?;
             }
@@ -4452,7 +4509,10 @@ impl<'a> GpuModel<'a> {
     /// Parallel block-diffusion speculative step using DFlash: generates `b_len - 1` draft tokens in one forward pass
     /// over `6` DFlash layers, verifies all `b_len` tokens `[t, d_1..]` on the target model in parallel, and
     /// preserves lossless output (`--temp 0` greedy / `--temp > 0` Leviathan residual rejection sampling).
-    pub fn dflash_spec_step(&mut self, t: u32, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
+    pub fn dflash_spec_step(&mut self, t: u32, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> { self.dflash_step(t, None, smp) }
+
+    /// `dflash_spec_step` with `depth` drafts instead of the length its own rules give.
+    fn dflash_step(&mut self, t: u32, depth: Option<usize>, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
         let cap_delta = if self.has_delta() { self.nsnap } else { self.tmax() - 1 };
         let ov = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|s| s.parse::<usize>().ok());
         // Acceptance-following draft length (the RustingStrata#154 controller): `STRATA_DFLASH_GATE` replaces the fixed
@@ -4481,13 +4541,16 @@ impl<'a> GpuModel<'a> {
                 blk.clamp(2, df.cfg.block_size) - 1
             }
         }).min(cap_delta).min(self.tmax() - 1);
+        let max_k = depth.map_or(max_k, |d| d.min(cap_delta).min(self.tail().dflash.as_ref().map_or(0, |df| df.cfg.block_size - 1)));
         let k_eff = self.ctx.saturating_sub(self.pos + 1).min(max_k);
         if k_eff == 0 || self.rope_offset != 0 || self.tail().dflash.is_none() {
             let next = if smp.temp <= 0.0 { self.step_greedy(t)? } else { smp.pick(&self.step(t)?)? as u32 };
             return Ok((vec![t], next, 0));
         }
 
-        self.dflash_commit_ctx()?;
+        // The drafts are written past the last verified row: the window makes room for them first.
+        self.win_room(k_eff + 1)?;
+        self.dflash_flush()?;
         let start = self.pos;
         let b_len = k_eff + 1;
 
@@ -4513,7 +4576,7 @@ impl<'a> GpuModel<'a> {
         let gq_swa = gq_min(start, b_len);
         let gq_full = gq_min(start + b_len - 1, 1);
         let greedy = smp.temp <= 0.0;
-        let use_short = greedy && self.tail().dflash.as_ref().is_some_and(|df| df.use_short.get() && df.short.is_some());
+        let use_short = greedy && !self.in_registers(b_len) && self.tail().dflash.as_ref().is_some_and(|df| df.use_short.get() && df.short.is_some());
 
         {
             let tail = self.tail();
@@ -5039,13 +5102,17 @@ impl<'a> GpuModel<'a> {
     /// context when they are expected to be faster. `left`: tokens the reply may still take.
     pub fn copy_spec_step(&mut self, t: u32, row: usize, left: usize, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
         // An image prompt sets the draft head aside: plain steps, as without copies.
-        if self.tail().mtp.is_none() { return self.spec_step(t, row, smp); }
+        if self.tail().mtp.is_none() && self.tail().dflash.is_none() && !self.copies_alone() { return self.spec_step(t, row, smp); }
         let Some(mut copy) = self.copy.take() else { return self.spec_step(t, row, smp) };
         let t0 = std::time::Instant::now();
         let room = self.ctx.saturating_sub(self.pos + 1).min(left.saturating_sub(1)).min(self.nsnap).min(self.tmax() - 1);
-        let offer = copy.offer(t, room, self.mtp_depth());
+        let dflash = self.tail().dflash.is_some();
+        let depth = if dflash { copy.head_depth(self.k.min(room)) } else if self.copies_alone() { 0 } else { self.mtp_depth() };
+        let offer = copy.offer(t, room, depth);
         let drafted = self.drafts.0;
-        let r = if offer.draft().is_empty() { self.spec_step(t, row, smp) } else { self.verify_copied(t, row, offer.draft(), smp) };
+        let r = if offer.draft().is_empty() && depth == 0 && (dflash || self.copies_alone()) { self.plain_step(t, smp) }
+            else if offer.draft().is_empty() && dflash { self.dflash_step(t, Some(depth), smp) }
+            else if offer.draft().is_empty() { self.spec_step(t, row, smp) } else { self.verify_copied(t, row, offer.draft(), smp) };
         if let Ok((toks, next, _)) = &r {
             // Accepted copies leave their rows to the draft head, which reads them in the next MTP step.
             copy.observe(&offer, toks, *next, self.drafts.0 - drafted, t0.elapsed().as_secs_f32() * 1e3, row > self.k);
@@ -5054,17 +5121,34 @@ impl<'a> GpuModel<'a> {
         r
     }
 
+    /// Whether copied drafts run without another drafter: a model with no draft head whose layers can all go back by
+    /// rewinding their position (no recurrent state).
+    pub fn copies_alone(&self) -> bool { self.k == 0 && self.drafts_off.is_none() && !self.has_delta() && self.next.is_none() && !self.is_moe() }
+
+    /// The steps `draft_policy` chooses from for this model, and whether it has to choose the length of the drafts.
+    pub fn draft_steps(&self) -> (&'static crate::draft_policy::Steps, bool) {
+        if self.gemm_r { (&crate::draft_policy::DENSE, self.has_dflash()) } else { (&crate::draft_policy::MTP, false) }
+    }
+
+    /// One token without drafts, as the draft steps return it.
+    fn plain_step(&mut self, t: u32, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
+        let next = if smp.temp <= 0.0 { self.step_greedy(t)? } else { self.step_sampled(t, smp)? };
+        Ok((vec![t], next, 0))
+    }
+
     /// Verify `draft` after `t` in one forward, with the MTP head kept in step.
     fn verify_copied(&mut self, t: u32, row: usize, draft: &[u32], smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
         // Advance the draft head over [pend.., t] using previous main hidden states before `verify` overwrites them.
-        let h = self.tail_mut().mtp.as_mut().unwrap();
-        let mut first = std::mem::take(&mut h.pend);
-        if first.len() != row { first.clear(); }
-        first.push(t);
-        let nf = first.len();
-        let hp = h.pos + nf - 1;
-        let hid = self.row_ptr(row + 1 - nf);
-        self.mtp_run(&first, hid, false)?;
+        let hp = if let Some(h) = self.tail_mut().mtp.as_mut() {
+            let mut first = std::mem::take(&mut h.pend);
+            if first.len() != row { first.clear(); }
+            first.push(t);
+            let nf = first.len();
+            let hp = h.pos + nf - 1;
+            let hid = self.row_ptr(row + 1 - nf);
+            self.mtp_run(&first, hid, false)?;
+            hp
+        } else { 0 };
 
         let m = draft.len();
         let mut toks = Vec::with_capacity(1 + m);
@@ -5079,12 +5163,13 @@ impl<'a> GpuModel<'a> {
         self.drafts.0 += m;
         self.drafts.1 += n;
         if n < m { self.rollback(start, n + 1)?; }
-        let h = self.tail_mut().mtp.as_mut().unwrap();
-        h.pos = hp + 1;
-        h.pend = toks[1..=n].to_vec();
-        if n > 0 {
-            h.adapt_window = ((h.adapt_window << 1) | 1) & 0x0FFF;
-            h.adapt_skip = 0;
+        if let Some(h) = self.tail_mut().mtp.as_mut() {
+            h.pos = hp + 1;
+            h.pend = toks[1..=n].to_vec();
+            if n > 0 {
+                h.adapt_window = ((h.adapt_window << 1) | 1) & 0x0FFF;
+                h.adapt_skip = 0;
+            }
         }
         toks.truncate(n + 1);
         Ok((toks, next, n))

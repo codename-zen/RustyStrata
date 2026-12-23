@@ -1,9 +1,9 @@
 #version 460
 layout(local_size_x = 256) in;
 #include "common.glsl"
-// Two-pass exact GPU top-k (k <= 32) over `rows` rows of length `n` (e.g. 248,320 vocab logits).
+// Two-pass exact GPU top-k (k <= 64) over `rows` rows of length `n` (e.g. 248,320 vocab logits).
 // FINAL = false: grid = (PARTS=32, rows, 1). Each workgroup reduces its strided slice to `k` descending (bits, idx) pairs.
-// FINAL = true:  grid = (rows, 1, 1). Reduces PARTS * k (<= 1024) candidates in shared memory to global top-k in `o`.
+// FINAL = true:  grid = (rows, 1, 1). Reduces PARTS * k (<= 2048) candidates in shared memory to global top-k in `o`.
 // Ties break by smaller index (matching ops::argmax / ops::cands). Non-finite/NaN values are skipped (idx = n).
 layout(constant_id = 1) const bool FINAL = false;
 const uint PARTS = 32;
@@ -14,8 +14,8 @@ layout(push_constant) uniform P { F32 x; I32 part; I32 o; uint n; uint k; } p;
 shared float sv[8];
 shared int si[8];
 shared int s_win;
-shared float cv[1024];
-shared int ci[1024];
+shared float cv[2048];
+shared int ci[2048];
 
 bool is_better(float a, int ia, float b, int ib, int n) {
     if (ia >= n || isnan(a)) return false;

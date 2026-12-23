@@ -1,5 +1,6 @@
-//! Copy drafts that run only when they pay (`--copy-drafts`): before each decode step this picks between the step the
-//! MTP rule would do and a continuation copied from the context, by expected tokens per measured millisecond.
+//! Drafts that run only when they pay: before each decode step this picks between the step without a copy (the MTP
+//! rule's, a DFlash draft of some length, or one token without drafts) and a continuation copied from the context
+//! (`--copy-drafts`), by expected tokens per measured millisecond.
 //!
 //! The idea of weighing draft options by their measured cost comes from `adaptive_k.zig` of NeuralSplice
 //! (<https://github.com/joshuaswarren/neuralsplice>, Apache-2.0). This is our own code, not a port.
@@ -21,8 +22,32 @@ const COST_RATE: f32 = 0.1;
 /// Rounds at the start of a reply whose times are not learned: the experts of the last reply are still on the card.
 const COLD: u32 = 4;
 const MAX_K: usize = crate::gpu_model::SNAP_MAX;
-/// Tokens one step may copy. Few sizes, because a GPU driver compiles for each new one, which took about a second.
-const SIZES: [usize; 3] = [4, 8, MAX_K];
+const N_SIZES: usize = 3;
+
+/// The steps a kind of model has, with their costs before any was measured, as multiples of a step without drafts.
+pub struct Steps {
+    /// Tokens one step may copy. Few sizes, because a GPU driver compiles for each new one, which took about a second.
+    sizes: [usize; N_SIZES],
+    copy: fn(usize) -> f32,
+    /// The step without a copy, of `k` drafts.
+    head: fn(usize) -> f32,
+    /// Draft lengths `head_depth` chooses from (without any the caller sets the length).
+    depths: &'static [usize],
+}
+
+/// A mixture of experts with an MTP head: each token more to check costs its own experts.
+pub static MTP: Steps = Steps { sizes: [4, 8, MAX_K], copy: |k| 1.18 + 0.32 * k as f32, head: |k| 1.0 + 0.27 * k as f32, depths: &[] };
+/// A dense model on `Backend::gemm_r`, which checks 5 to 16 tokens in nearly the same time. Up to 4 take a GEMV each.
+/// The DFlash2 drafter makes its whole block in one pass.
+pub static DENSE: Steps = Steps {
+    sizes: [3, 8, 15],
+    copy: |k| if k <= 3 { 1.0 + 0.27 * k as f32 } else { 2.5 + 0.03 * k as f32 },
+    head: |k| match k { 0 => 1.0, 1..=3 => 1.4 + 0.27 * k as f32, _ => 2.9 + 0.03 * k as f32 },
+    depths: &[3, 7, 15],
+};
+/// Rounds without drafts, when none paid, before one drafts again to see whether the text has changed: at first, and at
+/// most (it doubles each time drafts still do not pay).
+const PROBE: (usize, usize) = (32, 512);
 /// How far a copy's learned cost moves back to the guess each time it is the only reason to refuse the copy. A cost
 /// learned in a slow moment, such as a first reply whose experts are still moving to the card, then gets measured again.
 /// The step halves each time that measurement confirms the cost, down to the second number,
@@ -110,10 +135,7 @@ fn by_match(matched: usize) -> usize {
 }
 
 /// Milliseconds per option, learned. Until an option has run, the shape measured on one card scales a known one.
-struct Costs { head: [Option<f32>; MAX_K + 1], copy: [Option<f32>; SIZES.len()], stale: bool, forget: f32, ran: [[bool; MAX_K + 1]; 2] }
-
-fn head_shape(k: usize) -> f32 { 1.0 + 0.27 * k as f32 }
-fn copy_shape(k: usize) -> f32 { 1.18 + 0.32 * k as f32 }
+struct Costs { steps: &'static Steps, head: [Option<f32>; MAX_K + 1], copy: [Option<f32>; N_SIZES], stale: bool, forget: f32, ran: [[bool; MAX_K + 1]; 2] }
 
 fn learn(avg: &mut Option<f32>, ms: f32) {
     // Other programs only ever make a round slower, so a much faster one means the average is out of date.
@@ -124,30 +146,30 @@ impl Costs {
     fn head(&self, k: usize) -> f32 {
         if let Some(ms) = self.head[k] { return ms; }
         let near = (0..=MAX_K).filter(|&i| self.head[i].is_some()).min_by_key(|&i| i.abs_diff(k));
-        near.map_or(1.0, |i| self.head[i].unwrap() / head_shape(i)) * head_shape(k)
+        near.map_or(1.0, |i| self.head[i].unwrap() / (self.steps.head)(i)) * (self.steps.head)(k)
     }
 
-    /// `SIZES[i]` tokens copied, before any was measured.
-    fn copy_guess(&self, i: usize, depth: usize) -> f32 { self.head(depth) / head_shape(depth) * copy_shape(SIZES[i]) }
+    /// `sizes[i]` tokens copied, before any was measured.
+    fn copy_guess(&self, i: usize, depth: usize) -> f32 { self.head(depth) / (self.steps.head)(depth) * (self.steps.copy)(self.steps.sizes[i]) }
 
     fn copy(&self, i: usize, depth: usize) -> f32 {
-        let near = (0..SIZES.len()).filter(|&j| self.copy[j].is_some()).min_by_key(|&j| j.abs_diff(i));
-        near.map_or_else(|| self.copy_guess(i, depth), |j| self.copy[j].unwrap() / copy_shape(SIZES[j]) * copy_shape(SIZES[i]))
+        let near = (0..N_SIZES).filter(|&j| self.copy[j].is_some()).min_by_key(|&j| j.abs_diff(i));
+        near.map_or_else(|| self.copy_guess(i, depth), |j| self.copy[j].unwrap() / (self.steps.copy)(self.steps.sizes[j]) * (self.steps.copy)(self.steps.sizes[i]))
     }
 
     fn learn(&mut self, r: &Round) {
         // The first round of a size includes compiling for it.
         if !std::mem::replace(&mut self.ran[usize::from(r.copied)][r.drafted.min(MAX_K)], true) { return; }
         if !r.copied { learn(&mut self.head[r.drafted.min(MAX_K)], r.ms); }
-        else if let Some(i) = SIZES.iter().position(|&k| k == r.drafted) {
-            if std::mem::take(&mut self.stale) { (self.copy, self.forget) = ([None; SIZES.len()], (self.forget / 2.0).max(FORGET.1)); }
+        else if let Some(i) = self.steps.sizes.iter().position(|&k| k == r.drafted) {
+            if std::mem::take(&mut self.stale) { (self.copy, self.forget) = ([None; N_SIZES], (self.forget / 2.0).max(FORGET.1)); }
             else { self.forget = FORGET.0; }
             learn(&mut self.copy[i], r.ms);
         }
     }
 
     fn forget(&mut self, depth: usize) {
-        for i in 0..SIZES.len() {
+        for i in 0..N_SIZES {
             let guess = self.copy_guess(i, depth);
             if let Some(ms) = self.copy[i].as_mut().filter(|ms| **ms > guess) { *ms += self.forget * (guess - *ms); }
         }
@@ -165,28 +187,50 @@ struct Policy {
     /// Acceptance of MTP draft `i`, given that the ones before it were accepted.
     head: [Share; MAX_K],
     cold: u32,
+    /// Rounds since the last draft, and how many there may be before `head_depth` tries one.
+    idle: usize,
+    wait: usize,
 }
 
 impl Policy {
-    fn new() -> Self {
-        Self { costs: Costs { head: [None; MAX_K + 1], copy: [None; SIZES.len()], stale: false, forget: FORGET.0, ran: [[false; MAX_K + 1]; 2] }, copy: COPY_START, head: [Share::new(0.8, 2.0); MAX_K], cold: COLD }
+    fn new(steps: &'static Steps) -> Self {
+        Self { idle: 0, wait: PROBE.0, costs: Costs { steps, head: [None; MAX_K + 1], copy: [None; N_SIZES], stale: false, forget: FORGET.0, ran: [[false; MAX_K + 1]; 2] }, copy: COPY_START, head: [Share::new(0.8, 2.0); MAX_K], cold: COLD }
     }
 
     /// Acceptance depends on the text, so each reply starts over. The costs belong to the machine and stay.
     fn begin(&mut self) {
         (self.copy, self.head, self.cold) = (COPY_START, [Share::new(0.8, 2.0); MAX_K], COLD);
+        (self.idle, self.wait) = (0, PROBE.0);
         self.costs.forget = (self.costs.forget * 2.0).min(FORGET.0);
+    }
+
+    /// Tokens a step of `depth` drafts is expected to give.
+    fn expected(&self, depth: usize) -> f32 {
+        let (mut tokens, mut all) = (1.0, 1.0);
+        for s in &self.head[..depth] { all *= s.get(); tokens += all; }
+        tokens
+    }
+
+    /// How many tokens the drafter should make for this step, at most `max`: 0 when a step without drafts gives more.
+    fn head_depth(&mut self, max: usize) -> usize {
+        let least = MARGIN / self.costs.head(0);
+        let best = self.costs.steps.depths.iter().filter(|&&d| d <= max).map(|&d| (d, self.expected(d) / self.costs.head(d)))
+            .filter(|&(_, rate)| rate > least).max_by(|a, b| a.1.total_cmp(&b.1)).map_or(0, |(d, _)| d);
+        if best > 0 { (self.idle, self.wait) = (0, PROBE.0); return best; }
+        self.idle += 1;
+        if self.idle <= self.wait { return 0; }
+        (self.idle, self.wait) = (0, (self.wait * 2).min(PROBE.1));
+        self.costs.steps.depths.first().map_or(0, |&d| d.min(max))
     }
 
     /// Tokens to copy of `offered` whose context matched `matched` tokens, or 0 for the MTP step of `depth` drafts.
     fn choose(&mut self, offered: usize, matched: usize, depth: usize) -> usize {
         let depth = depth.min(MAX_K);
-        let (mut tokens, mut all) = (1.0, 1.0);
-        for s in &self.head[..depth] { all *= s.get(); tokens += all; }
-        let least = MARGIN * tokens / self.costs.head(depth);
+        let least = MARGIN * self.expected(depth) / self.costs.head(depth);
+        let sizes = self.costs.steps.sizes;
         let [first, rest] = self.copy[by_match(matched)].map(Share::get);
         let best = |cost: &dyn Fn(usize) -> f32| {
-            SIZES.iter().enumerate().filter(|&(_, &k)| k <= offered)
+            sizes.iter().enumerate().filter(|&(_, &k)| k <= offered)
                 .map(|(i, &k)| (k, (1.0 + first * (1.0 - rest.powi(k as i32)) / (1.0 - rest)) / cost(i)))
                 .filter(|&(_, rate)| rate > least).max_by(|a, b| a.1.total_cmp(&b.1)).map_or(0, |(k, _)| k)
         };
@@ -221,11 +265,15 @@ impl Offer {
     pub(crate) fn draft(&self) -> &[u32] { &self.tokens[..self.take] }
 }
 
-/// Copy drafts of one model: its context, and the choice.
-pub struct CopyDrafts { index: Index, policy: Policy, eos: Vec<u32> }
+/// The drafts of one model: its context to copy from, and the choice.
+pub struct CopyDrafts { index: Index, policy: Policy, eos: Vec<u32>, copies: bool }
 
 impl CopyDrafts {
-    pub fn new(eos: Vec<u32>) -> Self { Self { index: Index::new(), policy: Policy::new(), eos } }
+    /// `copies`: `--copy-drafts`; without it only the length of the drafter's drafts is chosen.
+    pub fn new(eos: Vec<u32>, steps: &'static Steps, copies: bool) -> Self { Self { index: Index::new(), policy: Policy::new(steps), eos, copies } }
+
+    /// `Policy::head_depth`.
+    pub(crate) fn head_depth(&mut self, max: usize) -> usize { self.policy.head_depth(max) }
 
     /// A reply to `prompt` starts.
     pub(crate) fn begin(&mut self, prompt: &[u32]) { self.index.set(prompt); self.policy.begin(); }
@@ -235,7 +283,7 @@ impl CopyDrafts {
 
     /// Choose the step that feeds `next`, against an MTP step of `depth` drafts.
     pub(crate) fn offer(&mut self, next: u32, room: usize, depth: usize) -> Offer {
-        let Some((at, matched)) = self.index.find(next) else { return Offer { tokens: vec![], matched: 0, take: 0 } };
+        let Some((at, matched)) = self.index.find(next).filter(|_| self.copies) else { return Offer { tokens: vec![], matched: 0, take: 0 } };
         let from = &self.index.tokens[at..];
         let n = from.len().min(room).min(MAX_K);
         let n = from[..n].iter().position(|t| self.eos.contains(t)).map_or(n, |i| i + 1);

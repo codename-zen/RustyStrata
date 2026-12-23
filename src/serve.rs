@@ -499,6 +499,8 @@ pub enum DraftModel {
     DFlash,
     External,
     Dspark,
+    /// Only copies of the context (`--copy-drafts`).
+    Copy,
 }
 
 /// Whether an optional `NgramDrafter` is actively enabled.
@@ -515,8 +517,9 @@ pub fn draft_kind(model: DraftModel, ngram: bool) -> &'static str {
         (DraftModel::External, false) => "external draft",
         (DraftModel::Dspark, true) => "DSpark + speculative ngram",
         (DraftModel::Dspark, false) => "DSpark",
-        (DraftModel::Mtp | DraftModel::None, true) => "speculative ngram",
+        (DraftModel::Mtp | DraftModel::Copy | DraftModel::None, true) => "speculative ngram",
         (DraftModel::Mtp, false) => "MTP",
+        (DraftModel::Copy, false) => "copy",
         (DraftModel::None, false) => "speculative",
     }
 }

@@ -678,6 +678,8 @@ fn gpu_draft_kind(g: &GpuModel) -> &'static str {
         serve::DraftModel::DFlash
     } else if g.has_ext_draft() {
         serve::DraftModel::External
+    } else if g.copy.is_some() && g.copies_alone() {
+        serve::DraftModel::Copy
     } else {
         serve::DraftModel::Mtp
     };
@@ -1089,7 +1091,9 @@ impl Engine {
         for b in &bk { b.preflight(&types, false)?; }
         rustystrata::backend::set_margin_floor(self.margin_given());
         let margins = vram_margins(&self.margin_spec(), &self.device)?.into_iter().map(|mb| mb << 20).collect::<Vec<_>>();
-        let copy = self.copy_drafts && match self.copy_drafts_blocked(mtp, ngram_cfg.is_enabled()) {
+        // Without a draft head the copies need a model that can take back any number of tokens.
+        let alone = !m.cfg.is_moe() && !m.cfg.layers.contains(&rustystrata::config::LayerKind::Delta);
+        let copy = self.copy_drafts && match self.copy_drafts_blocked(mtp, alone, ngram_cfg.is_enabled()) {
             Some(why) => { say!("--copy-drafts: {why}: only the other drafts run"); false }
             None => true,
         };
@@ -1167,8 +1171,9 @@ impl Engine {
             let tok = Tokenizer::from_gguf(&m.w.g).ok();
             g.ngram = Some(rustystrata::ngram::NgramDrafter::new(ngram_cfg, tok.as_ref())?);
         }
-        if copy {
-            g.copy = Some(rustystrata::draft_policy::CopyDrafts::new(Tokenizer::from_gguf(&m.w.g)?.eos_ids()));
+        let (steps, lengths) = g.draft_steps();
+        if copy || lengths {
+            g.copy = Some(rustystrata::draft_policy::CopyDrafts::new(Tokenizer::from_gguf(&m.w.g)?.eos_ids(), steps, copy));
         }
         // ponytail: no host copies of saved states with --rpc, the workers cannot take them back.
         if !self.rpc.is_empty() { self.cache_ram = 0; }
@@ -1222,8 +1227,9 @@ impl Engine {
     }
 
     /// Why `--copy-drafts` cannot run with the other flags.
-    fn copy_drafts_blocked(&self, mtp: usize, ngram: bool) -> Option<&'static str> {
-        if mtp == 0 { Some("needs --mtp") }
+    fn copy_drafts_blocked(&self, mtp: usize, alone: bool, ngram: bool) -> Option<&'static str> {
+        if mtp == 0 && !alone { Some("needs --mtp") }
+        else if self.parallel > 1 { Some("needs --parallel 1") }
         else if ngram { Some("not together with --spec-type") }
         else if std::env::var_os("STRATA_FIXED_EXPERTS").is_some() { Some("it goes by measured times, which --fixed-experts runs must not depend on") }
         else if !self.rpc.is_empty() { Some("not together with --rpc") }
@@ -5469,7 +5475,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 (ahead, row) = (Some(nx), rw);
                 toks
             }
-            Runner::Gpu(g) if free && mtp && g.copy.is_some() && n - out.len() > g.k + 1 => {
+            Runner::Gpu(g) if free && g.copy.is_some() && (mtp || g.copies_alone()) && n - out.len() > g.k + 1 => {
                 let (toks, nx, rw) = g.copy_spec_step(next, row, n - out.len(), smp)?;
                 (ahead, row) = (Some(nx), rw);
                 toks
@@ -5500,6 +5506,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             }
             // Greedy without MTP: the argmax on the GPU, so only the token id is copied back, not the logits.
             Runner::Gpu(g) if free && smp.temp <= 0.0 => { ahead = Some(g.step_greedy(next)?); vec![next] }
+            Runner::Gpu(g) if free && g.next_on_gpu(smp) => { ahead = Some(g.step_sampled(next, smp)?); vec![next] }
             // `--parallel`: a slot's step waits for the scheduler, which may prefill other prompts first, so the token
             // is emitted before it is fed (else every request's first token waits for all queued prefills).
             Runner::Slot(_) => { feed = true; vec![next] }
