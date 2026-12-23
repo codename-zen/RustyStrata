@@ -11,12 +11,8 @@ param(
 . "$PSScriptRoot\common.ps1"
 trap { Show-Problem $_; exit 1 }
 
+$vars = Get-ProfileVars $Profile
 $preset = Join-Path $PSScriptRoot "profiles\$Profile.toml"
-if (-not (Test-Path $preset)) {
-  $names = (Get-ChildItem "$PSScriptRoot\profiles\*.toml").BaseName -join ', '
-  throw "There is no profile '$Profile'. Profiles: $names."
-}
-$vars = Get-Content (Join-Path $PSScriptRoot "profiles\$Profile.env") -Raw | ConvertFrom-StringData
 
 $running = Get-Server
 if ($running) { throw "The server already runs on port $($running.port) (profile $($running.profile)). Stop it with stop.ps1 first." }
@@ -29,11 +25,11 @@ if (-not $Models) { $Models = (Get-Settings).models }
 if (-not $Models) { throw 'The model folder is not known. Run setup.ps1, or pass -Models FOLDER.' }
 function Find-Model([string]$Pattern) {
   $found = @(Get-ChildItem (Join-Path $Models $Pattern) -File -ErrorAction SilentlyContinue)
-  if ($found.Count -eq 0) { throw "No $Pattern in $Models. Run setup.ps1 to download it, or pass -Models FOLDER." }
+  if ($found.Count -eq 0) { throw "No $Pattern in $Models. Run setup.ps1 -Profile $Profile to download it, or pass -Models FOLDER." }
   if ($found.Count -gt 1) { throw "More than one $Pattern in $Models. Keep one of them there." }
   $found[0].FullName
 }
-$model = Find-Model '*GSQ-RCO-IQ3_S-00001-of-00002.gguf'
+$model = Find-Model "*$($vars.MODEL)-00001-of-00002.gguf"
 $table = Find-Model '*UD-IQ4_XS-00002-of-00002.gguf'
 $mmproj = Find-Model 'mmproj*.gguf'
 
@@ -51,6 +47,10 @@ if ($null -eq $freeMB) {
   $text = "Only $freeMB MB of GPU memory is free and this profile needs $needMB MB."
   if (-not $Force) { throw "$text Close programs that use the graphics card, use a smaller profile, or pass -Force to try anyway." }
   Write-Warning $text
+}
+$ramMB = [int]((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1KB)
+if ($ramMB -lt [int]$vars.RAM_FREE_MB) {
+  Write-Warning "Only $ramMB MB of RAM is free and this profile needs $($vars.RAM_FREE_MB) MB. It will be slow, because Windows must read parts of the model from the SSD again. Close other programs, or see bundle\README.md for a profile that needs less RAM."
 }
 
 New-KeyFile

@@ -31,6 +31,16 @@ function Get-Server {
   if ($p -and $p.StartTime.Ticks -eq $state.started) { $state }
 }
 
+# The settings of a profile that are not flags of the program.
+function Get-ProfileVars([string]$Name) {
+  $file = Join-Path $PSScriptRoot "profiles\$Name.env"
+  if (-not (Test-Path $file)) {
+    $names = (Get-ChildItem "$PSScriptRoot\profiles\*.env").BaseName -join ', '
+    throw "There is no profile '$Name'. Profiles: $names."
+  }
+  Get-Content $file -Raw | ConvertFrom-StringData
+}
+
 function Get-Key { (Get-Content $KeyFile -Raw).Trim() }
 
 function New-KeyFile {

@@ -1,13 +1,22 @@
 # Checks the program and the model files, and downloads missing files after you agree.
-param([string]$Models, [string]$Exe, [switch]$Verify)
+param([string]$Profile = '8gb', [string]$Models, [string]$Exe, [switch]$Verify)
 . "$PSScriptRoot\common.ps1"
 trap { Show-Problem $_; exit 1 }
 
 $hf = 'https://huggingface.co'
-$files = @(
-  @{ Name = 'Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf'; Pattern = '*GSQ-RCO-IQ3_S-00001-of-00002.gguf'; What = 'model'
-     Url = "$hf/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf"
+# The model files by the MODEL value of a profile.
+$modelFiles = @{
+  'GSQ-RCO-IQ3_S' = @{ Folder = 'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main'
      Size = 16613949728; Sha = '4177fa7433d4f4d98a079d2520ae85316151ed883b2a2f2fd1ab05d18c2d73c6' }
+  'UD-IQ2_XXS' = @{ Folder = 'unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ2_XXS'
+     Size = 11876524128; Sha = 'a3279790ac5ed52479275f9d7877f473f98261620541184d51a46d4414e2cc3b' }
+}
+$modelName = (Get-ProfileVars $Profile).MODEL
+$model = $modelFiles[$modelName]
+$modelFile = "$modelName-00001-of-00002.gguf"
+$files = @(
+  @{ Name = "Qwen4-35B-A3B-$modelFile"; Pattern = "*$modelFile"; What = 'model'
+     Url = "$hf/$($model.Folder)/Qwen4-35B-A3B-$modelFile"; Size = $model.Size; Sha = $model.Sha }
   @{ Name = 'Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf'; Pattern = '*UD-IQ4_XS-00002-of-00002.gguf'; What = 'word table'
      Url = "$hf/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"
      Size = 11520258240; Sha = '419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4' }
@@ -74,4 +83,4 @@ if ($missing) {
 
 @{ models = $Models; exe = $Exe } | ConvertTo-Json | Set-Content $SettingsFile -Encoding UTF8
 Write-Host "`nReady: $program"
-Write-Host 'Next: bundle\start.ps1 -Profile 8gb'
+Write-Host "Next: bundle\start.ps1 -Profile $Profile"

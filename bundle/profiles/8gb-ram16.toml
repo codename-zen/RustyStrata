@@ -1,0 +1,12 @@
+# 8 GB card and 16 GB of RAM, 64K context, a smaller model file.
+alias = "qwen4-35b-a3b"
+gpu = true
+ctx = 65536
+kv = "q8"
+kv_host = "all"   # costs 0.7 GB of RAM, but the experts it makes room for on the card save as much
+chunk = 2048
+mtp = 2
+cache_ram = 1024  # keeps one parked chat of up to 64K
+temp = 1.0
+top_p = 0.95
+top_k = 20

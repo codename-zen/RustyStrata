@@ -1,6 +1,6 @@
 # Bundle: the model and its monitor
 
-Scripts for Windows that set up, start, watch, check and stop Qwen4-35B-A3B (GSQ-RCO IQ3_S).
+Scripts for Windows that set up, start, watch, check and stop Qwen4-35B-A3B.
 They work with PowerShell 5.1, which is part of Windows.
 
 ## Use it
@@ -21,28 +21,35 @@ bundle\monitor.ps1                # opens the monitor again
 bundle\stop.ps1
 ```
 
+On a PC with 16 GB of RAM, use `-Profile 8gb-ram16` with both `setup.ps1` and `start.ps1`.
+
 `setup.ps1` shows the sizes and asks before it downloads anything.
 A stopped download continues where it was, and each file is checked with SHA-256.
 Files you already have are used if their names match.
 
 | File | Size | Source |
 |---|---|---|
-| Model, IQ3_S | 16.6 GB | [ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) |
-| Image input (`mmproj`) | 0.9 GB | the same repo |
+| Model for `8gb` and `16gb`, GSQ-RCO IQ3_S | 16.6 GB | [ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) |
+| Model for `8gb-ram16`, UD-IQ2_XXS | 11.9 GB | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) |
+| Image input (`mmproj`) | 0.9 GB | the first repo |
 | Word table (`--ple`) | 11.5 GB | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), `UD-IQ4_XS`, second file |
 
+`setup.ps1` gets only the model of the profile you name, so `8gb-ram16` downloads 24.3 GB and the others 29.0 GB.
 The word table stays on the SSD and needs no GPU memory.
 The first repo also has one, but its smallest is 21.8 GB.
 
 ## Profiles
 
-| Command | Free GPU memory needed | Context |
-|---|---|---|
-| `start.ps1 -Profile 8gb` | 5 GB | 64K |
-| `start.ps1 -Profile 8gb -GpuFreeGB 6` | 6 GB | 64K, faster |
-| `start.ps1 -Profile 16gb` | 12 GB | 256K |
+| Command | RAM of the PC | Free GPU memory needed | Context |
+|---|---|---|---|
+| `start.ps1 -Profile 8gb-ram16` | 16 GB | 5 GB | 64K |
+| `start.ps1 -Profile 8gb-ram16 -GpuFreeGB 6` | 16 GB | 6 GB | 64K, faster |
+| `start.ps1 -Profile 8gb` | 32 GB | 5 GB | 64K |
+| `start.ps1 -Profile 8gb -GpuFreeGB 6` | 32 GB | 6 GB | 64K, faster |
+| `start.ps1 -Profile 16gb` | 32 GB | 12 GB | 256K |
 
-`start.ps1` stops with a message when less memory is free. `-Force` starts anyway.
+`start.ps1` stops with a message when less GPU memory is free. `-Force` starts anyway.
+It only warns when too little RAM is free: the server still works then, but slower.
 `-GpuFreeGB` gives the difference to the experts on the card, so it works with any profile.
 
 Each profile is two files in `profiles/`: a [preset](../docs/USAGE.md#presets) with the flags, and a `.env` file for
@@ -87,6 +94,7 @@ Measured on 23 December 2026 with an RX 9070 XT 16 GB, Ryzen 7 9700X, 32 GB RAM,
 - All three found a fact near the start of the 60K prompt and made streamed OpenAI and Anthropic tool calls.
 - GPU memory is what Windows counts for the server process, read every 20 to 40 ms. 1 GB is 1024 MB.
 - The RAM includes pages of the model file, which Windows can take back when another program needs them.
+  It does not include the KV cache in RAM (0.8 GB with the `8gb` profile), which Windows lists as shared GPU memory.
   After `check.ps1` on top of these tests, the `8gb` profile was at 15.6 GB.
 - The model file in the test had the same quantization and size as the public one, but other weights.
 
@@ -106,15 +114,70 @@ So the profile keeps the KV cache in RAM and keeps the drafts, the chunk size an
 The saved memory goes to experts, which raise the writing speed.
 128K also ran with `ctx = 131072` in the preset, with about 225 MB more GPU memory and 0.7 GB more RAM.
 
+### On 16 GB of RAM
+
+`8gb-ram16` uses a smaller file of the same model, and `cache_ram = 1024` instead of 3072.
+The test PC has 32 GB, so 16 GB was simulated: a hard Windows limit kept the server at 10 GB.
+That is 9.2 GB of its own memory and model file pages, plus 0.8 GB that Windows lists as shared GPU memory (mostly the KV cache).
+
+| At a limit of 10 GB | UD-IQ2_XXS (`8gb-ram16`) | the same, `-GpuFreeGB 6` | GSQ-RCO IQ2_S | GSQ-RCO IQ3_S (`8gb`) |
+|---|---|---|---|---|
+| File size | 11.9 GB | 11.9 GB | 13.4 GB | 16.6 GB |
+| Experts on the card | 1250 MB | 2274 MB | 1100 MB | 1100 MB |
+| Writing, 3 runs (tokens/s) | 86, 78, 93 | 119, 100, 120 | 81, 66, 85 | 54, 54, 62 |
+| First token, new 60K prompt | 53.3 s | 51.0 s | 52.6 s | 66.2 s |
+| First token, next turn of that chat | 0.29 s | 0.23 s | 0.31 s | 0.46 s |
+| Same chat after an image in another chat | 0.99 s | 0.93 s | 1.31 s | 2.67 s |
+| Page faults during the 60K prompt | 3.8 GB | 3.7 GB | 5.8 GB | 19.5 GB |
+| **Peak GPU memory** | **4846 MB** | **5872 MB** | 4537 MB | 4708 MB |
+| Peak RAM without the limit | 12.4 GB | not measured | 13.2 GB | 15.9 GB |
+| Tool tasks, 2 seeds of 24 | 48 of 48 | same file | 48 of 48 | 48 of 48 |
+| Agent tasks with 31K tokens in the chat, 2 seeds of 8 | 16 of 16 | same file | 16 of 16 | 16 of 16 |
+| Maths and code questions, 2 seeds of 20 | 39 of 40 | same file | 39 of 40 | 40 of 40 |
+| Number read from a picture, 2 seeds of 3 | 6 of 6 | same file | 6 of 6 | 6 of 6 |
+
+- The IQ3_S file in this test had the same quantization and size as the public one, but other weights.
+- IQ2_S and IQ3_S ran with the settings of the `8gb` profile, but with `cache_ram = 1024`. All rows but the writing speed are one run.
+- The quality sets ran without the RAM limit, with a fixed seed and the sampling of the profile. The sets with 31K tokens and
+  the 8 hardest questions ran with more experts on the card, to save time.
+- All files found both facts hidden in the 60K prompt, and made no invalid tool call. The two missed questions had the right
+  answer in the wrong format. These sets are too easy to show a small loss of quality, so expect that the smaller file is
+  somewhat worse on hard work.
+- The GPU peak includes a 2048x2048 image for UD-IQ2_XXS, but only a 1920x1080 image for the other two files.
+- Page faults count pages that the server touched and did not have. About 4 GB is normal for the prompt.
+  The rest are pages that Windows dropped and needed again.
+- **The speeds under the limit are too good.** Dropped pages stayed in the spare RAM of the test PC, so most came back without
+  the SSD. On a real 16 GB PC they can come from the SSD. At 1 GB/s that adds about 15 s to the 60K prompt with IQ3_S,
+  and almost nothing with UD-IQ2_XXS.
+- With less RAM, UD-IQ2_XXS dropped more: at 9 GB the 60K prompt needed about 2.5 GB again, and at 8 GB about 3 GB.
+  Each 400 tokens of text needed up to about 0.7 GB again at 9 GB, and up to 2 GB at 8 GB.
+
+What the 10 GB holds with UD-IQ2_XXS after a 60K chat:
+
+| Part | Size | Can Windows drop it? |
+|---|---|---|
+| Model file pages | 8.3 GB | yes, but the experts that are not on the card are read again when needed |
+| Word table pages | about 0.1 GB | yes |
+| The server's own memory, with parked chats | 0.5 to 1.3 GB | only to the page file |
+| Shared GPU memory, mostly the KV cache | 0.8 GB | no |
+
+Why these settings:
+
+- `cache_ram = 1024` keeps one 60K chat (0.75 GB) while another request runs. With 512 that chat did not fit, and each
+  image or side request made it read all 60K tokens again: 52 s instead of 1 s.
+  With 1024 it was lost after about four short side requests in a row.
+- `kv_host = "all"` still pays off. With the KV cache on the card and 630 MB of experts, the GPU peak was the same (4833 MB).
+  The KV cache then needs 0.7 GB less RAM, but 0.6 GB more experts must stay in RAM, and writing was about 5% slower.
+
 ### Not tested
 
 - **NVIDIA cards and CUDA.** `--gpu` takes CUDA when it loads, else Vulkan. CUDA needs memory of its own that is not in
-  these numbers, so run `check.ps1` on your card. If it does not fit, lower `STRATA_EXPERT_MB` in `profiles\8gb.env`.
+  these numbers, so run `check.ps1` on your card. If it does not fit, lower `STRATA_EXPERT_MB` in the `.env` file of your profile.
 - **The KV cache in RAM over a slower link.** An RTX 4060 has PCIe 4.0 x8. Long chats use the link the most.
-- **16 GB of RAM.** The server used about 15 GB, so it would not fit next to Windows. Windows would read parts of the
-  model from the SSD again and again, which is much slower. Use 32 GB.
-- **Smaller files.** The model's repo also has IQ3_XXS (15.5 GB) and IQ2_S (13.4 GB). More of their experts would fit in
-  the same memory. The scripts only look for IQ3_S.
+- **A PC with 16 GB of RAM.** The limit above is only a simulation. Windows, the graphics driver and other programs share the
+  same RAM there, and a slower SSD makes every dropped page cost more. Close what you do not need, such as a browser.
+- **Even smaller files.** UD-IQ1_M (10.8 GB) and UD-IQ1_S (9.8 GB) use quantizations that the program supports.
+  They were not tried, because UD-IQ2_XXS already fits.
 
 The monitor shows `n/a` for the temperature and power of NVIDIA cards.
 
