@@ -93,6 +93,9 @@ const SPV: &[(&str, &[u8])] = &[
     ("rope_neox", include_bytes!("spv/rope_neox.spv")),
     ("router_topk", include_bytes!("spv/router_topk.spv")),
     ("ssm_gates", include_bytes!("spv/ssm_gates.spv")),
+    ("dequant_h", include_bytes!("spv/dequant_h.spv")),
+    ("gemm_h", include_bytes!("spv/gemm_h.spv")),
+    ("half_x", include_bytes!("spv/half_x.spv")),
     ("sigmoid_mul_q", include_bytes!("spv/sigmoid_mul_q.spv")),
     ("situ", include_bytes!("spv/situ.spv")),
     ("situ_q", include_bytes!("spv/situ_q.spv")),
@@ -137,8 +140,15 @@ const SPV_NOFP64: &[(&str, &[u8])] = &[
 
 /// The device, a scratch buffer of XQ bytes for x quantized by `quant_xq` when an op does that itself, the IQ lookup
 /// tables (`iq_tables`), the growable q8 rows for `gemmi` prefill, a fixed q8 buffer for `<= TMAX` graphed forwards,
-/// and the split-K slices of batched-decode GEMMs (`SPLIT_SCR` bytes, made at first use).
-pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, std::sync::OnceLock<Buf>);
+/// the split-K slices of batched-decode GEMMs (`SPLIT_SCR` bytes, made at first use), and the f16 copies `gemm_half` reads.
+pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, std::sync::OnceLock<Buf>, Mutex<Half>);
+
+/// Scratch of `gemm_half`: a slice of the weights and the inputs as f16, and which inputs those are.
+#[derive(Default)]
+struct Half { w: Option<Buf>, x: Option<Buf>, key: Option<[u64; 4]> }
+
+/// Bytes of weights `gemm_half` turns to f16 at a time. Smaller slices leave workgroup slots idle at each slice's end.
+const HALF_W: usize = 128 << 20;
 
 /// Split-K scratch of a batched GEMM: ks * nd * rows floats, ks chosen so ks * workgroups <= SPLIT_WG (so it fits:
 /// rows <= 64 g0 and nd <= 64 g1). 224, 448 and 896 measured alike at 16 rows; 448 was best at 64.
@@ -708,6 +718,7 @@ impl Vk {
             Mutex::new((Buf::new(0, 0, ()), None)),
             Mutex::new((Buf::new(0, 0, ()), None)),
             Default::default(),
+            Default::default(),
         );
         v.1 = v.buf(XQ, DEVICE)?.0;
         v.4.lock().unwrap().0 = v.alloc(1 << 20)?;
@@ -1264,6 +1275,37 @@ impl Vk {
 }
 
 impl Vk {
+    /// Whether a dense GEMM runs as `gemm_half`: a large matrix, and enough positions that writing its weights out as f16
+    /// once costs less than decoding them again in every workgroup. Measured on RDNA 4 only, so only AMD's 16 x 16 x 16 cards.
+    fn half_gemm(&self, rows: usize, cols: usize, nd: usize) -> bool {
+        self.0.coop_i8 == 16 && self.0.llama == 0 && rows * cols >= 16 << 20 && cols % 64 == 0 && rows % 4 == 0 && nd >= 256 && !self.0.st().batch
+            && std::env::var_os("STRATA_VK_NO_HALF").is_none()
+    }
+
+    /// A dense GEMM on f16 copies of the weights (a slice of rows at a time) and of x (kept for `SAME_X`).
+    fn gemm_half(&self, ty: GgmlType, rows: usize, cols: usize, wd: u64, nd: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32, w_scale: f32) -> anyhow::Result<()> {
+        let mut s = self.6.lock().unwrap();
+        let (same, act) = (act & SAME_X != 0, act & 3);
+        let fit = |b: &mut Option<Buf>, need: usize| -> anyhow::Result<u64> {
+            if b.as_ref().is_none_or(|b| b.len() < need) { *b = None; *b = Some(self.alloc(need)?); }
+            Ok(b.as_ref().unwrap().addr())
+        };
+        let key = Some([x, x_stride as u64, nd as u64, cols as u64]);
+        if !same || s.key != key { s.key = None; }
+        let xh = fit(&mut s.x, 2 * nd * cols)?;
+        if s.key.is_none() { self.run("half_x", &[], [nd, 1, 1], &[&x, &xh, &(x_stride as u32), &(cols as u32)])?; }
+        s.key = key;
+        let slice = (HALF_W / (2 * cols)).max(128) / 128 * 128;
+        let wh = fit(&mut s.w, 2 * slice * cols)?;
+        for r0 in (0..rows).step_by(slice) {
+            let n = slice.min(rows - r0);
+            self.run("dequant_h", &self.wspec(ty), [n, 1, 1], &[&wd, &wh, &(cols as u32), &(r0 as u32), &w_scale])?;
+            self.run("gemm_h", &[], [nd.div_ceil(128), n.div_ceil(128), 1],
+                &[&xh, &wh, &y, &(nd as u32), &(y_stride as u32), &(n as u32), &(r0 as u32), &((cols / 64) as u32), &act])?;
+        }
+        Ok(())
+    }
+
     fn q8_mutex(&self, n_x: usize, cols: usize) -> &Mutex<(Buf, Option<[u64; 4]>)> {
         let need = n_x * (cols + cols / 8 + cols / 4);
         if n_x <= crate::cpu_worker::TMAX && need <= (1 << 20) { &self.4 } else { &self.3 }
@@ -1289,6 +1331,10 @@ impl Vk {
         // Partial super-blocks (Q2_0's 640 columns, BF16's 320) are fine: K steps are 64 deep.
         ensure!(cols % 64 == 0, "{} matrix with {cols} columns: GEMM needs a multiple of 64", ty.name());
         if n_tiles == 0 { return Ok(()); }
+        // The kernels read x and write y 16 bytes at a time.
+        if tiles == 0 && xrow == 0 && (x | y) % 16 == 0 && x_stride % 4 == 0 && y_stride % 4 == 0 && self.half_gemm(rows, cols, nd) {
+            return self.gemm_half(ty, rows, cols, wd, nd, x, x_stride, y, y_stride, act, w_scale);
+        }
         let (spec, grid, nk) = (self.wspec(ty), [rows.div_ceil(64), n_tiles, 1], (cols / 64) as u32);
         let (same, batched, act) = (act & SAME_X != 0, act & BATCHED != 0, act & 3);
         let mut q8 = self.q8_mutex(n_x, cols).lock().unwrap();
@@ -1392,6 +1438,7 @@ impl Backend for Vk {
             self.2.clone(),
             Mutex::new((Buf::new(0, 0, ()), None)),
             Mutex::new((Buf::new(0, 0, ()), None)),
+            Default::default(),
             Default::default(),
         );
         v.4.lock().unwrap().0 = v.alloc(1 << 20)?;
@@ -1902,6 +1949,10 @@ impl Backend for Vk {
     }
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> { self.run("add", &[], [n.div_ceil(256), 1, 1], &[&x, &y, &(n as u32)]) }
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()> { self.run("swiglu", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32)]) }
+    fn windowed_kv(&self, hd: usize) -> bool {
+        let name = match hd { 64 => "attn_prefill_64", 128 => "attn_prefill_128", 256 => "attn_prefill_256", _ => return false };
+        self.0.llama == 0 && self.0.coop && spv_smem::shared_bytes_split(name, &[], self.0.kv_k_mode, self.0.kv_v_mode).is_ok_and(|b| b <= self.0.smem_limit)
+    }
     fn sigmoid_mul_q(&self, x: u64, gate: u64, n: usize, rows: usize, xq: u64) -> anyhow::Result<u64> {
         self.run("sigmoid_mul_q", &[self.0.llama], [n.div_ceil(256), rows, 1], &[&x, &xq, &gate, &(n as u32)])?;
         Ok(xq)

@@ -1,0 +1,15 @@
+#version 460
+// x rows (xs floats apart) to packed f16 rows of cols values at o, for gemm_h: one workgroup per row. Values past the
+// f16 range are clamped, not made inf.
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+layout(push_constant) uniform P { V4 x; U32 o; uint xs; uint cols; } p;
+void main() {
+    uint xo = gl_WorkGroupID.x * p.xs / 4, oo = gl_WorkGroupID.x * p.cols / 2;
+    for (uint i = gl_LocalInvocationID.x; i < p.cols / 4; i += 256) {
+        vec4 v = clamp(p.x.v[xo + i], vec4(-65504.0), vec4(65504.0));
+        p.o.v[oo + 2 * i] = packFloat2x16(f16vec2(v.xy));
+        p.o.v[oo + 2 * i + 1] = packFloat2x16(f16vec2(v.zw));
+    }
+}

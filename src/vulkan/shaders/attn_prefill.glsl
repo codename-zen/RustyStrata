@@ -128,7 +128,9 @@ void main() {
     precise float l[2] = {0.0, 0.0};
     uint sb = w * 16 * BK, pb = w * 16 * PP, rb = w * 16;
     bool qsa = uint64_t(p.qm) != 0;
-    for (uint k0 = 0, it = 0; k0 <= last; k0 += BK, it++) {
+    // A sliding window starts at the block its first query's first key is in: `GpuModel` may not hold the rows before it.
+    uint first = p.win > 0 ? uint(max(int(pos0 + p.q_off + q0) + 1 - p.win, 0)) / BK * BK : 0;
+    for (uint k0 = first, it = 0; k0 <= last; k0 += BK, it++) {
         // QSA: a key block no query row of the tile selected adds exactly nothing (its weights are 0, the rescale 1),
         // so the whole workgroup skips it: deep in a long prompt most blocks are. Each subgroup ORs its rows' 8 mask
         // bits of the block, the barrier below publishes them, and every invocation reads the same OR. The flags

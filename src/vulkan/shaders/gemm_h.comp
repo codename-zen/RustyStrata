@@ -1,0 +1,62 @@
+#version 460
+// Dense prefill GEMM whose weights (dequant_h) and inputs (half_x) are f16 rows already, on 16 x 16 x 16 cooperative
+// matrices: y[m][n0 + n] = sum over cols of x[m] w[n]. A workgroup makes 128 positions by 128 rows, 64 columns a step.
+// The next step's values are loaded into registers during this step's products, so memory latency hides behind them.
+// act: 0 stores, 1 y = silu(y) * result, 2 adds.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer UV4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+layout(push_constant) uniform P { UV4 x; UV4 w; V4 y; uint nd; uint ys; uint rows; uint n0; uint nk; uint act; } p;  // rows: of this slice, which starts at output n0
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+// PW: words a row of the shared tiles. The 4 past the 64 halves keep rows off the same memory banks: twice the speed on
+// RDNA 4.
+const uint BM = 128, BN = 128, BK = 64, PW = 36, WS = BM * PW, OW = 136;
+shared uint sm[(BM + BN) * PW];  // the x tile, then the w tile; at the end half of the result, OW words a row
+void main() {
+    uint tid = gl_LocalInvocationID.x, r = tid >> 1, h = tid & 1, m0 = gl_WorkGroupID.x * BM, r0 = gl_WorkGroupID.y * BN;
+    bool xok = m0 + r < p.nd, wok = r0 + r < p.rows;
+    uint xo = (m0 + r) * p.nk * 8 + 4 * h, wo = (r0 + r) * p.nk * 8 + 4 * h;  // in uvec4: 8 halves
+    uint at = r * PW + 16 * h;
+    uint wm = (WARP >> 1) * 32, wn = (WARP & 1) * 64;  // a subgroup makes 32 positions by 64 rows
+    ACC acc[2][4];
+    [[unroll]] for (uint a = 0; a < 2; a++) [[unroll]] for (uint b = 0; b < 4; b++) acc[a][b] = ACC(0.0);
+    uvec4 xv[4], wv[4];
+    [[unroll]] for (uint j = 0; j < 4; j++) { xv[j] = xok ? p.x.v[xo + j] : uvec4(0); wv[j] = wok ? p.w.v[wo + j] : uvec4(0); }
+    for (uint kb = 0; kb < p.nk; kb++) {
+        [[unroll]] for (uint j = 0; j < 4; j++) [[unroll]] for (uint e = 0; e < 4; e++) { sm[at + 4 * j + e] = xv[j][e]; sm[WS + at + 4 * j + e] = wv[j][e]; }
+        barrier();
+        if (kb + 1 < p.nk) {
+            uint k = 8 * (kb + 1);
+            [[unroll]] for (uint j = 0; j < 4; j++) { xv[j] = xok ? p.x.v[xo + k + j] : uvec4(0); wv[j] = wok ? p.w.v[wo + k + j] : uvec4(0); }
+        }
+        if (m0 + wm < p.nd)
+        [[unroll]] for (uint kk = 0; kk < BK; kk += 16) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a[2];
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b[4];
+            [[unroll]] for (uint i = 0; i < 2; i++) coopMatLoad(a[i], sm, (wm + 16 * i) * PW + kk / 2, PW, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint i = 0; i < 4; i++) coopMatLoad(b[i], sm, WS + (wn + 16 * i) * PW + kk / 2, PW, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint mt = 0; mt < 2; mt++) [[unroll]] for (uint nt = 0; nt < 4; nt++) acc[mt][nt] = coopMatMulAdd(a[mt], b[nt], acc[mt][nt]);
+        }
+        barrier();
+    }
+    // Through shared memory, so that a subgroup writes a row of 128 values at once.
+    [[unroll]] for (uint mt = 0; mt < 2; mt++) {
+        [[unroll]] for (uint nt = 0; nt < 4; nt++) coopMatStore(acc[mt][nt], sm, wm / 2 * OW + wn + 16 * nt, OW, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        uint c = LANE * 4, n = p.n0 + r0 + c;
+        [[unroll]] for (uint q = 0; q < 8; q++) {
+            uint l = WARP + 8 * q, m = m0 + (l & 48) * 2 + 16 * mt + (l & 15);  // row l holds position l % 16 of a subgroup's half mt
+            if (m >= p.nd || r0 + c >= p.rows) continue;
+            uint o = (m * p.ys + n) / 4, i = l * OW + c;
+            vec4 v = uintBitsToFloat(uvec4(sm[i], sm[i + 1], sm[i + 2], sm[i + 3]));
+            if (p.act == 1) { vec4 g = p.y.v[o]; v *= vec4(silu(g.x), silu(g.y), silu(g.z), silu(g.w)); }
+            else if (p.act == 2) v += p.y.v[o];
+            p.y.v[o] = v;
+        }
+        barrier();
+    }
+}

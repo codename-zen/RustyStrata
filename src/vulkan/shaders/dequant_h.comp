@@ -1,0 +1,16 @@
+#version 460
+#pragma use_vulkan_memory_model
+// Weight rows r0 .. of cols values of type T to f16 rows at o, for gemm_h: one workgroup per row.
+layout(local_size_x = 256) in;
+#include "common.glsl"
+#include "deq.glsl"
+layout(push_constant) uniform P { U8 w; U32 o; uint cols; uint r0; float sc; } p;
+void main() {
+    uint row = gl_WorkGroupID.x;
+    float v[8];
+    for (uint s = gl_LocalInvocationID.x; s < p.cols / 8; s += 256) {
+        deq8(p.w, (p.r0 + row) * rowb(p.cols) + (s >> 5) * SBB, s & 31, v);
+        uint o = (row * p.cols + s * 8) / 2;
+        [[unroll]] for (uint i = 0; i < 4; i++) p.o.v[o + i] = packFloat2x16(f16vec2(vec2(v[2 * i], v[2 * i + 1]) * p.sc));
+    }
+}

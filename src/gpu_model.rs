@@ -285,12 +285,32 @@ fn dense_ranges(l: &Layer, mut cap: usize) -> Vec<(u64, usize)> {
 struct Layer { attn_norm: Option<GpuTensor>, post_norm: Option<GpuTensor>, hc: Option<[HcRead; 2]>, mhc: Option<(u8, MhcRouter, MhcRouter)>, ple: Option<Ple>, mixer: Mixer, ffn: Ffn }
 
 /// MTP draft head: the `nextn` block (layer n_layer) with its own KV cache and CPU worker.
+/// Short K/V caches of the sliding-window layers (the target's and the DFlash drafter's): `rows` positions a slot, from
+/// `drop[slot]` on. The kernels get each cache's address moved back by the dropped rows, so they index it by position
+/// as they do a whole one, and never read before the window. What a saved state needs of them is a copy of the last
+/// `n` positions in `saved[slot]`, one buffer a cache.
+struct WinKv { n: usize, rows: usize, drop: Vec<usize>, saved: Vec<Vec<Buf>> }
+
+/// Rows are dropped in steps of this many: the prefill kernels read keys in whole blocks of 32.
+const WIN_STEP: usize = 128;
+
+impl WinKv {
+    /// The first position kept for a window that ends at `pos`.
+    fn from(&self, pos: usize) -> usize { (pos + 1).saturating_sub(self.n) / WIN_STEP * WIN_STEP }
+}
+
 /// Buffers for a copy of the DeltaNet (conv, s) states of `layers` (all or none).
 /// `host`: in host memory where the backend has it (`Backend::host_buf`), as for the saved state of each of several
 /// slots, which is copied only at a prompt's start and end; the VRAM goes to the slots' live state and the experts.
 fn alloc_saved(g: &dyn Backend, layers: &[Layer], host: bool) -> anyhow::Result<Vec<(Buf, Buf)>> {
     let a = |n: usize| -> anyhow::Result<Buf> { match if host { g.host_buf(n)? } else { None } { Some(b) => Ok(b), None => g.alloc(n) } };
     saved_lens(layers).map(|(c, s)| Ok((a(c)?, a(s)?))).collect()
+}
+
+/// The caches of slot `s` that `WinKv` keeps short: K and V of each sliding-window layer, then of the drafter's.
+fn win_caches<'b>(layers: &'b [Layer], swa: &[bool], df: Option<&'b DFlashGpu>, s: usize) -> Vec<&'b Buf> {
+    let main = layers.iter().zip(swa).filter(|(_, w)| **w).filter_map(|(l, _)| match &l.mixer { Mixer::Attn { kc, vc, .. } => Some([&kc[s], &vc[s]]), _ => None });
+    main.chain(df.into_iter().flat_map(|df| df.layers.iter().filter(|l| l.is_swa).map(|l| [&l.kc[s], &l.vc[s]]))).flatten().collect()
 }
 
 /// The lengths of the buffers `alloc_saved` makes: a pair for each recurrent layer.
@@ -994,6 +1014,7 @@ pub struct GpuModel<'a> {
     /// Position p of a windowed slot is K/V row p - drop; positions stay absolute everywhere else.
     kv_win: Vec<usize>,
     kv_drop: Vec<usize>,
+    win: Option<WinKv>,
     /// Whether a slot that cannot grow may open such a window (`STRATA_KV_WINDOW=1`); off, it keeps the error.
     kv_window_on: bool,
     /// The (slot, position) of each token of the `step_rows` forward being run (empty otherwise).
@@ -1324,6 +1345,13 @@ impl<'a> GpuModel<'a> {
         } else {
             0
         };
+        // Sliding-window layers keep a short cache where the kernels take one (`WinKv`): at 128K tokens and `--kv q8` the 39
+        // of Muse Glimmer hold 0.1 GB instead of 2.8.
+        let win_n = c.n_swa.max(c.dflash.as_ref().map_or(0, |d| d.sliding_window));
+        let win_rows = win_n + WIN_STEP + chunk.min(ctx).max(TMAX) + 1024;
+        let win_on = c.n_swa > 0 && c.attn_gate && win_rows < ctx && range == (0..c.n_layer) && gpu.windowed_kv(c.head_dim)
+            && !(0..c.n_layer).any(crate::host_attn::on_host) && std::env::var_os("STRATA_KV_FULL").is_none();
+        let kv_len = |il: usize| if win_on && c.swa.get(il).copied().unwrap_or(false) { win_rows } else { kv0 };
         let load_layer = |il: usize, kind: LayerKind| -> anyhow::Result<Layer> {
             let mixer = if kind == LayerKind::Delta {
                 Mixer::Delta {
@@ -1358,8 +1386,8 @@ impl<'a> GpuModel<'a> {
                     gate: if c.attn_gate { Some(lt(il, "attn_gate.weight")?) } else { None },
                     o: lt(il, "attn_output.weight")?, post: post_norm(il, "mixer_post_norm.weight")?,
                     sink: if c.attn_sinks { Some(lt(il, "attn_sinks.weight")?) } else { None },
-                    kc: (0..ns).map(|_| if head { gpu.alloc(gpu.kv_words(kv0 * kv, c.head_dim) * 2) } else { kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv0 * kv, c.head_dim) * 2, cpu_reads) }).collect::<anyhow::Result<_>>()?,
-                    vc: (0..ns).map(|_| if head { gpu.alloc(gpu.kv_words_v(kv0 * kv, c.head_dim) * 2) } else { kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv0 * kv, c.head_dim) * 2, cpu_reads) }).collect::<anyhow::Result<_>>()?,
+                    kc: (0..ns).map(|_| if head { gpu.alloc(gpu.kv_words(kv0 * kv, c.head_dim) * 2) } else { kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv_len(il) * kv, c.head_dim) * 2, cpu_reads) }).collect::<anyhow::Result<_>>()?,
+                    vc: (0..ns).map(|_| if head { gpu.alloc(gpu.kv_words_v(kv0 * kv, c.head_dim) * 2) } else { kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv_len(il) * kv, c.head_dim) * 2, cpu_reads) }).collect::<anyhow::Result<_>>()?,
                     qsa: if qsa_layer {
                         Some(Qsa {
                             kp: lt(il, "indexer.k_proj.weight")?, qp: lt(il, "indexer.q_proj.weight")?,
@@ -1413,6 +1441,8 @@ impl<'a> GpuModel<'a> {
                 let df_kv = dc.n_head_kv * dc.head_dim;
                 let df_q = dc.n_head * dc.head_dim;
                 let df_attp = dc.n_head * ATT_SPLITS * (dc.head_dim + 2);
+                let df_swa = |il: usize| dc.layer_swa.get(il).copied().unwrap_or(false);
+                let df_rows = |il: usize| if win_on && df_swa(il) { win_rows } else { ctx };
                 let mut dl_layers = Vec::with_capacity(dc.n_layer);
                 for il in 0..dc.n_layer {
                     let df_lt = |s: &str| {
@@ -1437,9 +1467,9 @@ impl<'a> GpuModel<'a> {
                         mlp_conv: if dc.conv_kernel_size > 0 {
                             Some(DFlashConv { base: df_lt("mlp_conv_base")?, proj: df_lt("mlp_conv_proj")? })
                         } else { None },
-                        kc: (0..ns).map(|_| gpu.zeros::<u16>(gpu.kv_words(ctx * df_kv, dc.head_dim))).collect::<anyhow::Result<_>>()?,
-                        vc: (0..ns).map(|_| gpu.zeros::<u16>(gpu.kv_words_v(ctx * df_kv, dc.head_dim))).collect::<anyhow::Result<_>>()?,
-                        is_swa: dc.layer_swa.get(il).copied().unwrap_or(false),
+                        kc: (0..ns).map(|_| gpu.zeros::<u16>(gpu.kv_words(df_rows(il) * df_kv, dc.head_dim))).collect::<anyhow::Result<_>>()?,
+                        vc: (0..ns).map(|_| gpu.zeros::<u16>(gpu.kv_words_v(df_rows(il) * df_kv, dc.head_dim))).collect::<anyhow::Result<_>>()?,
+                        is_swa: df_swa(il),
                     });
                 }
                 let swa_cnt = dl_layers.iter().filter(|l| l.is_swa).count();
@@ -1914,6 +1944,14 @@ impl<'a> GpuModel<'a> {
             },
             _ => None,
         };
+        let win = if win_on {
+            let mut w = WinKv { n: win_n, rows: win_rows, drop: vec![0; ns], saved: vec![] };
+            for s in 0..ns {
+                let caches = win_caches(&layers, &c.swa, dflash.as_ref(), s);
+                w.saved.push(caches.iter().map(|b| gpu.alloc(b.len() / win_rows * (win_n + WIN_STEP))).collect::<anyhow::Result<_>>()?);
+            }
+            Some(w)
+        } else { None };
         let (free1, _) = gpu.mem_info()?;
         // Past the budget the driver spills buffers to system memory: RADV then runs a long prefill slowly enough to
         // hit amdgpu's job timeout and lose the device. The check now holds the whole margin, as the backend's `alloc`
@@ -2044,7 +2082,7 @@ impl<'a> GpuModel<'a> {
         crate::weights::trim_working_set();
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, copy: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
-                      kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
+                      kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] }, win,
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
     }
 
@@ -2093,6 +2131,8 @@ impl<'a> GpuModel<'a> {
                 Mixer::Attn { .. } => {}
             }
         }
+        let cur = self.cur;
+        if let Some(w) = self.win.as_mut() && std::mem::take(&mut w.drop[cur]) > 0 { self.gpu.graph_clear()?; }
         self.pos = 0;
         self.rope_offset = 0;
         self.ple_prev = [-1, -1];
@@ -2250,8 +2290,10 @@ impl<'a> GpuModel<'a> {
         if let Some((mtp, dflash, _)) = &self.drafts_off {
             let own = self.kv_bufs().len();
             let head_kv = mtp.as_ref().map_or(0, |h| match &h.layer.mixer { Mixer::Attn { qsa, .. } => 2 + qsa.is_some() as usize, _ => 0 })
-                + dflash.as_ref().map_or(0, |df| 2 * df.layers.len());
-            if head_kv > 0 && kv.len() == own + head_kv && slot.len() == self.slot_lens().len() + mtp.is_some() as usize {
+                + dflash.as_ref().map_or(0, |df| 2 * df.layers.iter().filter(|l| self.win.is_none() || !l.is_swa).count());
+            let head_win = dflash.as_ref().filter(|_| self.win.is_some()).map_or(0, |df| 2 * df.layers.iter().filter(|l| l.is_swa).count());
+            if head_kv + head_win > 0 && kv.len() == own + head_kv && slot.len() == self.slot_lens().len() + mtp.is_some() as usize + head_win {
+                slot.truncate(slot.len() - head_win);
                 if mtp.is_some() { slot.remove(2 * saved_lens(&self.layers).count()); }
                 kv.truncate(own);
             }
@@ -2320,6 +2362,7 @@ impl<'a> GpuModel<'a> {
         if self.pos >= self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
         self.kv_need(self.cur, self.pos + 1)?;
         ensure!(!self.windowed(self.cur), "an image token into a sliding K/V window");
+        self.win_room(1)?;
         let seq = self.begin_seq();
         self.gpu.put(&x.repeat(self.m.cfg.hc_n.max(1)), &self.x, 0)?;
         if self.ple_ring.is_some() {
@@ -2473,6 +2516,7 @@ impl<'a> GpuModel<'a> {
     /// Errors rather than let a forward write past the cache.
     fn kv_room(&mut self, nt: usize) -> anyhow::Result<()> {
         let (s, upto) = (self.cur, self.pos + nt);
+        self.win_room(nt)?;
         ensure!(self.kv_cap.is_empty() || upto <= self.ctx, "context full ({} tokens; raise --ctx)", self.ctx);
         self.kv_reserve(upto)?;
         let Some(&cap) = self.kv_cap.get(s) else { return Ok(()) };
@@ -2483,6 +2527,57 @@ impl<'a> GpuModel<'a> {
         self.kv_shift(s, to - drop, self.pos - drop)?;
         self.kv_drop[s] = to;
         self.gpu.graph_clear()
+    }
+
+    /// The address the kernels index cache `b` of a layer by position from (`swa`: a sliding-window layer): moved back by
+    /// the rows a short cache dropped.
+    fn kv_at(&self, b: &Buf, swa: bool) -> u64 {
+        match &self.win {
+            Some(w) if swa => b.addr().wrapping_sub((b.len() / w.rows * w.drop[self.cur]) as u64),
+            _ => b.addr(),
+        }
+    }
+    fn is_swa(&self, il: usize) -> bool { il < self.m.cfg.n_layer && self.m.cfg.swa.get(il).copied().unwrap_or(false) }
+    /// Whether this part's layer `i` has a short cache.
+    fn short(&self, i: usize) -> bool { self.win.is_some() && self.is_swa(self.first + i) }
+    fn win_bufs(&self) -> Vec<&Buf> {
+        if self.win.is_none() { return vec![]; }
+        win_caches(&self.layers, &self.m.cfg.swa, self.dflash.as_ref(), self.cur)
+    }
+
+    /// Room in the short caches for the next `nt` positions: past their end, the last window moves to the front.
+    fn win_room(&mut self, nt: usize) -> anyhow::Result<()> {
+        let Some(w) = &self.win else { return Ok(()) };
+        let drop = w.drop[self.cur];
+        if self.pos + nt - drop <= w.rows { return Ok(()); }
+        let (to, rows) = (w.from(self.pos), w.rows);
+        ensure!(to > drop && self.pos + nt - to <= rows, "no window K/V rows for {nt} tokens at position {}", self.pos);
+        let (d, used) = (to - drop, self.pos - drop);
+        for b in self.win_bufs() {
+            let rb = b.len() / rows;
+            // In pieces of `d` rows from the front, so none overlaps the rows it reads.
+            for i in (d..used).step_by(d) { self.gpu.dtod(b, i * rb, b, (i - d) * rb, d.min(used - i) * rb)?; }
+        }
+        self.win.as_mut().unwrap().drop[self.cur] = to;
+        // The recorded forwards hold the old addresses.
+        self.gpu.graph_clear()
+    }
+
+    /// Copy the window that ends at `pos` to the saved state, or (`back`) from it.
+    fn win_copy(&mut self, pos: usize, back: bool) -> anyhow::Result<()> {
+        let Some(w) = &self.win else { return Ok(()) };
+        let (from, drop) = (w.from(pos), w.drop[self.cur]);
+        for (b, sv) in self.win_bufs().into_iter().zip(&w.saved[self.cur]) {
+            let rb = b.len() / w.rows;
+            let n = (pos - from) * rb;
+            if n == 0 { continue }
+            if back { self.gpu.dtod(sv, 0, b, 0, n)?; } else { self.gpu.dtod(b, (from - drop) * rb, sv, 0, n)?; }
+        }
+        if back && from != drop {
+            self.win.as_mut().unwrap().drop[self.cur] = from;
+            self.gpu.graph_clear()?;
+        }
+        Ok(())
     }
 
     /// Move the first `used` rows of slot `s`'s attention K/V (and the QSA pooled keys) `d` rows down, dropping the
@@ -2515,7 +2610,7 @@ impl<'a> GpuModel<'a> {
         let (g, cap) = (&*self.gpu, self.kv_cap[s]);
         let grow = |this: &Self| -> anyhow::Result<Vec<Buf>> {
             let mut fresh = vec![];
-            for l in this.layers.iter().chain(this.mtp.as_ref().map(|h| &h.layer)) {
+            for l in this.layers.iter().enumerate().filter(|(i, _)| !this.short(*i)).map(|(_, l)| l).chain(this.mtp.as_ref().map(|h| &h.layer)) {
                 if let Mixer::Attn { kc, vc, .. } = &l.mixer {
                     for b in [&kc[s], &vc[s]] {
                         fresh.push(g.alloc(kv_replacement_bytes(b.len(), cap, new)).map_err(|e| KvNoRoom(format!(
@@ -2526,7 +2621,7 @@ impl<'a> GpuModel<'a> {
             Ok(fresh)
         };
         // Peak additional memory while both sets of buffers are live.
-        let need: usize = self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)).filter_map(|l| match &l.mixer {
+        let need: usize = self.layers.iter().enumerate().filter(|(i, _)| !self.short(*i)).map(|(_, l)| l).chain(self.mtp.as_ref().map(|h| &h.layer)).filter_map(|l| match &l.mixer {
             Mixer::Attn { kc, vc, .. } => Some([&kc[s], &vc[s]].into_iter().map(|b| kv_replacement_bytes(b.len(), cap, new)).sum::<usize>()),
             _ => None,
         }).sum();
@@ -2547,7 +2642,8 @@ impl<'a> GpuModel<'a> {
         };
         g.sync()?;
         let mut fresh = fresh.drain(..);
-        for l in self.layers.iter_mut().chain(self.mtp.as_mut().map(|h| &mut h.layer)) {
+        let short: Vec<bool> = (0..self.layers.len()).map(|i| self.short(i)).collect();
+        for l in self.layers.iter_mut().zip(short).filter(|(_, short)| !short).map(|(l, _)| l).chain(self.mtp.as_mut().map(|h| &mut h.layer)) {
             if let Mixer::Attn { kc, vc, .. } = &mut l.mixer {
                 for b in [&mut kc[s], &mut vc[s]] {
                     let nb = fresh.next().unwrap();
@@ -3180,6 +3276,7 @@ impl<'a> GpuModel<'a> {
         }
         if let Some(pr) = &self.ple_ring { let (r, sr) = &pr[self.cur]; g.dtod(r, 0, sr, 0, r.len())?; }
         if let Some(q) = &self.qsa { let (r, sr) = (&q.ring[self.cur], &q.saved[self.cur]); g.dtod(r, 0, sr, 0, r.len())?; }
+        self.win_copy(self.pos, false)?;
         self.saved_ple_prev = self.ple_prev;
         self.saved_pos = self.pos;
         self.saved_ids.clear();
@@ -3283,6 +3380,8 @@ impl<'a> GpuModel<'a> {
         v.extend(self.mtp.as_ref().map(|h| &h.saved_x));
         v.extend(self.ple_ring.as_ref().map(|pr| &pr[self.cur].1));
         v.extend(self.qsa.as_ref().map(|q| &q.saved[self.cur]));
+        // Last, the drafter's at the very end: without the drafter (`own_copies`) they are left out.
+        v.extend(self.win.iter().flat_map(|w| &w.saved[self.cur][..self.win_bufs().len()]));
         v
     }
 
@@ -3331,12 +3430,13 @@ impl<'a> GpuModel<'a> {
     /// positions, each with the positions it holds.
     fn kv_bufs(&self) -> Vec<(&Buf, usize)> {
         let (rows, ctx) = (self.kv_rows(), self.ctx);
-        self.layers.iter().map(|l| (l, rows)).chain(self.mtp.as_ref().map(|h| (&h.layer, rows)))
+        let short = self.win.is_some();
+        self.layers.iter().enumerate().filter(|(i, _)| !(short && self.is_swa(self.first + i))).map(|(_, l)| (l, rows)).chain(self.mtp.as_ref().map(|h| (&h.layer, rows)))
             .flat_map(|(l, n)| match &l.mixer {
                 Mixer::Attn { kc, vc, qsa, .. } => [(&kc[self.cur], n), (&vc[self.cur], n)].into_iter().chain(qsa.as_ref().map(|a| (&a.pool[self.cur], ctx))).collect(),
                 _ => vec![],
             })
-            .chain(self.dflash.iter().flat_map(|df| df.layers.iter().flat_map(|dl| [(&dl.kc[self.cur], ctx), (&dl.vc[self.cur], ctx)])))
+            .chain(self.dflash.iter().flat_map(|df| df.layers.iter().filter(|dl| !(short && dl.is_swa)).flat_map(|dl| [(&dl.kc[self.cur], ctx), (&dl.vc[self.cur], ctx)])))
             .collect()
     }
 
@@ -3850,6 +3950,8 @@ impl<'a> GpuModel<'a> {
             }
         }
         self.pos = self.saved_pos;
+        self.win_copy(self.pos, true)?;
+        let g = &self.gpu;
         if let Some(pr) = &self.ple_ring { let (r, sr) = &pr[self.cur]; g.dtod(sr, 0, r, 0, r.len())?; }
         if let Some(q) = &self.qsa { let (r, sr) = (&q.ring[self.cur], &q.saved[self.cur]); g.dtod(sr, 0, r, 0, r.len())?; }
         self.ple_prev = self.saved_ple_prev;
@@ -4142,7 +4244,7 @@ impl<'a> GpuModel<'a> {
                 g.rms_norm_rope_kv(
                     df.k_ctx.addr() + o, hd, dl.kn.ptr, df.k.addr() + o,
                     hd, nt * nkv, eps, nkv, dc.n_rot, df.ctx_step.addr(), dc.rope_base,
-                    df.v_ctx.addr() + o, dl.kc[self.cur].addr(), dl.vc[self.cur].addr(),
+                    df.v_ctx.addr() + o, self.kv_at(&dl.kc[self.cur], dl.is_swa), self.kv_at(&dl.vc[self.cur], dl.is_swa),
                 )?;
             }
         } else {
@@ -4159,7 +4261,7 @@ impl<'a> GpuModel<'a> {
                     g.rms_norm_rope_kv(
                         df.k_ctx.addr() + o, hd, dl.kn.ptr, df.k.addr() + o,
                         hd, nt * nkv, eps, nkv, dc.n_rot, df.ctx_step.addr(), dc.rope_base,
-                        df.v_ctx.addr() + o, dl.kc[self.cur].addr(), dl.vc[self.cur].addr(),
+                        df.v_ctx.addr() + o, self.kv_at(&dl.kc[self.cur], dl.is_swa), self.kv_at(&dl.vc[self.cur], dl.is_swa),
                     )?;
                 }
                 Ok(())
@@ -4224,7 +4326,7 @@ impl<'a> GpuModel<'a> {
                 df.q.addr(), hd, dl.qn.ptr, df.q.addr(), b_len * nh, nh,
                 df.k_ctx.addr(), dl.kn.ptr, df.k.addr(), b_len * nkv, nkv,
                 hd, eps, dc.n_rot, swa_step, dc.rope_base,
-                df.v_ctx.addr(), dl.kc[self.cur].addr(), dl.vc[self.cur].addr(),
+                df.v_ctx.addr(), self.kv_at(&dl.kc[self.cur], dl.is_swa), self.kv_at(&dl.vc[self.cur], dl.is_swa),
             )?;
 
             let (attn_step, attn_gq, win) = if dl.is_swa && dc.conv_kernel_size == 0 {
@@ -4235,7 +4337,7 @@ impl<'a> GpuModel<'a> {
                 (full_step, gq_full, 0)
             };
             g.attn_decode_q(
-                df.q.addr(), dl.kc[self.cur].addr(), dl.vc[self.cur].addr(), 0,
+                df.q.addr(), self.kv_at(&dl.kc[self.cur], dl.is_swa), self.kv_at(&dl.vc[self.cur], dl.is_swa), 0,
                 df.att.addr(), df.attp.addr(), attn_step, nh, nkv, hd,
                 scale, attn_gq, b_len, 0, 0, 0, 0, win,
             )?;
@@ -5403,6 +5505,7 @@ impl<'a> GpuModel<'a> {
                 }
                 Mixer::Attn { q, k, v, qn, kn, gate, o, post, kc, vc, qsa, .. } => {
                     ensure!(gate.is_none() || self.rows.is_empty(), "a model with an attention gate decodes one slot at a time");
+                    let (kca, vca) = (self.kv_at(&kc[self.cur], self.is_swa(il)), self.kv_at(&vc[self.cur], self.is_swa(il)));
                     let (qn, kn) = (qn.as_ref().context("missing Q normalization")?, kn.as_ref().context("missing K normalization")?);
                     let qs = if c.q_gate { 2 * hd } else { hd };
                     if mixer_gemm {
@@ -5481,7 +5584,7 @@ impl<'a> GpuModel<'a> {
                     // The fused kernel turns by `step`, a row under a window: there RoPE takes the positions in `rope`.
                     if use_rope && self.rope_offset == 0 && !self.mrope && kw == 0 {
                         g.batch(&mut || g.rms_norm_rope_qk(p("qg"), qs, qn.ptr, p("q"), nt * nh, nh, p("kraw"), kn.ptr, p("k"), nt * nkv, nkv,
-                                                           hd, eps, c.n_rot, step, c.rope_base, p("v"), kc[self.cur].addr(), vc[self.cur].addr()))?;
+                                                           hd, eps, c.n_rot, step, c.rope_base, p("v"), kca, vca))?;
                     } else {
                         g.batch(&mut || {
                             g.rms_norm(p("qg"), qs, qn.ptr, p("q"), hd, hd, nt * nh, eps)?;
@@ -5501,7 +5604,7 @@ impl<'a> GpuModel<'a> {
                                 Ok(())
                             })?;
                         }
-                        g.kv_store(p("k"), p("v"), kc[self.cur].addr(), vc[self.cur].addr(), kv, nt, step, hd)?;
+                        g.kv_store(p("k"), p("v"), kca, vca, kv, nt, step, hd)?;
                     }
                     if kv_only { return Ok(0) }
                     let (sel, sst) = match (qsa, &self.qsa) {
@@ -5521,8 +5624,8 @@ impl<'a> GpuModel<'a> {
                     };
                     let out_gemm = vg && (nh * hd) % 64 == 0;
                     let host = sel == 0 && sink_addr == 0 && win == 0 && il < c.n_layer && crate::host_attn::on_host(il)
-                        && g.attn_host(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), nt)?;
-                    let aq = if host { 0 } else { g.attn_decode_q(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
+                        && g.attn_host(p("q"), kca, vca, if c.q_gate { p("qg") } else { 0 }, p("att"), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), nt)?;
+                    let aq = if host { 0 } else { g.attn_decode_q(p("q"), kca, vca, if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
                                              1.0 / (hd as f32).sqrt(), gq, nt, if out_gemm || dense.is_some() || gate.is_some() { 0 } else { p("attq") }, sel, sst, sink_addr, win)? };
                     let aq = if gate.is_some() { g.sigmoid_mul_q(p("att"), p("ag"), nh * hd, nt, if out_gemm { 0 } else { p("attq") })? } else { aq };
                     if out_gemm {

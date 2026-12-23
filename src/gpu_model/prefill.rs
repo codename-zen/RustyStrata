@@ -174,7 +174,8 @@ fn plan_with(m: &Model, chunk: usize, ple_rows: usize) -> Plan {
     at = base;
     let mut take = |n: usize| { let o = at; at += n * chunk; o };
     let (rl, wts, ge) = (take(c.n_expert), take(k), take((k * c.n_ff_exp).max(c.n_ff)));
-    let (ye, shg, shy, sg) = (take(k * ne), take(c.n_ff_shexp), take(ne), take(1));
+    let moe = if c.is_moe() { ne } else { 0 };  // a dense FFN writes neither
+    let (ye, shg, shy, sg) = (take(k * moe), take(c.n_ff_shexp), take(moe), take(1));
     let hr = take(if c.hadamard.is_some() { ne } else { 0 });  // Gyro files: the rotated h
     let mut total = at.max(mix_end);
     // A dense file's hr also holds the rotated attention and ssm_out inputs, which can be wider than n_embd.
@@ -527,6 +528,7 @@ impl GpuModel<'_> {
         let first = segs.iter().flat_map(|&(a, ..)| pos[a].map(|p| [p, 0]).concat()).collect();
         anyhow::ensure!(self.pos + n <= self.ctx, "context full ({} tokens; raise --ctx)", self.ctx);
         self.kv_need(self.cur, self.pos + n)?;
+        self.win_room(n)?;
         let emb: Vec<f32> = embs[..n].iter().flat_map(|x| x.repeat(c.hc_n.max(1))).collect();
         let pe: Vec<f32> = if self.ple_ring.is_some() {
             ids[..n].iter().flat_map(|&tk| self.m.ple_embed(&mut self.ple_prev, tk)).collect()
@@ -1153,7 +1155,8 @@ impl GpuModel<'_> {
                     if let Some(gate) = gate { g.gemm_dense(gate, t, hm, ne, ag, nh * hd, SAME_X)?; }
                     g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
                     if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
-                    g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
+                    let (kca, vca) = (self.kv_at(&kc[self.cur], self.is_swa(il)), self.kv_at(&vc[self.cur], self.is_swa(il)));
+                    g.kv_store(kk, vv, kca, vca, kv, t, step, hd)?;
                     pp.mark(&**g, pf_prof::ATTN_PROJ)?;
                     // The draft head's prompt rows only fill its KV: nothing reads its attention, FFN or output
                     // rows (row 0 of `x` took the last hidden state above). STRATA_MTP_FILL_FULL=1 runs them (A/B).
@@ -1200,7 +1203,7 @@ impl GpuModel<'_> {
                             g.dtod(&vc[self.cur], 0, sv, 0, bytes)?;
                             (sk.addr(), sv.addr())
                         }
-                        _ => (kc[self.cur].addr(), vc[self.cur].addr()),
+                        _ => (kca, vca),
                     };
                     if qsel.0 != 0 {
                         // `gather` held for this layer; a batch step keeps the mask path (its KV lives in the per-row
@@ -1673,7 +1676,7 @@ impl GpuModel<'_> {
                 g.rms_norm_rope_kv(
                     kraw, df_hd, dl.kn.ptr, kk,
                     df_hd, t * df_nkv, df_eps, df_nkv, dc.n_rot, df.ctx_step.addr(), dc.rope_base,
-                    vv, dl.kc[self.cur].addr(), dl.vc[self.cur].addr(),
+                    vv, self.kv_at(&dl.kc[self.cur], dl.is_swa), self.kv_at(&dl.vc[self.cur], dl.is_swa),
                 )?;
             }
         }

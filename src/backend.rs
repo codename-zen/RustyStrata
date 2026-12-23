@@ -960,6 +960,9 @@ pub trait Backend: Send {
     fn sigmoid_mul(&self, _x: u64, _gate: u64, _n: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: a separate attention gate is not implemented", self.name())
     }
+    /// Whether attention over a sliding window reads no K/V row before the window (rounded down to 32 rows), for heads of
+    /// `hd` values: `GpuModel` then keeps only the window in memory.
+    fn windowed_kv(&self, _hd: usize) -> bool { false }
     /// `sigmoid_mul` of `rows` rows of n, which with `xq` not 0 may also quantize the result as `quant_xq` does: returns
     /// `xq` then, 0 when it left that to the GEMV.
     fn sigmoid_mul_q(&self, x: u64, gate: u64, n: usize, rows: usize, _xq: u64) -> anyhow::Result<u64> {
