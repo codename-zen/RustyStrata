@@ -1,4 +1,4 @@
-# Catches platform link errors before a release tag: the Windows build only ran on tags (issue #21).
+# Catches platform link errors before a release tag: the Windows build only ran on tags (RustingStrata#21).
 name: ci
 on:
   push:
