@@ -2005,8 +2005,17 @@ mod progress_tests {
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Runs `f` as the prompt phase of a 100-token prompt with 40 tokens cached, and returns the `prompt_progress`
-    /// chunks it wrote.
-    fn progress_of(f: impl FnOnce() -> anyhow::Result<()>) -> (anyhow::Result<()>, Vec<serde_json::Value>) {
+    /// chunks it wrote. The token counter is one for the process: a run in which another test counted too starts over.
+    fn progress_of(own: usize, f: impl Fn() -> anyhow::Result<()>) -> (anyhow::Result<()>, Vec<serde_json::Value>) {
+        for _ in 0..50 {
+            let before = crate::term::prefilled_count();
+            let out = progress_once(&f);
+            if crate::term::prefilled_count() - before == own { return out }
+        }
+        panic!("another test counted prompt tokens during every run");
+    }
+
+    fn progress_once(f: &impl Fn() -> anyhow::Result<()>) -> (anyhow::Result<()>, Vec<serde_json::Value>) {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let server = l.accept().unwrap().0;
@@ -2026,7 +2035,7 @@ mod progress_tests {
     #[test]
     fn prompt_progress_ends_at_total() {
         let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        let (r, chunks) = progress_of(|| {
+        let (r, chunks) = progress_of(40, || {
             crate::term::reused(40);
             for _ in 0..2 {
                 std::thread::sleep(Duration::from_millis(150));
@@ -2044,7 +2053,7 @@ mod progress_tests {
     #[test]
     fn failed_prefill_keeps_the_count_it_really_read() {
         let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        let (r, chunks) = progress_of(|| {
+        let (r, chunks) = progress_of(20, || {
             crate::term::reused(40);
             std::thread::sleep(Duration::from_millis(150));
             crate::term::prefilled(20);
@@ -2060,7 +2069,7 @@ mod progress_tests {
     #[test]
     fn failure_before_anything_was_read_writes_no_progress() {
         let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        let (r, chunks) = progress_of(|| anyhow::bail!("cache lookup failed"));
+        let (r, chunks) = progress_of(0, || anyhow::bail!("cache lookup failed"));
         assert!(r.is_err());
         assert!(chunks.is_empty(), "{chunks:?}");
     }
