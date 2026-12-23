@@ -519,7 +519,9 @@ impl GpuModel<'_> {
     pub(super) fn prefill_image_rows(&mut self, embs: &[Vec<f32>], pos: &[[i32; 4]], ids: &[u32]) -> anyhow::Result<usize> {
         let c = &self.m.cfg;
         let Some(chunk) = self.pf.as_ref().map(|p| p.chunk) else { return Ok(0) };
-        if c.mrope_sections.is_none() { return Ok(0); }
+        // Plain positions: the rows follow one another as text does.
+        let plain = c.mrope_sections.is_none();
+        if plain && !c.embd_norm { return Ok(0); }
         let min = self.pf_chunk_min();
         let chunk = if min == 0 { chunk } else { min.min(chunk) }.max(1);
         let n = embs.len().min(chunk).min(pos.len().saturating_sub(1));
@@ -529,13 +531,13 @@ impl GpuModel<'_> {
         anyhow::ensure!(self.pos + n <= self.ctx, "context full ({} tokens; raise --ctx)", self.ctx);
         self.kv_need(self.cur, self.pos + n)?;
         self.win_room(n)?;
-        let emb: Vec<f32> = embs[..n].iter().flat_map(|x| x.repeat(c.hc_n.max(1))).collect();
+        let emb: Vec<f32> = embs[..n].iter().flat_map(|x| { let mut x = x.repeat(c.hc_n.max(1)); self.m.norm_input(&mut x); x }).collect();
         let pe: Vec<f32> = if self.ple_ring.is_some() {
             ids[..n].iter().flat_map(|&tk| self.m.ple_embed(&mut self.ple_prev, tk)).collect()
         } else {
             vec![]
         };
-        self.pf_mrope = Some((segs, first));
+        self.pf_mrope = (!plain).then_some((segs, first));
         let r = self.prefill_chunk(&ids[..n], Some((&emb, &pe)), None);
         self.pf_mrope = None;
         r?;

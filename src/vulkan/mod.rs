@@ -1284,8 +1284,10 @@ impl Vk {
 
     /// A dense GEMM on f16 copies of the weights (a slice of rows at a time) and of x (kept for `SAME_X`).
     fn gemm_half(&self, ty: GgmlType, rows: usize, cols: usize, wd: u64, nd: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32, w_scale: f32) -> anyhow::Result<()> {
-        let mut s = self.6.lock().unwrap();
         let (same, act) = (act & SAME_X != 0, act & 3);
+        // New values at x: the int8 copy of the old ones must not serve a later `SAME_X` GEMM of a small matrix.
+        if !same { for q in [&self.3, &self.4] { q.lock().unwrap().1 = None; } }
+        let mut s = self.6.lock().unwrap();
         let fit = |b: &mut Option<Buf>, need: usize| -> anyhow::Result<u64> {
             if b.as_ref().is_none_or(|b| b.len() < need) { *b = None; *b = Some(self.alloc(need)?); }
             Ok(b.as_ref().unwrap().addr())
@@ -1337,6 +1339,7 @@ impl Vk {
         }
         let (spec, grid, nk) = (self.wspec(ty), [rows.div_ceil(64), n_tiles, 1], (cols / 64) as u32);
         let (same, batched, act) = (act & SAME_X != 0, act & BATCHED != 0, act & 3);
+        if !same { self.6.lock().unwrap().key = None; }
         let mut q8 = self.q8_mutex(n_x, cols).lock().unwrap();
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);  // as on CUDA
         let reuse = same && q8.1 == key;

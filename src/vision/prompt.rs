@@ -41,6 +41,15 @@ pub struct Prompt {
     pub next_position: i32,
 }
 
+impl Prompt {
+    /// Positions counted token by token, image rows too, for a model without M-RoPE.
+    pub fn in_sequence(mut self) -> Prompt {
+        for (i, p) in self.positions.iter_mut().enumerate() { *p = [i as i32; 4]; }
+        self.next_position = self.positions.len() as i32;
+        self
+    }
+}
+
 /// Expand `<|vision_start|> <|image_pad|> <|vision_end|>` into an image span and text positions.
 /// `width`/`height` are the merged token grid (`nx`, `ny`).
 pub fn expand_image(ids: &[u32], vision_start: u32, vision_end: u32, image_pad: u32, width: usize, height: usize) -> anyhow::Result<Prompt> {

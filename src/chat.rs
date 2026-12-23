@@ -271,6 +271,9 @@ pub enum Template {
     // ponytail: tool results print in message order; the template re-sorts them by tool_call_id (Msg keeps no ids).
     // Clients send results in call order, so add ids to Msg only if one does not.
     Qwen4 { effort: Option<&'static str> },
+    /// Muse Glimmer 1.5: `<|start|>role to=recipient<|message|>` messages, reasoning and each tool call as one of their
+    /// own (`muse_glimmer::Reply` marks them in a reply). `effort` as for Qwen4; without one it is xhigh.
+    Muse { effort: &'static str },
 }
 
 const XML_RULES: &str = "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
@@ -714,6 +717,7 @@ impl Template {
     /// The family of a GGUF's `tokenizer.chat_template`. Files without one get Qwen3.6's format.
     pub fn detect(src: Option<&str>) -> Template {
         match src {
+            Some(s) if s.contains("<atem:function_calls>") && s.contains("<|start|>assistant to=self") => Template::Muse { effort: "xhigh" },
             // Qwen4 GGUFs in the wild contain equivalent templates with different
             // Jinja variable names (`reasoning` or `think_completion`). Match the
             // stable protocol markers rather than one source-template expression.
@@ -740,6 +744,7 @@ impl Template {
             if i + 1 == msgs.len() || msgs[i + 1].role != "tool" { *s += "<|im_end|>\n"; }
         };
         match *self {
+            Template::Muse { effort } => s += &crate::muse_glimmer::render(msgs, tools, effort, generate),
             Template::MiniCpm5 => s += &render_minicpm5(msgs, tools, think, generate),
             Template::Flint => s += &render_flint(msgs, tools, generate),
             Template::Ds => s += &render_ds(msgs, tools, think, preserve, generate),
@@ -838,6 +843,7 @@ impl Template {
     /// thinking is off when either the level or `enable_thinking` (or a grammar) says so. Other templates are
     /// returned as they are.
     pub fn with_effort(self, effort: Option<&str>, think: Option<bool>) -> (Template, Option<bool>) {
+        if let Template::Muse { .. } = self { return (Template::Muse { effort: crate::muse_glimmer::effort_for(think, effort) }, think); }
         let Template::Qwen4 { .. } = self else { return (self, think) };
         let e = match effort.unwrap_or("") {
             "xhigh" | "max" => "xhigh",
@@ -856,13 +862,13 @@ impl Template {
     pub fn render_open(&self, msgs: &[Msg], tools: &[Json], think: bool, preserve: bool) -> Option<String> {
         msgs.last().filter(|m| m.role == "assistant" && m.calls.is_empty())?;
         let s = self.render(msgs, tools, think, preserve, false);
-        let end = match self { Template::Ds => "<｜end▁of▁sentence｜>", Template::Flint => "", _ => "<|im_end|>\n" };
+        let end = match self { Template::Ds => "<｜end▁of▁sentence｜>", Template::Flint => "", Template::Muse { .. } => "<|eot|>", _ => "<|im_end|>\n" };
         Some(s.strip_suffix(end).unwrap_or(&s).to_string())
     }
 
     /// `render` through the Jinja template `j` when there is one (Qwen4's effort level goes in as `reasoning_effort`).
     pub fn prompt(&self, j: Option<&Jinja>, msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, generate: bool) -> anyhow::Result<String> {
-        let effort = if let Template::Qwen4 { effort } = self { *effort } else { None };
+        let effort = match self { Template::Qwen4 { effort } => *effort, Template::Muse { effort } => Some(*effort), _ => None };
         match j {
             Some(j) => j.render(msgs, tools, think, preserve, effort, generate),
             None => Ok(self.render(msgs, tools, think, preserve, generate)),
@@ -892,7 +898,24 @@ impl Template {
     }
 
     /// The text that starts a tool call in a reply.
-    pub fn call_tag(&self) -> &'static str { match self { Template::Ds => DS_CALLS, Template::MiniCpm5 => MINICPM5_CALL, _ => TAG } }
+    pub fn call_tag(&self) -> &'static str { match self { Template::Ds => DS_CALLS, Template::MiniCpm5 => MINICPM5_CALL, Template::Muse { .. } => crate::muse_glimmer::CALL, _ => TAG } }
+
+    /// Whether text after a call belongs to the reply (elsewhere a call ends it).
+    pub fn text_after_calls(&self) -> bool { matches!(self, Template::MiniCpm5 | Template::Muse { .. }) }
+
+    /// What turns the raw text of a reply into the text the other methods read, where they differ. `answering`: the
+    /// prompt ends inside the answer.
+    pub fn reply_filter(&self, tools: bool, answering: bool) -> Option<crate::muse_glimmer::Reply> {
+        matches!(self, Template::Muse { .. }).then(|| crate::muse_glimmer::Reply::new(tools, answering))
+    }
+
+    /// The splitter of a reply into reasoning and answer (`open`: the prompt ends in an open think block).
+    pub fn splitter(&self, open: bool) -> Think { if let Template::Muse { .. } = self { Think::marked() } else { Think::new(open) } }
+
+    /// The raw text around a reasoning block.
+    pub fn think_tags(&self) -> (&'static str, &'static str) {
+        if let Template::Muse { .. } = self { ("to=self<|message|>", "<|eom|>") } else { ("<think>", "</think>") }
+    }
 
     /// Tool calls in a reply: the visible text and the name and arguments (JSON text) of each call.
     /// None when the reply has no call or a call is malformed; the reply then goes out as plain text.
@@ -900,6 +923,7 @@ impl Template {
     // first if thinking with tools matters.
     pub fn parse_calls(&self, text: &str, tools: &[Json]) -> Option<(String, Vec<(String, String)>)> {
         if let Template::MiniCpm5 = self { return minicpm5_calls(text, tools, false); }
+        if let Template::Muse { .. } = self { return crate::muse_glimmer::calls(text, tools, false); }
         if let Template::Ds = self { return ds_calls(text); }
         if let Template::Flint = self { return flint_calls(text); }
         if matches!(self, Template::Json { .. }) { return parse_json_calls(text, false); }
@@ -919,6 +943,11 @@ impl Template {
     /// calls: those up to the last `</tool_call>`, the rest dropped. `None` when no call finished.
     pub fn finished_calls(&self, text: &str, tools: &[Json]) -> Option<(String, Vec<(String, String)>)> {
         if let Template::MiniCpm5 = self { return minicpm5_calls(text, tools, true); }
+        if let Template::Muse { .. } = self {
+            // Up to the last call that finished.
+            let end = text.rfind("</atem:invoke>")? + "</atem:invoke>".len();
+            return crate::muse_glimmer::calls(&text[..end], tools, false);
+        }
         if matches!(self, Template::Ds | Template::Flint) { return None; }
         if matches!(self, Template::Json { .. }) { return parse_json_calls(text, true); }
         let end = text.rfind("</tool_call>")? + "</tool_call>".len();
@@ -931,6 +960,7 @@ impl Template {
     // ponytail: rescans the whole reply each token (quadratic); fine for the size of a reply.
     pub fn partial_calls(&self, text: &str, tools: &[Json]) -> Vec<(String, String)> {
         if let Template::MiniCpm5 = self { return self.finished_calls(text, tools).map_or_else(Vec::new, |(_, calls)| calls); }
+        if let Template::Muse { .. } = self { return crate::muse_glimmer::calls(text, tools, true).map_or_else(Vec::new, |(_, calls)| calls); }
         let mut out = Vec::new();
         if matches!(self, Template::Ds | Template::Flint) { return out; }
         if matches!(self, Template::Json { .. }) { return parse_json_calls(text, true).map_or(out, |(_, c)| c); }
@@ -1362,13 +1392,24 @@ impl Hold {
 
 /// Splits a reply that starts inside an open think block into reasoning and answer at `</think>`,
 /// holding back a tail that could still become the tag.
-pub struct Think { open: bool, lead: bool, start: bool, rlead: bool, buf: String }
+/// `marked`: the reply has `muse_glimmer`'s marks instead, around any number of reasoning blocks.
+pub struct Think { open: bool, lead: bool, start: bool, rlead: bool, buf: String, marked: bool }
+
+impl From<bool> for Think { fn from(open: bool) -> Think { Think::new(open) } }
 
 impl Think {
     const TAG: &'static str = "</think>";
-    pub fn new(open: bool) -> Think { Think { open, lead: false, start: !open, rlead: false, buf: String::new() } }
+    pub fn new(open: bool) -> Think { Think { open, lead: false, start: !open, rlead: false, buf: String::new(), marked: false } }
+    pub fn marked() -> Think { Think { start: false, marked: true, ..Think::new(false) } }
     /// (reasoning, answer) that are safe to send after adding `piece`.
     pub fn feed(&mut self, piece: &str) -> (String, String) {
+        if self.marked {
+            let (mut r, mut a) = (String::new(), String::new());
+            for c in piece.chars() {
+                match c { crate::muse_glimmer::OPEN => self.open = true, crate::muse_glimmer::CLOSE => self.open = false, c => if self.open { r.push(c) } else { a.push(c) } }
+            }
+            return (r, a);
+        }
         self.buf += piece;
         // A template that does not open the block (Qwen3-0.6B) leaves the model to write `<think>` itself.
         if self.start {

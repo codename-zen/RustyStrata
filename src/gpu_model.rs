@@ -2227,7 +2227,9 @@ impl<'a> GpuModel<'a> {
         // The draft head has not seen the image rows; image prompts decode without MTP/DFlash. The drafters are set
         // aside until the next text prompt (`drafts_back`).
         let t = self.tail();
-        let head = t.mtp.is_some() || t.dflash.is_some();
+        // With plain positions an image row is a row like any other, also to a DFlash drafter: it reads hidden states.
+        let plain = self.m.cfg.mrope_sections.is_none() && t.mtp.is_none() && t.ext_draft.is_none();
+        let head = !plain && (t.mtp.is_some() || t.dflash.is_some());
         if head || t.ext_draft.is_some() {
             // At the start size, the head's KV cache stays the size of the slot's while it is aside (`kv_resize`
             // changes both). The slot's state is parked with the head; `cache_begin` takes back what the prompt continues.
@@ -2364,7 +2366,9 @@ impl<'a> GpuModel<'a> {
         ensure!(!self.windowed(self.cur), "an image token into a sliding K/V window");
         self.win_room(1)?;
         let seq = self.begin_seq();
-        self.gpu.put(&x.repeat(self.m.cfg.hc_n.max(1)), &self.x, 0)?;
+        let mut x = x.repeat(self.m.cfg.hc_n.max(1));
+        self.m.norm_input(&mut x);
+        self.gpu.put(&x, &self.x, 0)?;
         if self.ple_ring.is_some() {
             self.ple_undo = (self.ple_prev, vec![id]);
             let pe = self.m.ple_embed(&mut self.ple_prev, id);

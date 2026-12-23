@@ -1809,12 +1809,11 @@ fn build_image_prompt(tok: &Tokenizer, input: &ImageInput, images: &[String], pr
 /// Like `build_image_prompt` for sources that may be videos: `stamps` has one entry per source, and a video's entry
 /// puts each group's `<t seconds>` line before its vision tokens, as llama.cpp's mtmd lays out a Qwen3-VL video.
 fn build_media_prompt(tok: &Tokenizer, input: &ImageInput, stamps: &[Vec<String>], prompt: &str) -> anyhow::Result<vision::Prompt> {
-    let (start, end, pad) = (
-        tok.token_id("<|vision_start|>").context("tokenizer has no <vision_start|>")?,
-        tok.token_id("<|vision_end|>").context("tokenizer has no <vision_end|>")?,
-        tok.token_id("<|image_pad|>").context("tokenizer has no <image_pad|>")?,
-    );
-    let tokens = "<|vision_start|><|image_pad|><|vision_end|>";
+    let muse = tok.token_id("<|vision_start|>").is_none() && tok.token_id(rustystrata::muse_glimmer::IMAGE_TOKENS[0]).is_some();
+    let names = if muse { rustystrata::muse_glimmer::IMAGE_TOKENS } else { ["<|vision_start|>", "<|vision_end|>", "<|image_pad|>"] };
+    let id = |i: usize| tok.token_id(names[i]).with_context(|| format!("tokenizer has no {}", names[i]));
+    let (start, end, pad) = (id(0)?, id(1)?, id(2)?);
+    let tokens = &format!("{}{}{}", names[0], names[2], names[1]);
     let unit = |s: &Vec<String>| if s.is_empty() { tokens.to_string() } else { s.iter().map(|t| format!("{t}{tokens}")).collect() };
     let mark = rustystrata::chat::image_mark(prompt);
     let n_mark = if stamps.is_empty() { 0 } else { prompt.matches(mark).count() };
@@ -1831,7 +1830,8 @@ fn build_media_prompt(tok: &Tokenizer, input: &ImageInput, stamps: &[Vec<String>
             ids.extend(tok.encode(part)?);
         }
     }
-    vision::expand_images(&ids, start, end, pad, &input.grids)
+    let p = vision::expand_images(&ids, start, end, pad, &input.grids)?;
+    Ok(if muse { p.in_sequence() } else { p })
 }
 
 /// The negative log-likelihood of `tok` under `logits`, and in `row` the log-probabilities as llama-perplexity stores
@@ -3087,7 +3087,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let (cpu0, split0) = (r.cpu_secs(), r.split_secs());
             let cap = room(&engine, n_prompt, n);
             let tpl = Template::detect(g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str()));
-            let think_cap = Some((prompt.trim_end().ends_with("<think>"), engine.thinking_budget, tpl.think_close_newlines()));
+            let think_cap = Some(ThinkCap::new(&prompt, engine.thinking_budget, tpl));
             let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut engine.sampler(), logits, cap, think_cap, &mut |t| { print!("{t}"); std::io::stdout().flush()?; Ok(false) })?;
             let (pp, tg) = ((t1 - t0).as_secs_f64(), t1.elapsed().as_secs_f64());
             if out.len() == cap && cap < n { eprint!("\n(stopped: the context is full at {} tokens; raise --ctx)", engine.ctx); }
@@ -3615,14 +3615,25 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         }
                     },
                 };
-                let think_cap = Some((prompt.trim_end().ends_with("<think>"), engine.thinking_budget, tpl.think_close_newlines()));
+                let think_cap = Some(ThinkCap::new(&prompt, engine.thinking_budget, tpl));
+                let mut filter = tpl.reply_filter(false, false);
                 smp.hist.clear();  // the penalties count this reply only, not the earlier turns
                 // The reasoning is dim on a terminal; it starts in the prompt when the template opens the block itself.
                 let dim = term::out();
-                if dim && think_cap.is_some_and(|c| c.0) { print!("\x1b[2m"); }
+                if dim && think_cap.is_some_and(|c| c.open) { print!("\x1b[2m"); }
                 let (h0, t0) = (r.expert_summary(), Instant::now());
                 let cap = room(&engine, ids.len(), n);
+                let mut marked = String::new();
                 let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut smp, logits, cap, think_cap, &mut |t| {
+                    use rustystrata::muse_glimmer::{CLOSE, OPEN};
+                    let t = &match filter.as_mut() {
+                        Some(f) => {
+                            let t = f.feed(t);
+                            marked += &t;
+                            t.replace(OPEN, "<think>").replace(CLOSE, "</think>\n\n")
+                        }
+                        None => t.to_string(),
+                    };
                     if dim { print!("{}", t.replace("<think>", "\x1b[2m<think>").replace("</think>", "</think>\x1b[0m")); } else { print!("{t}"); }
                     std::io::stdout().flush()?;
                     Ok(false)
@@ -3636,7 +3647,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     _ => String::new(),
                 };
                 say!("decode: {:.1} tok/s, {} tok{hit}", out.len() as f64 / t0.elapsed().as_secs_f64().max(1e-9), out.len());
-                msgs.push(Msg::new("assistant", &answer(&tok.decode(&out)?)));
+                let said = if let Some(f) = filter.as_mut() { split_think(tpl.splitter(false), &(marked + &f.finish())).1 } else { answer(&tok.decode(&out)?) };
+                msgs.push(Msg::new("assistant", &said));
             }
             r.finish()?;
         }
@@ -5366,13 +5378,30 @@ fn think_close_str(close_nl: bool, tail: &str) -> &'static str {
     if !close_nl { "</think>" } else if tail.ends_with('\n') { "</think>\n\n" } else { "\n</think>\n\n" }
 }
 
+/// The reasoning block of a reply as `decode` follows it: whether the prompt ends inside it, the most tokens before it is
+/// closed (0: no limit), and the template, which names its tags.
+#[derive(Clone, Copy)]
+struct ThinkCap { open: bool, budget: usize, tpl: Template }
+
+impl ThinkCap {
+    fn new(prompt: &str, budget: usize, tpl: Template) -> ThinkCap { ThinkCap { open: prompt.trim_end().ends_with("<think>"), budget, tpl } }
+    /// What closes the block after `tail`. `again`: it was closed once already in this reply.
+    fn close(&self, tail: &str, again: bool) -> &'static str {
+        match self.tpl {
+            // The model names the next message's recipient itself (a tool, the user), but only once.
+            Template::Muse { .. } => if again { "<|eom|><|start|>assistant to=user<|message|>" } else { "<|eom|><|start|>assistant" },
+            t => think_close_str(t.think_close_newlines(), tail),
+        }
+    }
+}
+
 /// Decoding of up to `n` tokens after `logits`; `emit` gets each new complete piece of text and returns true to stop.
-/// When `think_cap` is `Some((start_open, budget, close_nl))` with `budget > 0`, forces `</think>\n\n` (when `close_nl`)
+/// When `think_cap` has a budget, forces the template's close (`ThinkCap::close`), such as `</think>\n\n` (Qwen3.6)
 /// or bare `</think>` (Qwen4, where `render_qwen4` omits newlines around `</think>`) once `out.len() >= budget`
 /// while still inside a `<think>` block. The close must match the next turn’s rendered history.
 /// Returns the tokens and whether an end-of-turn token or `emit` stopped it.
 fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut logits: Vec<f32>, n: usize,
-          think_cap: Option<(bool, usize, bool)>,
+          think_cap: Option<ThinkCap>,
           emit: &mut dyn FnMut(&str) -> anyhow::Result<bool>) -> anyhow::Result<(Vec<u32>, bool)> {
     let eos = tok.eos_ids();
     // `ahead`: the next token when `spec_step` or `step_greedy` already picked it.
@@ -5380,7 +5409,10 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
     let (mut out, mut start, mut row, mut ahead, mut stopped) = (Vec::new(), 0, 0, None, false);
     let mut fed_eos = false;
     let mut fed = Vec::new();  // the tokens the GPU model took, for `keep_reply`
-    let (mut in_think, budget, close_nl) = think_cap.unwrap_or((false, 0, true));
+    let cap = think_cap.unwrap_or(ThinkCap { open: false, budget: 0, tpl: Template::Xml });
+    let (mut in_think, budget, (open_tag, close_tag)) = (cap.open, cap.budget, cap.tpl.think_tags());
+    // Muse can reason again between its messages; the other templates have one block a reply.
+    let (many, mut closed) = (matches!(cap.tpl, Template::Muse { .. }), false);
     let (mut saw_close, mut tail) = (false, String::new());
     // A dynamic temperature follows the think/answer phase even without a budget.
     let base_temp = smp.temp;
@@ -5402,8 +5434,8 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                     tail.drain(..c);
                 }
                 let was = in_think;
-                if !in_think && tail.contains("<think>") { in_think = true; }
-                if in_think && tail.contains("</think>") { in_think = false; saw_close = true; }
+                if !in_think && tail.contains(open_tag) { in_think = true; if many { tail.clear(); } }
+                if in_think && tail.contains(close_tag) { in_think = false; saw_close = !many; if many { tail.clear(); } }
                 if was != in_think { smp.temp = smp.phase_temp(in_think, base_temp); }
             }
             stop = emit(&s)?;
@@ -5487,7 +5519,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         }
         feed!();
         if budget > 0 && in_think && !saw_close && out.len() >= budget && out.len() < n {
-            let close_str = think_close_str(close_nl, &tail);
+            let close_str = cap.close(&tail, std::mem::replace(&mut closed, true));
             let mut close_ids = tok.encode(close_str)?;
             close_ids.truncate(n - out.len());
             if !close_ids.is_empty() {
@@ -5511,7 +5543,8 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 }
             }
             in_think = false;
-            saw_close = true;
+            saw_close = !many;
+            tail.clear();
             smp.temp = smp.phase_temp(false, base_temp);
         }
     }
@@ -5641,7 +5674,7 @@ fn effort_levels(arch: &str, tpl: Template, names: Option<&[String]>) -> Vec<Str
         rustystrata::inkling2::ARCH | rustystrata::inkling2::ARCH_RUNS => lv(&["none", "minimal", "low", "medium", "high", "xhigh"]),
         rustystrata::kolibri::ARCH => lv(&["none", "low", "medium", "high"]),
         rustystrata::nemochonk::ARCH => lv(&["low", "high", "max"]),
-        rustystrata::muse_glimmer::ARCH => lv(&["none", "low", "medium", "high", "xhigh"]),
+        rustystrata::muse_glimmer::ARCH => lv(&["low", "medium", "high", "xhigh"]),
         _ => match tpl { Template::Qwen4 { .. } => lv(&["off", "low", "high", "xhigh"]), _ => lv(&["none", "high"]) },
     }
 }
@@ -6567,8 +6600,8 @@ fn open_browser(url: &str) {
 fn sse(w: &mut impl Write, v: serde_json::Value) -> anyhow::Result<()> { Ok(write!(w, "event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap_or_default())?) }
 
 /// A whole reply split into (reasoning, answer) at `</think>`, as a streamed reply is split piece by piece.
-fn split_think(open: bool, text: &str) -> (String, String) {
-    let mut th = Think::new(open);
+fn split_think(th: impl Into<Think>, text: &str) -> (String, String) {
+    let mut th = th.into();
     let (mut r, mut a) = th.feed(text);
     let (r2, a2) = th.finish();
     r += &r2;
@@ -6587,10 +6620,29 @@ fn anthropic_content(reasoning: &str, text: &str, uses: Vec<serde_json::Value>) 
 /// A streamed Messages API reply: the reasoning as a `thinking` block, then the answer as a `text` block. Each block
 /// starts with its first piece and stops before the next one starts; `next` is the index the next block (a tool
 /// call) takes. A thinking block gets an empty `signature_delta` before it stops, as the API requires.
-struct AnthStream { think: Think, open: Option<bool>, next: usize }
+/// Tool calls follow as `tool_use` blocks whose arguments stream as they are written: `sent` holds what went out.
+struct AnthStream { think: Think, open: Option<bool>, next: usize, sent: Vec<String>, tool: bool }
 
 impl AnthStream {
-    fn new(think_open: bool) -> AnthStream { AnthStream { think: Think::new(think_open), open: None, next: 0 } }
+    fn new(think: impl Into<Think>) -> AnthStream { AnthStream { think: think.into(), open: None, next: 0, sent: vec![], tool: false } }
+    /// Sends what is new in `calls` (name and arguments so far, each a prefix of the finished ones), as `call_deltas` does.
+    fn calls(&mut self, w: &mut impl Write, calls: &[(String, String)], i: usize) -> anyhow::Result<()> {
+        for (k, (name, args)) in calls.iter().enumerate() {
+            if k == self.sent.len() {
+                let p = self.think.finish();
+                self.send(w, p)?;
+                self.close(w)?;
+                sse(w, json!({"type": "content_block_start", "index": self.next, "content_block": {"type": "tool_use", "id": format!("toolu_{i}_{k}"), "name": name, "input": {}}}))?;
+                self.tool = true;
+                self.sent.push(String::new());
+            }
+            if k + 1 == self.sent.len() && args.len() > self.sent[k].len() && args.starts_with(self.sent[k].as_str()) {
+                sse(w, json!({"type": "content_block_delta", "index": self.next, "delta": {"type": "input_json_delta", "partial_json": &args[self.sent[k].len()..]}}))?;
+                self.sent[k] = args.clone();
+            }
+        }
+        Ok(())
+    }
     /// Sends what is safe to send of `t` (a `</think>` split over two pieces waits for the second).
     fn feed(&mut self, w: &mut impl Write, t: &str) -> anyhow::Result<()> {
         let p = self.think.feed(t);
@@ -6620,6 +6672,10 @@ impl AnthStream {
         sse(w, json!({"type": "content_block_delta", "index": self.next, "delta": delta}))
     }
     fn close(&mut self, w: &mut impl Write) -> anyhow::Result<()> {
+        if std::mem::take(&mut self.tool) {
+            sse(w, json!({"type": "content_block_stop", "index": self.next}))?;
+            self.next += 1;
+        }
         let Some(thinking) = self.open.take() else { return Ok(()) };
         if thinking {
             sse(w, json!({"type": "content_block_delta", "index": self.next, "delta": {"type": "signature_delta", "signature": ""}}))?;
@@ -7005,6 +7061,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Ok(x) => x,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             };
+            // A grammar holds for the answer, so Muse starts in it: its reply would otherwise open with a message header.
+            let answering = matches!(tpl, Template::Muse { .. }) && req.grammar.is_some() && !open;
+            let prompt = if answering { prompt + " to=user<|message|>" } else { prompt };
             let n_hist = req.messages.len() - open as usize;
             // The system and tools block, which compacted or rewritten conversations keep. These two only find cached
             // tokens to reuse: a template that refuses the shorter conversation gives nothing to reuse.
@@ -7090,10 +7149,11 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let mut cached = 0;
             let mut k = 0;  // tokens decoded
             let mut hold = Hold::new(tools, req.stop);
-            if tpl == Template::MiniCpm5 { hold = hold.tagged(tpl.call_tag()); }
+            if tpl.text_after_calls() { hold = hold.tagged(tpl.call_tag()); }
             let mut streamed = Vec::new();  // the tool-call arguments a stream has sent
             // A prompt that ends in an open think block makes the reply start with reasoning, up to `</think>`.
             let think_open = prompt.trim_end().ends_with("<think>");
+            let mut filter = tpl.reply_filter(tools, open || answering);
             let call_start = |text: &str| {
                 if tpl == Template::MiniCpm5 && (think_open || text.trim_start().starts_with("<think>")) {
                     text.find("</think>").map(|end| end + "</think>".len())
@@ -7102,8 +7162,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 }
             };
             if think_open && let (Some(c), Some(close)) = (smp.limit.as_mut(), tok.token_id("</think>")) { c.after_think(close); }
-            let mut think = Think::new(think_open);
-            let mut blocks = AnthStream::new(think_open);  // a Messages API stream's content blocks
+            let mut think = tpl.splitter(think_open);
+            let mut blocks = AnthStream::new(tpl.splitter(think_open));  // a Messages API stream's content blocks
             let sys_ids = tok.encode(&system)?;
             let n_system = sys_ids.len();
             let (mut t0, mut t1) = (Instant::now(), Instant::now());
@@ -7170,8 +7230,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     }
                 }
                 let mut last_stream_activity = Instant::now();
-                let think_cap = Some((think_open, req.thinking_budget.unwrap_or(e.thinking_budget), tpl.think_close_newlines()));
-                decode(r, tok, e.mtp() > 0, &mut smp, logits, n, think_cap, &mut |t| {
+                let think_cap = Some(ThinkCap { open: think_open, budget: req.thinking_budget.unwrap_or(e.thinking_budget), tpl });
+                let mut emit = |t: &str| {
                     s.stats.lock().unwrap().live_tokens += 1;
                     // A client that left stops the reply (a stream notices on the next write; held text writes nothing).
                     k += 1;
@@ -7185,16 +7245,25 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                             w.write_all(b": keep-alive\n\n")?;
                             last_stream_activity = Instant::now();
                         }
-                        if tools && !anth && let Some(at) = call_start(&hold.text)
+                        if tools && let Some(at) = call_start(&hold.text)
                             && at <= hold.text.len() - hold.rest().len() {
-                            for d in call_deltas(&tpl.partial_calls(&hold.text[at..], &req.tools), &mut streamed, i) {
-                                write!(w, "data: {}\n\n", chunk(json!({"tool_calls": [d]}), None))?;
-                                last_stream_activity = Instant::now();
+                            let calls = tpl.partial_calls(&hold.text[at..], &req.tools);
+                            if anth {
+                                blocks.calls(&mut w, &calls, i)?;
+                                if !calls.is_empty() { last_stream_activity = Instant::now(); }
+                            } else {
+                                for d in call_deltas(&calls, &mut streamed, i) {
+                                    write!(w, "data: {}\n\n", chunk(json!({"tool_calls": [d]}), None))?;
+                                    last_stream_activity = Instant::now();
+                                }
                             }
                         }
                     }
                     Ok(hold.stopped)
-                })
+                };
+                let done = decode(r, tok, e.mtp() > 0, &mut smp, logits, n, think_cap, &mut |t| match filter.as_mut() { Some(f) => emit(&f.feed(t)), None => emit(t) })?;
+                if let Some(f) = filter.as_mut() { emit(&f.finish())?; }
+                Ok(done)
             })();
             let draft_counts = match r { Runner::Gpu(g) => Some(g.drafts), _ => None };
             term::server_quality(hits(r), draft_counts);
@@ -7258,7 +7327,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 (false, None)
             };
             let unsent_text = match &calls {
-                Some((content, _)) if tpl == Template::MiniCpm5 => hold.rest_of(content),
+                Some((content, _)) if tpl.text_after_calls() => hold.rest_of(content),
                 Some(_) => "",
                 None => hold.rest(),
             };
@@ -7279,7 +7348,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     json!({"tool_calls": c})
                 } else {
                     // The text before the calls opens with the reasoning when the prompt ended in an open think block.
-                    let (r, a) = split_think(think_open, content);
+                    let (r, a) = split_think(tpl.splitter(think_open), content);
                     let mut m = json!({"role": "assistant", "content": if a.is_empty() { None } else { Some(a) }, "tool_calls": c});
                     if !r.is_empty() { m["reasoning_content"] = r.into(); }
                     m
@@ -7293,25 +7362,18 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 let uses: Vec<_> = calls.iter().flat_map(|c| &c.1).enumerate().map(|(k, (f, a))| json!({"type": "tool_use", "id": format!("toolu_{i}_{k}"),
                     "name": f, "input": serde_json::from_str::<serde_json::Value>(a).unwrap_or(json!({}))})).collect();
                 if !req.stream {
-                    let (reasoning, text) = split_think(think_open, calls.as_ref().map_or(&hold.text, |c| &c.0));
+                    let (reasoning, text) = split_think(tpl.splitter(think_open), calls.as_ref().map_or(&hold.text, |c| &c.0));
                     let content = anthropic_content(&reasoning, &text, uses);
                     return send(&mut w, "200 OK", json!({"id": format!("msg_{i}"), "type": "message", "role": "assistant", "model": name, "content": content,
                         "stop_reason": reason, "stop_sequence": sequence, "usage": usage, "timings": timings}));
                 }
+                if let Some(c) = &calls { blocks.calls(&mut w, &c.1, i)?; }
                 blocks.finish(&mut w, unsent_text)?;
-                for (k, u) in uses.iter().enumerate() {
-                    let (index, input) = (blocks.next + k, u["input"].to_string());
-                    let mut start = u.clone();
-                    start["input"] = json!({});
-                    sse(&mut w, json!({"type": "content_block_start", "index": index, "content_block": start}))?;
-                    sse(&mut w, json!({"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": input}}))?;
-                    sse(&mut w, json!({"type": "content_block_stop", "index": index}))?;
-                }
                 sse(&mut w, json!({"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": sequence}, "usage": {"output_tokens": out.len()}, "timings": timings}))?;
                 return sse(&mut w, json!({"type": "message_stop"}));
             }
             let finish = if called { "tool_calls" } else if stop { "stop" } else { "length" };
-            if req.stream && tpl == Template::MiniCpm5 && calls.is_some() {
+            if req.stream && tpl.text_after_calls() && calls.is_some() {
                 send_split(&mut w, &chunk, think.feed(unsent_text))?;
                 send_split(&mut w, &chunk, think.finish())?;
             }
@@ -7331,7 +7393,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Ok(write!(w, "data: {last}\n\ndata: [DONE]\n\n")?)
             } else {
                 let message = match &calls { Some(c) => calls_json(c, false), None => {
-                    let (r, a) = split_think(think_open, &hold.text);
+                    let (r, a) = split_think(tpl.splitter(think_open), &hold.text);
                     if r.is_empty() { json!({"role": "assistant", "content": a}) } else { json!({"role": "assistant", "content": a, "reasoning_content": r}) }
                 } };
                 send(&mut w, "200 OK", json!({"id": id, "object": "chat.completion", "created": created, "model": name,

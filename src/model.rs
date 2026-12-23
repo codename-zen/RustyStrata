@@ -729,7 +729,8 @@ impl<'a> Model<'a> {
 
     /// Feed a precomputed input embedding at explicit M-RoPE positions. `token` is used only by qwen4exp's PLE;
     /// pass the placeholder id for image tokens. The KV row still advances by one.
-    pub fn step_embed(&self, st: &mut State, x: Vec<f32>, rope_pos: [i32; 4], token: u32) -> Vec<f32> {
+    pub fn step_embed(&self, st: &mut State, mut x: Vec<f32>, rope_pos: [i32; 4], token: u32) -> Vec<f32> {
+        self.norm_input(&mut x);
         self.step_embed_h(st, x, rope_pos, token).0
     }
 

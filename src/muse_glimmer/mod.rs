@@ -1,10 +1,8 @@
-//! Muse Glimmer 1.5 (`muse-glimmer`): dense 30B transformer with SWA `[L,L,L,G]` attention, gated attention,
-//! QK-norm, NORM RoPE on the local layers only, post-norms, logit scaling and tanh softcap.
-//! Separate CPU/CUDA-matvec forward (mirrors llama.cpp `muse-glimmer.cpp`), ViT-G/14 perception encoder for images
-//! (`muse-glimmer-1.5` projector) and the bundled DFlash2 drafter (`--draft-model`).
-use crate::chat::{Json, Msg, IMAGE_MARK};
+//! Muse Glimmer 1.5 (`muse-glimmer`): its chat template and its reply format. The forward is the main engine's
+//! (`ModelConfig`), images go through the `muse-glimmer-1.5` projector and drafts through its DFlash2 file.
+use crate::chat::{IMAGE_MARK, Json, Msg};
 use crate::gguf::Gguf;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 
 pub const ARCH: &str = "muse-glimmer";
 
@@ -13,9 +11,8 @@ const START: &str = "<|start|>";
 const MESSAGE: &str = "<|message|>";
 const EOM: &str = "<|eom|>";
 const EOT: &str = "<|eot|>";
-const IMAGE_START: &str = "<|image_start|>";
-const IMAGE_END: &str = "<|image_end|>";
-const PATCH: &str = "<|patch|>";
+/// The special tokens around an image and the one each of its rows takes the place of.
+pub const IMAGE_TOKENS: [&str; 3] = ["<|image_start|>", "<|image_end|>", "<|patch|>"];
 
 /// Refuse a conversion whose tensors do not have the shapes the metadata gives, before any weight is loaded.
 pub fn check_shapes(g: &Gguf, n_layer: usize) -> Result<()> {
@@ -68,25 +65,14 @@ fn today() -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-fn render_content(content: &str, n_images: usize) -> String {
-    let marks = content.matches(IMAGE_MARK).count();
-    let mut s = String::new();
-    if marks == 0 {
-        if n_images > 0 { s.push_str(&PATCH.repeat(n_images)); }
-        s.push_str(&escape(content));
-        return s;
-    }
-    let parts: Vec<&str> = content.split(IMAGE_MARK).collect();
-    for (i, part) in parts.iter().enumerate() {
-        if i > 0 { s.push_str(PATCH); }
-        // `Msg::from_json` joins typed content parts with newlines; llama.cpp does not add
-        // newlines around media markers, so drop the separators directly touching one.
-        let mut p = *part;
-        if i > 0 { p = p.strip_prefix('\n').unwrap_or(p); }
-        if i + 1 < parts.len() { p = p.strip_suffix('\n').unwrap_or(p); }
-        s.push_str(&escape(p));
-    }
-    s
+fn render_content(content: &str) -> String {
+    // `Msg::from_json` joins typed content parts with newlines; the template adds none around an image.
+    let mark = IMAGE_MARK;
+    let parts: Vec<&str> = content.split(mark).collect();
+    parts.iter().enumerate().map(|(i, p)| {
+        let p = if i > 0 { p.strip_prefix('\n').unwrap_or(p) } else { p };
+        escape(if i + 1 < parts.len() { p.strip_suffix('\n').unwrap_or(p) } else { p })
+    }).collect::<Vec<_>>().join(mark)
 }
 
 fn json_str(s: &str) -> String { Json::Str(s.to_string()).dump() }
@@ -180,7 +166,7 @@ fn render_tool_defs(tools: &[Json]) -> String {
     s.push_str("</atem:invoke>\n</atem:function_calls>\n\n");
     s.push_str("to=example_tool_name_2.example_function_name_2\n\n");
     s.push_str("<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n");
-    s.push_str("<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines</atem:parameter>\n");
+    s.push_str("<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n");
     s.push_str("<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n");
     s.push_str("</atem:invoke>\n</atem:function_calls>\n\n");
     s.push_str("Tool Use Constraints:\n");
@@ -236,23 +222,13 @@ fn render_atem(name: &str, args: &Json) -> String {
     s
 }
 
-fn effort_value(effort: &str) -> Result<(&'static str, u32)> {
-    Ok(match effort {
-        "low" => ("low", 8),
-        "medium" => ("medium", 32),
-        "high" => ("high", 256),
-        "xhigh" | "max" => ("xhigh", 512),
-        other => bail!("Unsupported reasoning_effort: {other}. Expected one of: low, medium, high, xhigh."),
-    })
-}
-
-/// Render the GGUF's Muse Glimmer chat template (no generation-only `think` toggling beyond the effort level).
-pub fn render(msgs: &[Msg], tools: &[Json], effort: &str) -> String {
-    let (_, effort_n) = effort_value(effort).unwrap_or(("xhigh", 512));
+/// The GGUF's chat template. Images stay `IMAGE_MARK`s, which the caller replaces.
+pub fn render(msgs: &[Msg], tools: &[Json], effort: &str, generate: bool) -> String {
+    let effort_n = match effort { "low" => 8, "medium" => 32, "high" => 256, _ => 512 };
     let mut s = String::from(BOS);
     let first_sys = msgs.first().is_some_and(|m| m.role == "system" || m.role == "developer");
     let instructions = if first_sys {
-        let c = render_content(&msgs[0].content, msgs[0].images.len());
+        let c = render_content(&msgs[0].content);
         c.replace("Reasoning effort", "Reasoning strength")
             .replace("Reasoning Effort", "Reasoning Strength")
             .replace("reasoning effort", "reasoning strength")
@@ -281,24 +257,24 @@ pub fn render(msgs: &[Msg], tools: &[Json], effort: &str) -> String {
         match m.role.as_str() {
             "system" | "developer" => {
                 s += START; s += &m.role; s += MESSAGE;
-                s += &render_content(&m.content, m.images.len());
+                s += &render_content(&m.content);
                 s += EOT;
             }
             "user" => {
                 s += START; s += "user"; s += MESSAGE;
-                s += &render_content(&m.content, m.images.len());
+                s += &render_content(&m.content);
                 s += EOT;
             }
             "tool" => {
                 let name = tool_names.pop_front().unwrap_or_else(|| "tool".into());
                 s += START; s += "tool "; s += &escape_header(&name); s += MESSAGE;
                 s += &format!("<tool_output name=\"{}\">\n", escape_attr(&name));
-                s += &render_content(&m.content, m.images.len());
+                s += &render_content(&m.content);
                 s += "\n</tool_output>"; s += EOT;
             }
             "assistant" => {
                 let reasoning = m.reasoning.as_deref().unwrap_or("");
-                let body = render_content(&m.content, m.images.len());
+                let body = render_content(&m.content);
                 if !reasoning.is_empty() {
                     s += START; s += "assistant to=self"; s += MESSAGE;
                     s += &escape(reasoning); s += EOM;
@@ -322,7 +298,7 @@ pub fn render(msgs: &[Msg], tools: &[Json], effort: &str) -> String {
             _ => {}
         }
     }
-    s += START; s += "assistant";
+    if generate { s += START; s += "assistant"; }
     s
 }
 
@@ -342,118 +318,153 @@ pub fn effort_for(think: Option<bool>, requested: Option<&str>) -> &'static str 
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------
-// Reply parsing
-// ---------------------------------------------------------------------------------------------------------------
+/// Marks `Reply` puts around the parts of a reply, from a private Unicode plane so that no text a model writes is taken
+/// for one: reasoning is OPEN .. CLOSE, a tool call CALL name ARGS markup END, everything else is the answer.
+pub const OPEN: char = '\u{F0000}';
+pub const CLOSE: char = '\u{F0001}';
+pub const CALL: &str = "\u{F0002}";
+const ARGS: char = '\u{F0003}';
+const END: char = '\u{F0004}';
 
-#[derive(Debug, Default, Clone)]
-pub struct ParsedReply {
-    pub reasoning: String,
-    pub content: String,
-    pub calls: Vec<(String, Json)>,
+const CALLS: &str = "<atem:function_calls>";
+
+#[derive(Clone, PartialEq)]
+enum Part { Header, Think, Text, /** Of this recipient, until its body shows whether it is a call. */ Tool(String), Call }
+
+/// Turns the messages of a streamed reply (`to=self` reasoning, `to=user` and `to=commentary` text, `to=<tool>` calls)
+/// into text with the marks above.
+pub struct Reply { buf: String, part: Part, tools: bool, text: bool, gap: bool, any: bool }
+
+impl Reply {
+    /// `tools`: calls are wanted (else they are text). `answering`: the prompt ends inside a message to the user.
+    pub fn new(tools: bool, answering: bool) -> Reply {
+        Reply { buf: String::new(), part: if answering { Part::Text } else { Part::Header }, tools, text: false, gap: false, any: answering }
+    }
+
+    pub fn feed(&mut self, piece: &str) -> String {
+        self.buf += piece;
+        let mut out = String::new();
+        loop {
+            if self.part == Part::Header {
+                let Some(p) = self.buf.find(MESSAGE) else { return out };
+                let header = &self.buf[..p];
+                let to = header.rfind("to=").map_or("", |at| header[at + 3..].trim()).to_string();
+                self.buf.drain(..p + MESSAGE.len());
+                self.any = true;
+                self.gap = self.text;
+                self.part = match to.as_str() {
+                    "self" => { out.push(OPEN); Part::Think }
+                    // A header without a recipient is a reply to the user, as in llama.cpp.
+                    "" | "user" | "commentary" => Part::Text,
+                    _ if self.tools => Part::Tool(to),
+                    _ => Part::Text,
+                };
+            }
+            if let Part::Tool(name) = &self.part {
+                let body = self.buf.trim_start();
+                if body.len() < CALLS.len() && CALLS.starts_with(body) && !body.contains("<|") { return out; }
+                self.part = if body.starts_with(CALLS) { out += &format!("{CALL}{name}{ARGS}"); Part::Call } else { Part::Text };
+            }
+            let end = [EOM, EOT, START].iter().filter_map(|t| self.buf.find(t).map(|p| (p, t.len()))).min();
+            let cut = end.map_or_else(|| self.buf.len() - held(&self.buf, &[EOM, EOT, START]), |e| e.0);
+            let body: String = self.buf.drain(..cut).collect();
+            if self.part == Part::Text && !body.is_empty() {
+                if std::mem::take(&mut self.gap) { out += "\n\n"; }
+                self.text = true;
+            }
+            out += &body;
+            let Some((_, n)) = end else { return out };
+            self.buf.drain(..n);
+            out += &self.close();
+        }
+    }
+
+    fn close(&mut self) -> String {
+        match std::mem::replace(&mut self.part, Part::Header) { Part::Think => CLOSE.into(), Part::Call => END.into(), _ => String::new() }
+    }
+
+    /// What is still held when the reply ends, and the mark that closes its last part.
+    pub fn finish(&mut self) -> String {
+        let rest = std::mem::take(&mut self.buf);
+        // A half-written header is not text, unless the model never wrote one.
+        let rest = if self.part == Part::Header && self.any { String::new() } else { rest };
+        rest + &self.close()
+    }
 }
 
-fn unescape_xml(s: &str) -> String {
+/// The longest end of `s` that could be the start of one of `tags`.
+fn held(s: &str, tags: &[&str]) -> usize {
+    tags.iter().filter_map(|t| (1..t.len()).rev().find(|&n| s.ends_with(&t[..n]))).max().unwrap_or(0)
+}
+
+/// The calls of a reply marked by `Reply`, and the text around them. `open`: also the call still being written, with the
+/// arguments so far; each is then a prefix of what the finished reply gives. Without it, None when a call is malformed.
+pub fn calls(text: &str, tools: &[Json], open: bool) -> Option<(String, Vec<(String, String)>)> {
+    let mut content = String::new();
+    let (mut calls, mut rest) = (Vec::new(), text);
+    while let Some((before, after)) = rest.split_once(CALL) {
+        content += before;
+        let (seg, after) = after.split_once(END).unwrap_or((after, ""));
+        rest = after;
+        let (name, body) = seg.split_once(ARGS)?;
+        let mut body = body.trim_start().strip_prefix(CALLS)?;
+        let first = calls.len();
+        while let Some(b) = body.trim_start().strip_prefix("<atem:invoke name=\"") {
+            let Some((n, b)) = b.split_once("\">") else { break };
+            let n = if n.is_empty() { name.to_string() } else { unescape_attr(n) };
+            let (args, b) = arguments(b, &n, tools);
+            match (args, b) {
+                (Some(a), Some(b)) => { calls.push((n, a)); body = b; }
+                (Some(a), None) if open => { calls.push((n, a)); break }
+                _ => break,
+            }
+        }
+        if calls.len() == first && !open { return None; }
+    }
+    content += rest;
+    (!calls.is_empty()).then_some((content, calls))
+}
+
+fn unescape_attr(s: &str) -> String {
     s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
 }
 
-fn parse_atem_calls(body: &str, fallback: &str) -> Vec<(String, Json)> {
-    let mut calls = Vec::new();
-    let mut rest = body;
-    while let Some(p) = rest.find("<atem:invoke") {
-        let after = &rest[p + "<atem:invoke".len()..];
-        let Some(eq) = after.find("name=\"") else { rest = after; continue };
-        let name_start = eq + 6;
-        let Some(endq) = after[name_start..].find('"') else { break };
-        let mut name = unescape_xml(&after[name_start..name_start + endq]);
-        if name.is_empty() { name = fallback.to_string(); }
-        let Some(gt) = after[name_start + endq..].find('>') else { break };
-        let body_start = name_start + endq + gt + 1;
-        let (inner, after_invoke) = match after[body_start..].find("</atem:invoke>") {
-            Some(e) => (&after[body_start..body_start + e], &after[body_start + e + "</atem:invoke>".len()..]),
-            None => (&after[body_start..], ""),
-        };
-        let mut args: Vec<(String, Json)> = Vec::new();
-        let mut r = inner;
-        while let Some(pp) = r.find("<atem:parameter") {
-            let a = &r[pp + "<atem:parameter".len()..];
-            let Some(peq) = a.find("name=\"") else { r = a; continue };
-            let ns = peq + 6;
-            let Some(neq) = a[ns..].find('"') else { break };
-            let key = unescape_xml(&a[ns..ns + neq]);
-            let Some(pgt) = a[ns + neq..].find('>') else { break };
-            let vstart = ns + neq + pgt + 1;
-            let (val, next) = match a[vstart..].find("</atem:parameter>") {
-                Some(e) => (&a[vstart..vstart + e], &a[vstart + e + "</atem:parameter>".len()..]),
-                None => (&a[vstart..], ""),
-            };
-            let jv = match serde_json::from_str::<serde_json::Value>(val) {
-                Ok(serde_json::Value::String(s)) => Json::Str(s),
-                Ok(v) => serde_json::from_str::<Json>(&v.to_string()).unwrap_or_else(|_| Json::Str(val.to_string())),
-                Err(_) => Json::Str(val.to_string()),
-            };
-            args.push((key, jv));
-            r = next;
+/// The JSON arguments written by the `<atem:parameter>`s of one invoke, and the text after its `</atem:invoke>` (None:
+/// it is still open, and the JSON is a prefix; no JSON before its first parameter).
+fn arguments<'a>(mut r: &'a str, name: &str, tools: &[Json]) -> (Option<String>, Option<&'a str>) {
+    const CLOSE_PARAM: &str = "</atem:parameter>";
+    let null = Json::Null;
+    let props = tools.iter().map(|t| if matches!(t.get("function"), Json::Obj(_)) { t.get("function") } else { t })
+        .find(|f| f.get("name").as_str() == Some(name)).map_or(&null, |f| f.get("parameters").get("properties"));
+    let quoted = |s: &str| Json::Str(s.to_string()).dump();
+    let mut s = String::from("{");
+    loop {
+        r = r.trim_start();
+        if let Some(after) = r.strip_prefix("</atem:invoke>") { return (Some(s + "}"), Some(after)); }
+        let Some((key, v)) = r.strip_prefix("<atem:parameter name=\"").and_then(|p| p.split_once("\">")) else { break };
+        let (key, prop) = (unescape_attr(key), props.get(&unescape_attr(key)));
+        let sep = if s.len() > 1 { ", " } else { "" };
+        // The value is taken as it is: the model is told that spaces are not stripped.
+        if let Some((v, after)) = v.split_once(CLOSE_PARAM) {
+            s += &format!("{sep}{}: {}", quoted(&key), value(v, prop).tool_args());
+            r = after;
+            continue;
         }
-        calls.push((name, Json::Obj(args)));
-        rest = after_invoke;
+        if is_text(prop) {
+            let q = quoted(&v[..v.len() - held(v, &[CLOSE_PARAM])]);
+            s += &format!("{sep}{}: {}", quoted(&key), &q[..q.len() - 1]);
+        }
+        break;
     }
-    calls
+    ((s.len() > 1).then_some(s), None)
 }
 
-/// Parse a Muse Glimmer ATEM reply (`to=self` reasoning, `to=user`/`to=commentary` content, `to=<tool>` tool calls).
-pub fn parse_reply(text: &str, tools_allowed: bool) -> ParsedReply {
-    let mut out = ParsedReply::default();
-    let mut i = 0usize;
-    while i < text.len() {
-        let Some(rel) = text[i..].find(MESSAGE) else { break };
-        let mpos = i + rel;
-        let header = &text[i..mpos];
-        let recip = if let Some(rp) = header.rfind(" to=") {
-            &header[rp + 4..]
-        } else if let Some(rest) = header.trim_start().strip_prefix("to=") {
-            // The first header can start with to= and no leading space.
-            rest
-        } else {
-            // A header with no recipient (bare <|start|>assistant or assistant) is a final reply to the user,
-            // as in llama.cpp where " to=user" is optional.
-            let h = header.trim();
-            let h = h.strip_prefix(START).map_or(h, str::trim);
-            if !(h.is_empty() || h == "assistant") { i = mpos + MESSAGE.len(); continue }
-            // Only the last segment of a turn is the final reply; an earlier bare segment is reasoning.
-            if text[mpos + MESSAGE.len()..].contains(MESSAGE) { "self" } else { "user" }
-        };
-        let recip_raw = recip.trim();
-        // Tolerate a stray retained <start|assistant prefix before the recipient.
-        let recip = recip_raw.rsplit_once(START).map_or(recip_raw, |x| x.1);
-        let recip = recip.strip_prefix("assistant").map_or(recip, str::trim);
-        let recip = recip.trim();
-        let start = mpos + MESSAGE.len();
-        let mut end = text.len();
-        let mut next_i = text.len();
-        for (tag, _) in [(EOM, 0), (EOT, 0), (START, 0)] {
-            if let Some(p) = text[start..].find(tag) {
-                let abs = start + p;
-                if abs < end { end = abs; next_i = abs + tag.len(); }
-            }
-        }
-        let body = &text[start..end];
-        match recip {
-            "self" => out.reasoning.push_str(body),
-            "user" | "commentary" => out.content.push_str(body),
-            other => {
-                let calls = parse_atem_calls(body, other);
-                if !calls.is_empty() {
-                    if tools_allowed { out.calls.extend(calls); }
-                    else { out.content.push_str(body); }
-                } else if !body.is_empty() {
-                    out.content.push_str(body);
-                }
-            }
-        }
-        i = next_i;
-    }
-    out
+fn is_text(prop: &Json) -> bool { prop.get("type").as_str() == Some("string") }
+
+/// A parameter's value: text where the schema says so, else JSON, else text.
+fn value(v: &str, prop: &Json) -> Json {
+    if is_text(prop) { return Json::Str(v.into()); }
+    serde_json::from_str(v.trim()).unwrap_or_else(|_| Json::Str(v.into()))
 }
 
 #[cfg(test)]
@@ -462,7 +473,7 @@ mod tests {
 
     #[test]
     fn renders_system_and_user_turns() {
-        let p = render(&[Msg::new("user", "hi")], &[], "high");
+        let p = render(&[Msg::new("user", "hi")], &[], "high", true);
         assert!(p.starts_with(BOS));
         assert!(p.contains("<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs"));
         assert!(p.contains("Reasoning strength: 256."));
@@ -474,60 +485,91 @@ mod tests {
     #[test]
     fn renders_image_marker_without_extra_newlines() {
         let m = Msg::new("user", &format!("look\n{IMAGE_MARK}\ncloser"));
-        let p = render(&[m], &[], "low");
-        assert!(p.contains(&format!("look{PATCH}closer")));
+        assert!(render(&[m], &[], "low", true).contains(&format!("look{IMAGE_MARK}closer")));
+    }
+
+    fn tools() -> Vec<Json> {
+        serde_json::from_str(r#"[{"type":"function","function":{"name":"write","description":"Write a file","parameters":{"type":"object","properties":
+            {"path":{"type":"string"},"n":{"type":"integer"},"tags":{"type":"array"},"content":{"type":"string"}},"required":["path"]}}},
+            {"type":"function","function":{"name":"now","description":"","parameters":{}}}]"#).unwrap()
+    }
+
+    /// `text` through `Reply` in pieces of `n` bytes at most, and whole.
+    fn marked(text: &str, tools: bool, n: usize) -> String {
+        let mut f = Reply::new(tools, false);
+        let mut out = String::new();
+        let mut at = 0;
+        while at < text.len() {
+            let mut end = (at + n).min(text.len());
+            while !text.is_char_boundary(end) { end += 1; }
+            out += &f.feed(&text[at..end]);
+            at = end;
+        }
+        out + &f.finish()
+    }
+
+    const CALL_REPLY: &str = " to=self<|message|>plan </think> <atem:function_calls><|eom|><|start|>assistant to=commentary<|message|>I write é.<|eom|>\
+        <|start|>assistant to=write<|message|><atem:function_calls>\n<atem:invoke name=\"write\">\n<atem:parameter name=\"path\">007</atem:parameter>\n\
+        <atem:parameter name=\"n\">3</atem:parameter>\n<atem:parameter name=\"tags\">[\"a\", 1]</atem:parameter>\n\
+        <atem:parameter name=\"content\">  fn main() {\n\t\"</parameter>\"; // é\n}\n</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>\
+        <|start|>assistant to=now<|message|><atem:function_calls>\n<atem:invoke name=\"now\">\n</atem:invoke>\n</atem:function_calls>";
+
+    #[test]
+    fn a_reply_splits_the_same_in_any_pieces() {
+        let whole = marked(CALL_REPLY, true, usize::MAX);
+        assert!(whole.starts_with(&format!("{OPEN}plan </think> <atem:function_calls>{CLOSE}I write é.{CALL}write{ARGS}")), "{whole:?}");
+        for n in [1, 2, 3, 7, 20] { assert_eq!(marked(CALL_REPLY, true, n), whole, "{n}"); }
+        assert_eq!(marked(" to=commentary<|message|>a<|eom|><|start|>assistant to=user<|message|>b<|eot|>", true, 4), "a\n\nb");
+        // No recipient, no header at all, a cut-off header, and a call nobody asked for.
+        assert_eq!(marked("<|message|>hi", true, 3), "hi");
+        assert_eq!(marked("just text", true, 3), "just text");
+        assert_eq!(marked(" to=user<|message|>a<|eom|><|start|>assist", true, 3), "a");
+        assert_eq!(marked(" to=now<|message|>{}", true, 1), "{}");
+        assert!(marked(CALL_REPLY, false, 5).contains("<atem:invoke name=\"write\">"));
+        assert_eq!(Reply::new(false, true).feed("{\"a\": 1}"), "{\"a\": 1}");
     }
 
     #[test]
-    fn parses_reasoning_content_and_tool_call() {
-        let raw = " to=self<|message|>plan<|eom|><|start|>assistant to=user<|message|>hi<|eot|>";
-        let p = parse_reply(raw, false);
-        assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("plan", "hi"));
-        let raw = " to=write<|message|><atem:function_calls>\n<atem:invoke name=\"write\">\n<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>";
-        let p = parse_reply(raw, true);
-        assert_eq!(p.calls.len(), 1);
-        assert_eq!(p.calls[0].0, "write");
+    fn calls_keep_values_and_grow_as_prefixes() {
+        let text = marked(CALL_REPLY, true, usize::MAX);
+        let (content, done) = calls(&text, &tools(), false).unwrap();
+        assert!(content.ends_with("I write é."), "{content:?}");
+        assert_eq!(done, [("write".to_string(), r#"{"path": "007", "n": 3, "tags": ["a", 1], "content": "  fn main() {\n\t\"</parameter>\"; // é\n}\n"}"#.to_string()), ("now".into(), "{}".into())]);
+        serde_json::from_str::<Json>(&done[0].1).unwrap();
+        let mut grew = false;
+        for (p, _) in text.char_indices() {
+            for (k, (f, a)) in calls(&text[..p], &tools(), true).map_or(vec![], |c| c.1).iter().enumerate() {
+                assert_eq!(f, &done[k].0);
+                assert!(done[k].1.starts_with(a.as_str()), "at {p}: {a:?}");
+                grew |= a.contains("fn main") && !a.contains("parameter");
+            }
+        }
+        assert!(grew);
+        assert!(calls("plain", &tools(), false).is_none());
     }
 
+    /// Against the template of a model file (`STRATA_TEST_MUSE_TEMPLATE`: its `tokenizer.chat_template` as a file).
     #[test]
-    fn parses_bare_assistant_final_reply_as_content() {
-        let raw = " to=self<|message|>plan<|eom|><|start|>assistant<|message|>Sliding window attention is local.<|eot|>";
-        let p = parse_reply(raw, false);
-        assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("plan", "Sliding window attention is local."));
-        let raw = " to=self<|message|>plan<|eom|>assistant<|message|>hi<|eot|>";
-        let p = parse_reply(raw, false);
-        assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("plan", "hi"));
-        let p = parse_reply("<|message|>hi<|eot|>", false);
-        assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("", "hi"));
-        // A multi-turn reply can open with a bare <|message|> reasoning segment.
-        let raw = "<|message|>plan<|eom|><|start|>assistant<|message|>Mistral 7B uses it.<|eot|>";
-        let p = parse_reply(raw, false);
-        assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("plan", "Mistral 7B uses it."));
-    }
-
-    #[test]
-    fn parses_unspaced_recipient_at_header_start() {
-        let raw = r#"to=self<|message|>plan<|eom|><|start|>assistant to=commentary<|message|>checking<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>
-<atem:invoke name="get_weather">
-<atem:parameter name="city">Denver</atem:parameter>
-</atem:invoke>
-</atem:function_calls><|eot|>"#;
-        let p = parse_reply(raw, true);
-        assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("plan", "checking"));
-        assert_eq!(p.calls.len(), 1);
-        assert_eq!(p.calls[0].0, "get_weather");
-        assert_eq!(p.calls[0].1.dump(), r#"{"city": "Denver"}"#);
-    }
-
-    #[test]
-    fn keeps_existing_recipients_and_skips_unknown_bare_headers() {
-        let raw = " to=self<|message|>plan<|eom|><|start|>assistant to=user<|message|>hi<|eot|>";
-        let p = parse_reply(raw, false);
-        assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("plan", "hi"));
-        let raw = " to=self<|message|>plan<|eom|><|start|>assistant to=commentary<|message|>note<|eot|>";
-        let p = parse_reply(raw, false);
-        assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("plan", "note"));
-        let p = parse_reply("<|start|>user<|message|>not a reply<|eot|>", false);
-        assert_eq!((p.reasoning.as_str(), p.content.as_str()), ("", ""));
+    fn render_matches_the_models_template() {
+        let Some(path) = std::env::var_os("STRATA_TEST_MUSE_TEMPLATE") else { eprintln!("SKIPPED: STRATA_TEST_MUSE_TEMPLATE is not set"); return };
+        let j = crate::chat::Jinja::new("muse", std::fs::read_to_string(path).unwrap(), BOS, "<|eot|>", true).unwrap();
+        let msgs: Vec<Msg> = serde_json::from_str::<Vec<Json>>(r#"[{"role":"system","content":"Be brief. Reasoning effort matters <|x|>."},{"role":"user","content":"hi"},
+            {"role":"assistant","content":"hello","reasoning_content":"think"},{"role":"user","content":"a"},{"role":"user","content":"write it"},
+            {"role":"assistant","content":"Sure.","tool_calls":[{"id":"1","type":"function","function":{"name":"write","arguments":"{\"path\":\"a \\\"b\\\"\",\"n\":3,\"tags\":[1,\"x\"],\"ok\":true,\"no\":null}"}},
+            {"id":"2","type":"function","function":{"name":"now","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"1","name":"write","content":"done"},{"role":"tool","tool_call_id":"2","name":"now","content":"12:00"},{"role":"assistant","content":"All done."},{"role":"user","content":"thanks"}]"#)
+            .unwrap().iter().map(|m| Msg::from_json(m).unwrap()).collect();
+        for effort in ["low", "medium", "high", "xhigh"] {
+            for n in 1..=msgs.len() {
+                // The template finds a tool's name by its call id, which `Msg` does not keep: no tool results here.
+                if msgs[..n].iter().any(|m| m.role == "tool") { continue; }
+                for t in [vec![], tools()] {
+                    assert_eq!(render(&msgs[..n], &t, effort, true), j.render(&msgs[..n], &t, true, true, Some(effort), true).unwrap(), "{n} messages, {} tools", t.len());
+                }
+            }
+        }
+        let full = render(&msgs, &tools(), "high", false);
+        assert!(full.contains("<|start|>tool write<|message|><tool_output name=\"write\">\ndone\n</tool_output><|eot|><|start|>tool now<|message|>"));
+        assert!(full.starts_with(&render(&msgs[..5], &tools(), "high", false)));
     }
 }
