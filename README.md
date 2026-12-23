@@ -160,7 +160,7 @@ Some models work on one backend only, or without sampling.
 | **AMD**, such as RX 9070 XT | Vulkan | Runs, with [known issues](docs/AMD.md#known-issues) |
 | **AMD with ROCm** | [HIP](docs/HIP.md) | Experimental |
 | **Intel Arc** | [Vulkan](docs/INTEL_ARC.md) | Experimental |
-| **No usable graphics card** | CPU | Slower. Add `--fast-cpu` |
+| **No usable graphics card** | [CPU](docs/USAGE.md#model-and-device) | Slower |
 
 [Every card tried so far](docs/SUPPORTED_GPUS.md) · [Driver requirements](docs/INSTALL.md#gpu-requirements)
 
