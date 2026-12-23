@@ -28,7 +28,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/media/chat-page-dark.png">
-    <img src="docs/media/chat-page-light.png" width="900" alt="The RustingStrata chat page: a request for a book swap invitation and the model's reply, with the speed below it">
+    <img src="docs/media/chat-page-light.png" width="720" alt="The RustingStrata chat page: a request for a book swap invitation and the model's reply, with the speed below it">
   </picture>
   <br><sub>The chat page, running Qwen3.5-2B on a CPU.</sub>
 </p>
@@ -78,7 +78,7 @@ More in [Prompt caching](docs/USAGE.md#prompt-caching).
 
 RustingStrata was created by **Vasyl Trefilov**.
 The original project is [RustingStudio/RustingStrata](https://github.com/RustingStudio/RustingStrata).
-This fork is maintained separately, and the original author does not endorse it.
+This fork is maintained separately and is not endorsed by the original author.
 
 ## Install
 
@@ -160,7 +160,7 @@ Some models work on one backend only, or without sampling.
 | **AMD**, such as RX 9070 XT | Vulkan | Runs, with [known issues](docs/AMD.md#known-issues) |
 | **AMD with ROCm** | [HIP](docs/HIP.md) | Experimental |
 | **Intel Arc** | [Vulkan](docs/INTEL_ARC.md) | Experimental |
-| **No usable graphics card** | `--fast-cpu` | Slower |
+| **No usable graphics card** | CPU | Slower. Add `--fast-cpu` |
 
 [Every card tried so far](docs/SUPPORTED_GPUS.md) · [Driver requirements](docs/INSTALL.md#gpu-requirements)
 
@@ -168,10 +168,8 @@ Some models work on one backend only, or without sampling.
 
 The server speaks the OpenAI and Anthropic APIs.
 
-| Your app | Address |
-|---|---|
-| Open WebUI, Jan, SillyTavern, OpenCode, code editors | `http://127.0.0.1:8080/v1` |
-| Claude Code | `http://127.0.0.1:8080` |
+- **Open WebUI, Jan, SillyTavern, OpenCode, code editors:** `http://127.0.0.1:8080/v1`
+- **Claude Code:** `http://127.0.0.1:8080`
 
 <details>
 <summary><b>Start Claude Code with a local model</b></summary>
@@ -196,7 +194,7 @@ DeepSeek, GLM, Hy4, Inkling 2, Kolibri and Gemma 4 answer on the OpenAI address 
 Add `--pretty --graph` to `serve` to watch the speed live:
 
 <p align="center">
-  <img src="docs/media/terminal.png" width="900" alt="The terminal status panel with live graphs and numbers for reading the prompt (prefill) and writing the reply (decode)">
+  <img src="docs/media/terminal.png" width="600" alt="The terminal status panel with live graphs and numbers for reading the prompt (prefill) and writing the reply (decode)">
   <br><sub>Qwen3.5-2B on a CPU.</sub>
 </p>
 
