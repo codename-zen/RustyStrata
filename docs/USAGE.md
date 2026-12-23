@@ -15,6 +15,7 @@ A server for other people: [HOSTING.md](HOSTING.md). Measured speeds: [BENCHMARK
 | `serve` | Chat page and API server. See [Server API](#server-api). |
 | `bench --model M` | Speed test. One untimed prefill at the first prompt length warms up the model. Each measured run starts with a reset. Defaults: `--pp 512,4096`, `--tg 128`, `--reps 3`. |
 | `calibrate --model M` | Measures the best settings for this machine. See [Calibration](#calibration). |
+| `monitor` | Watches a running server in the terminal. See [Monitor](#monitor). |
 | `stats` | Prints what `serve` answered over all runs, by model and by API key name. |
 | `update` | Replaces the binary with the original project's newest release, without this fork's changes. `update --check` only checks. See [INSTALL.md](INSTALL.md#what-installs-the-original-build). |
 | `info`, `check`, `perplexity`, `score` | Developer tools. Run them with `--help`. |
@@ -48,6 +49,31 @@ source build of this fork is replaced by the original project's release build. A
 
 At start, `serve` and a double-clicked binary ask GitHub once, with a 5 s limit, and print one line if a newer release
 is out. `STRATA_NO_UPDATE_CHECK=1` turns that off.
+
+### Monitor
+
+`rustingstrata monitor` shows a server that is already running: what it does now, its speed, the graphics card, memory,
+and the latest requests. It only reads. Closing it never affects the server.
+
+```sh
+rustingstrata monitor --api-key-file key.txt
+```
+
+| Flag | Default | What it does |
+|---|---|---|
+| `--url URL` | `http://127.0.0.1:8080` | Address of the server. |
+| `--api-key-file PATH` | `$STRATA_API_KEY` | File with the server's admin key. Not needed when the server has no key. |
+
+`q` or Ctrl+C quits, Space freezes the screen. If the server stops, the monitor says so and connects again by itself.
+
+- It asks the server twice a second while a reply is made and every two seconds otherwise.
+- A value that the server or the computer does not offer shows as `n/a`. GPU load needs Windows, and GPU temperature and power
+  need Windows with an AMD card, so Linux and NVIDIA show `n/a` there. Without the live reading, GPU memory is the server's own value after its last request.
+- For a server on another computer the GPU readings are `n/a`, because this computer cannot see that card.
+- GPU load is the busiest part of the card over all programs, as in Task Manager. GPU memory also counts all programs.
+- Expert hits and drafts used are averages since the model loaded. Context is the running request, or the last one.
+- While a prompt is read, the bar counts only new tokens. The server tells the cached part only afterwards, so a prompt that is mostly cached
+  ends before the bar is full.
 
 ## Chat page
 

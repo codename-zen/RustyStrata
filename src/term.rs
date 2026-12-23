@@ -77,7 +77,7 @@ pub fn clock() -> String {
 }
 
 #[cfg(unix)]
-fn local_hms() -> (i32, i32, i32) {
+pub(crate) fn local_hms() -> (i32, i32, i32) {
     // `struct tm` starts with tm_sec, tm_min, tm_hour (ints) on every Unix; the buffer is larger than any `struct tm`.
     unsafe extern "C" {
         fn localtime_r(t: *const i64, tm: *mut [i32; 16]) -> *mut [i32; 16];
@@ -97,7 +97,7 @@ fn local_hms() -> (i32, i32, i32) {
 }
 
 #[cfg(windows)]
-fn local_hms() -> (i32, i32, i32) {
+pub(crate) fn local_hms() -> (i32, i32, i32) {
     // SYSTEMTIME: year, month, day of week, day, hour, minute, second, milliseconds.
     unsafe extern "system" {
         fn GetLocalTime(t: *mut [u16; 8]);
@@ -108,7 +108,7 @@ fn local_hms() -> (i32, i32, i32) {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn local_hms() -> (i32, i32, i32) {
+pub(crate) fn local_hms() -> (i32, i32, i32) {
     let t = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -376,22 +376,22 @@ const GRAPH_ROWS: usize = 4;
 const BRAILLE_DOTS_PER_COLUMN: [u32; 4] = [0x40, 0x04, 0x02, 0x01];
 const BRAILLE_DOTS_PER_RIGHT_COLUMN: [u32; 4] = [0x80, 0x20, 0x10, 0x08];
 
-/// Convert a rate into a 0..=16 vertical height. A terminal row contains four
-/// Braille dot rows, so the four stacked terminal rows form one 16-dot bar.
-fn graph_height(rate: f64, max_rate: f64) -> usize {
+/// Convert a rate into a vertical height in dots. A terminal row contains four
+/// Braille dot rows, so four stacked terminal rows form one 16-dot bar.
+fn graph_height(rate: f64, max_rate: f64, rows: usize) -> usize {
     if !rate.is_finite() || rate <= 0.0 || !max_rate.is_finite() || max_rate <= 0.0 {
         0
     } else {
-        (rate / max_rate * (GRAPH_ROWS * 4) as f64)
+        (rate / max_rate * (rows * 4) as f64)
             .ceil()
-            .clamp(1.0, (GRAPH_ROWS * 4) as f64) as usize
+            .clamp(1.0, (rows * 4) as f64) as usize
     }
 }
 
 /// Return the dots for one quarter of a vertically stacked bar. Rows are
 /// ordered top-to-bottom, while Braille dot indices are filled bottom-to-top.
-fn braille_row_bits(height: usize, dots: &[u32; 4], row: usize) -> u32 {
-    let levels_below = (GRAPH_ROWS - 1 - row) * 4;
+fn braille_row_bits(height: usize, dots: &[u32; 4], row: usize, rows: usize) -> u32 {
+    let levels_below = (rows - 1 - row) * 4;
     let filled_here = height.saturating_sub(levels_below).min(4);
     dots.iter()
         .take(filled_here)
@@ -399,31 +399,36 @@ fn braille_row_bits(height: usize, dots: &[u32; 4], row: usize) -> u32 {
         .fold(0, |bits, dot| bits | dot)
 }
 
-/// Four terminal rows form a vertical graph. Each Braille cell carries two
-/// adjacent time samples: the left dot column is the older sample and the
+fn braille_graph(values: &[f64], width: usize) -> Vec<String> {
+    braille_rows(values, width.min(MAX_GRAPH_COLUMNS), GRAPH_ROWS, None)
+}
+
+/// `height` terminal rows form a vertical graph of the newest values, scaled to `max` or to their own highest. Each
+/// Braille cell carries two adjacent time samples: the left dot column is the older sample and the
 /// right dot column is the newer sample. The stacked rows extend bar height,
 /// not the time axis.
-fn braille_graph(values: &[f64], width: usize) -> Vec<String> {
-    let width = width.min(MAX_GRAPH_COLUMNS);
-    if width == 0 {
-        return vec![String::new(); GRAPH_ROWS];
+pub(crate) fn braille_rows(values: &[f64], width: usize, height: usize, max: Option<f64>) -> Vec<String> {
+    if width == 0 || height == 0 {
+        return vec![String::new(); height];
     }
 
     let sample_count = values.len().min(width * 2);
     let recent = &values[values.len().saturating_sub(sample_count)..];
-    let max_rate = recent
-        .iter()
-        .copied()
-        .filter(|rate| rate.is_finite() && *rate > 0.0)
-        .fold(0.0_f64, f64::max);
-    let mut rows = vec![String::new(); GRAPH_ROWS];
+    let max_rate = max.unwrap_or_else(|| {
+        recent
+            .iter()
+            .copied()
+            .filter(|rate| rate.is_finite() && *rate > 0.0)
+            .fold(0.0_f64, f64::max)
+    });
+    let mut rows = vec![String::new(); height];
 
     for pair in recent.chunks(2) {
-        let left = graph_height(pair[0], max_rate);
-        let right = pair.get(1).map_or(0, |rate| graph_height(*rate, max_rate));
+        let left = graph_height(pair[0], max_rate, height);
+        let right = pair.get(1).map_or(0, |rate| graph_height(*rate, max_rate, height));
         for (row, output) in rows.iter_mut().enumerate() {
-            let bits = braille_row_bits(left, &BRAILLE_DOTS_PER_COLUMN, row)
-                | braille_row_bits(right, &BRAILLE_DOTS_PER_RIGHT_COLUMN, row);
+            let bits = braille_row_bits(left, &BRAILLE_DOTS_PER_COLUMN, row, height)
+                | braille_row_bits(right, &BRAILLE_DOTS_PER_RIGHT_COLUMN, row, height);
             output.push(char::from_u32(0x2800 + bits).unwrap_or('⠀'));
         }
     }
@@ -1158,7 +1163,7 @@ fn sample_rate(delta: usize, elapsed_s: f64) -> f64 {
     }
 }
 
-fn format_compact_count(n: usize) -> String {
+pub(crate) fn format_compact_count(n: usize) -> String {
     if n >= 1_000_000 {
         format!("{:.1}M", n as f64 / 1_000_000.0)
     } else if n >= 10_000 {
@@ -1188,7 +1193,7 @@ fn format_rate(n: f64) -> String {
         format!("{n:.1}")
     }
 }
-fn format_count(n: usize) -> String {
+pub(crate) fn format_count(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, c) in s.chars().enumerate() {
@@ -1678,12 +1683,12 @@ mod tests {
         assert_eq!(sample_rate(2_500, 0.5), 5_000.0);
         assert_eq!(sample_rate(0, 1.0), 0.0);
 
-        assert_eq!(graph_height(1.0, 16.0), 1);
-        assert_eq!(graph_height(4.0, 16.0), 4);
-        assert_eq!(graph_height(8.0, 16.0), 8);
-        assert_eq!(graph_height(16.0, 16.0), 16);
-        assert_eq!(graph_height(f64::NAN, 16.0), 0);
-        assert_eq!(graph_height(f64::INFINITY, 16.0), 0);
+        assert_eq!(graph_height(1.0, 16.0, GRAPH_ROWS), 1);
+        assert_eq!(graph_height(4.0, 16.0, GRAPH_ROWS), 4);
+        assert_eq!(graph_height(8.0, 16.0, GRAPH_ROWS), 8);
+        assert_eq!(graph_height(16.0, 16.0, GRAPH_ROWS), 16);
+        assert_eq!(graph_height(f64::NAN, 16.0, GRAPH_ROWS), 0);
+        assert_eq!(graph_height(f64::INFINITY, 16.0, GRAPH_ROWS), 0);
 
         // One cell has two temporal samples, left-to-right. Four terminal
         // rows extend each bar vertically to 16 Braille dot levels.

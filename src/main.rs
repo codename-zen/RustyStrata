@@ -2188,6 +2188,16 @@ enum Cmd {
     /// usage.json next to the default models folder; delete that file to start again.
     #[command(alias = "statistics")]
     Stats,
+    /// Watch a running server in the terminal: its state and speed, the GPU, memory and the latest requests. It only
+    /// reads, so closing it never affects the server.
+    Monitor {
+        /// Address of the server.
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        url: String,
+        /// File with the server's admin key [default: the key in $STRATA_API_KEY].
+        #[arg(long, value_name = "PATH")]
+        api_key_file: Option<PathBuf>,
+    },
     /// Replace this binary with the newest GitHub release (Linux and Windows x86_64). The old one is kept as
     /// `<name>.old`.
     Update {
@@ -2823,6 +2833,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             if u.models.is_empty() { println!("no requests recorded yet in {}", f.display()); }
             else { print!("{}", u.table()); println!("({})", f.display()); }
         }
+        Cmd::Monitor { url, api_key_file } => rusting_strata::monitor::run(&url, api_key_file.as_deref())?,
         Cmd::Update { check } => rusting_strata::update::run(check)?,
         Cmd::RpcWorker { model, addr, mut engine } => {
             anyhow::ensure!(engine.device.len() == 1, "rpc-worker uses one GPU");

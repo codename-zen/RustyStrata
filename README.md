@@ -198,6 +198,17 @@ Add `--pretty --graph` to `serve` to watch the speed live:
   <br><sub>Qwen3.5-2B on a CPU.</sub>
 </p>
 
+Or watch a server that already runs, with the graphics card, memory and the latest requests:
+
+```sh
+rustingstrata monitor --api-key-file key.txt   # without the flag if the server has no key
+```
+
+<p align="center">
+  <img src="docs/media/monitor.png" width="760" alt="The monitor in a terminal while a reply is written: writing and reading speed with graphs, GPU load, memory, temperature and power, CPU load, RAM, context, expert hits, and a table of recent requests">
+  <br><sub>A test server with made-up requests and speeds. <a href="docs/USAGE.md#monitor">What it shows</a></sub>
+</p>
+
 Against llama.cpp, with a model that does not fit in 12 GB of graphics memory:
 
 <p align="center">
