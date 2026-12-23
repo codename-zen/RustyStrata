@@ -616,6 +616,8 @@ reports it as `usage.prompt_tokens_details.cached_tokens`.
   RustingStrata keeps those blocks by default. `--preserve-thinking false` follows the template.
 - A request with another history, such as an agent's side request for a title, parks the conversation in host memory
   (`--cache-ram`). The next request that continues it takes it back.
+- A request with an image parks it the same way, also when a model with a draft head (`--mtp`, DFlash) replies to
+  images without it. An image added to a text chat continues that chat from its cache.
 - `--prompt-cache PATH` keeps the last conversation and the newest 4 parked ones over a restart or model switch.
   Pass a file for a single model, or a directory (existing, or ending with `/`) to store one
   `<model>-<hash>.stratapc` file per model path so switching models keeps each model's cache. Each file is only read

@@ -2164,28 +2164,23 @@ impl<'a> GpuModel<'a> {
     fn prefill_image_body(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize,
         between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<(Vec<f32>, usize)> {
         self.rows.clear();
+        // Without a hash per image the prompt is not keyed: no reuse, nothing saved.
+        let keep = if hashes.len() == p.images.len() { keep.min(p.ids.len() - 1) } else { 0 };
+        let keys = p.cache_keys(hashes);
         // The draft head has not seen the image rows; image prompts decode without MTP/DFlash. The drafters are set
         // aside until the next text prompt (`drafts_back`).
         let t = self.tail();
         let head = t.mtp.is_some() || t.dflash.is_some();
         if head || t.ext_draft.is_some() {
             // At the start size, the head's KV cache stays the size of the slot's while it is aside (`kv_resize`
-            // changes both). The prompt starts over anyway: the saved states go below.
-            if head { self.reset()?; }
+            // changes both). The slot's state is parked with the head; `cache_begin` takes back what the prompt continues.
+            if head { self.park_and_reset(&keys[..keep])?; }
             let t = self.tail_mut();
             t.drafts_off = Some((t.mtp.take(), t.dflash.take(), t.ext_draft.take()));
         }
         self.tail_mut().ext_draft_pend.clear();
-        // The host copies of saved states (parked, stashed) hold the head's buffers too, so they no longer fit.
-        if head {
-            crate::detail!("forget_saved: an image prompt takes the drafters aside ({} parked, {} saved ids)", self.parked.len(), self.saved_ids.len());
-            self.forget_saved();
-        }
-        // Without a hash per image the prompt is not keyed: no reuse, nothing saved.
-        let keep = if hashes.len() == p.images.len() { keep.min(p.ids.len() - 1) } else { 0 };
         crate::detail!("prefill_image: {} ids, {} images, {} hashes, keep {keep}", p.ids.len(), p.images.len(), hashes.len());
         if let Err(e) = self.pf_grow(p.ids.len()) { crate::say!("prefill buffer: {e:#}; the image prompt runs in the buffer it has"); }
-        let keys = p.cache_keys(hashes);
         // Stash the state at the end of the system prompt, as `prefill_cached` does for text, so the next image
         // request with the same system prompt (and a different image) resumes there instead of reading it again.
         // `sys` counts the rows before the first image, which are plain text ids, so their cache keys are the ids.
@@ -2209,31 +2204,42 @@ impl<'a> GpuModel<'a> {
         Ok((logits, reused))
     }
 
-    /// Take back the drafters an image prompt set aside. The states saved without the head do not fit its buffers,
-    /// so they go: the prompt starts over (`cache_begin` resets the drafters with the rest). An external draft model
-    /// syncs itself (`ext_draft_sync_prompt`).
+    /// Take back the drafters an image prompt set aside. A state saved without the head does not fit a model with it,
+    /// so the slot's is parked for the next image prompt and the slot starts over. An external draft model syncs
+    /// itself (`ext_draft_sync_prompt`).
     pub(super) fn drafts_back(&mut self) -> anyhow::Result<()> {
-        let Some((mtp, dflash, ext)) = self.tail_mut().drafts_off.take() else { return Ok(()) };
-        let head = mtp.is_some() || dflash.is_some();
+        let head = self.tail().drafts_off.as_ref().is_some_and(|(mtp, dflash, _)| mtp.is_some() || dflash.is_some());
         // Back to the start size first, which the head's KV cache kept.
-        if head {
-            crate::detail!("forget_saved: taking the drafters back after an image prompt ({} parked, {} saved ids)", self.parked.len(), self.saved_ids.len());
-            self.reset()?;
-            self.forget_saved();
-        }
+        if head { self.park_and_reset(&[])?; }
+        let Some((mtp, dflash, ext)) = self.tail_mut().drafts_off.take() else { return Ok(()) };
         let t = self.tail_mut();
         (t.mtp, t.dflash, t.ext_draft) = (mtp, dflash, ext);
         Ok(())
     }
 
-    /// Drop the saved state and the stashes whose buffers an image prompt is about to change, so nothing is taken
-    /// back that no longer fits (`unstash` copies by position). The parked states stay: an image prompt takes the
-    /// draft head aside, which changes its own buffers, but a parked state belongs to whichever conversation parked
-    /// it, and `parked_fits` skips one whose buffers do not match rather than letting `unpark` fail the request.
-    fn forget_saved(&mut self) {
-        self.saved_ids.clear();
-        let mut p = Some(&mut *self);
-        while let Some(q) = p { q.sys = None; p = q.next.as_deref_mut(); }
+    /// Park the slot's state and start over, before `prompt` changes which buffers the model has. As in `cache_begin`,
+    /// the history before a kept reply is parked rather than the reply, unless `prompt` continues the reply.
+    fn park_and_reset(&mut self, prompt: &[u32]) -> anyhow::Result<()> {
+        if self.reply_on_stash() && !prompt.starts_with(&self.saved_ids) { self.unstash()?; }
+        self.park()?;
+        self.reset()
+    }
+
+    /// The copies of `c` for this part's `slot` and `kv_bufs`. A state parked with the draft head serves the model
+    /// with the head set aside too: the main model's copies are the same, the head's are left out.
+    fn own_copies<'c>(&self, c: &'c PartCopy) -> (Vec<&'c [u8]>, Vec<&'c [u8]>) {
+        let mut slot: Vec<_> = c.slot.iter().map(Vec::as_slice).collect();
+        let mut kv: Vec<_> = c.kv.iter().map(Vec::as_slice).collect();
+        if let Some((mtp, dflash, _)) = &self.drafts_off {
+            let own = self.kv_bufs().len();
+            let head_kv = mtp.as_ref().map_or(0, |h| match &h.layer.mixer { Mixer::Attn { qsa, .. } => 2 + qsa.is_some() as usize, _ => 0 })
+                + dflash.as_ref().map_or(0, |df| 2 * df.layers.len());
+            if head_kv > 0 && kv.len() == own + head_kv && slot.len() == self.slot_lens().len() + mtp.is_some() as usize {
+                if mtp.is_some() { slot.remove(2 * saved_lens(&self.layers).count()); }
+                kv.truncate(own);
+            }
+        }
+        (slot, kv)
     }
 
     /// Whether `parts` fits this model's buffers for a state of `n` tokens. `unpark` enforces this before it copies
@@ -2244,9 +2250,9 @@ impl<'a> GpuModel<'a> {
         let mut q = self.parts();
         parts.iter().all(|c| {
             let Some(m) = q.next() else { return false };
-            let (slot, kv) = (m.slot_lens(), m.kv_bufs());
-            slot.len() == c.slot.len() && slot.iter().zip(&c.slot).all(|(&b, d)| b == d.len())
-                && kv.len() == c.kv.len() && kv.iter().zip(&c.kv).all(|((b, r), d)| d.len() == b.len() / r * n)
+            let ((slot, kv), (cs, ck)) = ((m.slot_lens(), m.kv_bufs()), m.own_copies(c));
+            slot.len() == cs.len() && slot.iter().zip(&cs).all(|(&b, d)| b == d.len())
+                && kv.len() == ck.len() && kv.iter().zip(&ck).all(|((b, r), d)| d.len() == b.len() / r * n)
         })
     }
 
@@ -3299,6 +3305,7 @@ impl<'a> GpuModel<'a> {
         if let Some(mut pk) = self.snapshot_saved(self.cache_ram)? {
             pk.sys = true;
             self.insert_parked(pk);
+            self.evict_parked();
         }
         Ok(())
     }
@@ -3354,6 +3361,10 @@ impl<'a> GpuModel<'a> {
         self.parked.retain(|old| !(old.same_shape(&pk) && old.owner == pk.owner
             && (old.ids == pk.ids || (!old.sys && pk.ids.starts_with(&old.ids)))));
         self.parked.insert(0, pk);
+    }
+
+    /// Drop the least recently parked states that exceed `cache_ram`.
+    fn evict_parked(&mut self) {
         let (mut dropped, mut total) = (0, self.parked.iter().map(Parked::bytes).sum::<usize>());
         while total > self.cache_ram {
             match self.parked.pop() { Some(p) => { total -= p.bytes(); dropped += 1; } None => break }
@@ -3367,12 +3378,12 @@ impl<'a> GpuModel<'a> {
             && s.3.len() < self.saved_ids.len() && self.saved_ids.starts_with(&s.3))
     }
 
-    /// Copy the saved state to host memory, so a later request that continues it can take it back (`unpark`); the
-    /// least recently parked states go when they exceed `cache_ram`.
+    /// Copy the saved state to host memory, so a later request that continues it can take it back (`unpark`). The
+    /// caller evicts (`evict_parked`) once it took what it needs, so this does not push that state out.
     fn park(&mut self) -> anyhow::Result<()> {
         if let Some(pk) = self.snapshot_saved(self.cache_ram)? {
             self.insert_parked(pk);
-            if self.prompt_cache_path.is_some() {
+            if self.prompt_cache_path.is_some() && self.tail().drafts_off.is_none() {
                 if let Err(e) = self.save_prompt_cache() {
                     crate::say!("warning: could not save prompt cache: {e:#}");
                 }
@@ -3400,6 +3411,7 @@ impl<'a> GpuModel<'a> {
             let stash = self.stash_parked(&pk)?.filter(|st| st.bytes() + pk.bytes() <= self.cache_ram);
             self.insert_parked(pk);
             if let Some(st) = stash { self.insert_parked(st); }
+            self.evict_parked();
             self.save_prompt_cache()?;
         }
         Ok(())
@@ -3430,7 +3442,7 @@ impl<'a> GpuModel<'a> {
     pub fn save_prompt_cache(&self) -> anyhow::Result<()> {
         let Some(path) = &self.prompt_cache_path else { return Ok(()) };
         if self.parked.is_empty() { return Ok(()) }
-        self.write_states(path, &self.parked.iter().take(4).collect::<Vec<_>>())
+        self.write_states(path, &self.parked.iter().filter(|p| self.parked_fits(p)).take(4).collect::<Vec<_>>())
     }
 
     /// Write `entries` to `path` (a temporary file renamed over it), in the format `read_states` reads.
@@ -3500,6 +3512,7 @@ impl<'a> GpuModel<'a> {
             total_toks += pk.ids.len();
             total_bytes += pk.bytes();
             self.insert_parked(pk);
+            self.evict_parked();
         }
         if !self.parked.is_empty() {
             crate::say!(
@@ -3632,6 +3645,7 @@ impl<'a> GpuModel<'a> {
         let n = pk.ids.len();
         self.parked.insert(0, pk);
         if let Err(e) = self.unpark(0) { self.reset()?; return Err(e); }
+        self.evict_parked();
         // The history the saved state continues (`save_slot`) becomes the stash: its KV rows are in place. An
         // older stash is gone with the KV rows it named.
         let mut q = Some(&mut *self);
@@ -3656,8 +3670,9 @@ impl<'a> GpuModel<'a> {
         Ok(n)
     }
 
-    /// Make parked state `i` the saved state and return to it; the saved state is parked in its place.
-    fn unpark(&mut self, i: usize) -> anyhow::Result<()> {
+    /// Make parked state `i` the saved state and return to it; the saved state is parked in its place. Returns the
+    /// host copy, which is no longer parked.
+    fn unpark(&mut self, i: usize) -> anyhow::Result<Parked> {
         let p = self.parked.remove(i);
         // As `cache_begin`: park the history before a kept reply, not the reply.
         if self.reply_on_stash() { self.unstash()?; }
@@ -3668,15 +3683,17 @@ impl<'a> GpuModel<'a> {
         // A state read from a file must fit the buffers it goes to.
         ensure!(self.parts_fit(&p.parts, p.ids.len()), "saved state does not fit this model's buffers");
         let mut q = Some(&mut *self);
-        for c in p.parts {
+        for c in &p.parts {
             let Some(m) = q else { break };
-            for (b, d) in m.slot().iter().zip(&c.slot) { m.gpu.put(d, b, 0)?; }
-            for ((b, _), d) in m.kv_bufs().iter().zip(&c.kv) { m.gpu.put(d, b, 0)?; }
+            let (slot, kv) = m.own_copies(c);
+            for (b, d) in m.slot().iter().zip(slot) { m.gpu.put(d, b, 0)?; }
+            for ((b, _), d) in m.kv_bufs().iter().zip(kv) { m.gpu.put(d, b, 0)?; }
             (m.saved_pos, m.saved_ple_prev, m.saved_ids, m.saved_owner) = (p.ids.len(), c.ple_prev, p.ids.clone(), p.owner);
             q = m.next.as_deref_mut();
         }
         self.reply_kept = false;
-        self.restore_state()
+        self.restore_state()?;
+        Ok(p)
     }
 
     /// Return to the state of the last `stash`, which also becomes the saved state.

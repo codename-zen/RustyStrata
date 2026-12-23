@@ -635,15 +635,16 @@ impl GpuModel<'_> {
             tokens.len(), self.saved_owner, self.sys_owner, self.parked.len(),
             self.parked.iter().map(|p| (p.owner, p.ids.len())).collect::<Vec<_>>());
         // The longest parked state this prompt continues and whose buffers this prompt's shape still fits (an image
-        // prompt leaves the head aside, so a state parked with it is skipped, not dropped: the text prompt that
-        // follows takes it back). One parked by another conversation is left for that conversation's own prompt.
+        // prompt sets the head aside, so it takes a state parked with it without the head's copies, and a text
+        // prompt skips one parked without it). One parked by another conversation is left for that conversation's own prompt.
         let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && tokens[..keep].starts_with(&p.ids) && self.parked_fits(p))
             .max_by_key(|(_, p)| p.ids.len()).map(|(i, p)| (i, p.ids.len()))
             .filter(|&(_, n)| n > stashed && !(extends && n <= hit));
         let reused = if let Some((i, n)) = best {
-            let copy = self.parked[i].sys.then(|| self.parked[i].clone());
-            self.unpark(i)?;
-            if let Some(c) = copy { self.insert_parked(c); }
+            let p = self.unpark(i)?;
+            // Taken without its draft head, the state stays parked for a text prompt.
+            let headless = self.parts().zip(&p.parts).any(|(m, c)| m.own_copies(c).1.len() < c.kv.len());
+            if p.sys || headless { self.insert_parked(p); }
             n
         } else if extends {
             self.restore_state()?;
@@ -662,6 +663,7 @@ impl GpuModel<'_> {
             self.reset()?;
             0
         };
+        self.evict_parked();
         self.reply_kept = false;
         // The stash stays valid while its KV entries do: this prompt rewrites them only past `reused`. A parked state
         // brings its own KV, which may have been computed in other chunks.
@@ -2427,5 +2429,95 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An image prompt over `tail` ids, with one two-row image after `head`, and its embeddings.
+    fn image_prompt(head: &[u32], tail: &[u32]) -> (crate::vision::Prompt, Vec<Vec<Vec<f32>>>) {
+        let (mut ids, start) = (head.to_vec(), head.len());
+        ids.extend([20, 20]);
+        ids.extend(tail);
+        let positions = (0..ids.len() as i32).map(|i| [i; 4]).collect();
+        let next_position = ids.len() as i32;
+        (crate::vision::Prompt { ids, positions, images: vec![crate::vision::ImageSpan { start, width: 2, height: 1 }], next_position },
+            vec![vec![vec![0.5; 64]; 2]])
+    }
+
+    fn with_mtp_model(tag: &str, f: impl FnOnce(&mut GpuModel)) {
+        let path = write_tiny_mtp_gguf(tag, 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 2).unwrap();
+        gm.short = 1;
+        gm.cache_ram = 8 << 20;
+        f(&mut gm);
+    }
+
+    fn ask_image(gm: &mut GpuModel, head: &[u32], tail: &[u32], hash: u64) -> usize {
+        let (p, embs) = image_prompt(head, tail);
+        let keep = p.ids.len() - 1;
+        gm.prefill_image_with(&p, &embs, &[hash], keep, &mut |_| Ok(())).unwrap().1
+    }
+
+    #[test]
+    fn prompt_cache_keeps_a_chat_across_a_separate_image_request() {
+        with_mtp_model("pc_image_side", |gm| {
+            gm.prefill_cached(&[1, 2, 3, 4, 5, 6], 0, 5).unwrap();
+            assert_eq!(ask_image(gm, &[9, 10], &[11, 12], 77), 0);
+            assert!(gm.mtp.is_none(), "an image prompt decodes without the head");
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 5, 7, 8], 0, 6).unwrap();
+            assert_eq!(reused, 5, "the text chat was dropped by the image request");
+            assert!(gm.mtp_synced(), "the head must be back at the chat's position");
+            assert_eq!(ask_image(gm, &[9, 10], &[11, 12, 13], 77), 5, "the image chat was dropped by the text request");
+            assert_eq!(ask_image(gm, &[9, 10], &[11, 12, 13], 78), 0, "another image must not reuse the state");
+        });
+    }
+
+    #[test]
+    fn prompt_cache_continues_a_text_chat_with_an_image() {
+        with_mtp_model("pc_image_in_chat", |gm| {
+            gm.prefill_cached(&[1, 2, 3, 4, 5, 6], 0, 5).unwrap();
+            gm.prefill(&[7]).unwrap();
+            gm.keep_reply(&[7], 0, 0).unwrap();
+            assert_eq!(gm.saved_ids, [1, 2, 3, 4, 5, 6, 7]);
+            let head = [1, 2, 3, 4, 5, 6, 7, 8];
+            assert_eq!(ask_image(gm, &head, &[11, 12], 77), 7, "the image turn must continue the chat and its reply");
+            assert_eq!(ask_image(gm, &head, &[11, 12, 13], 77), 11, "the next image turn continues in place");
+            // The same chat without the image needs the head's own entries: only the state parked with them serves it.
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 5, 6, 7, 8, 9], 0, 8).unwrap();
+            assert_eq!(reused, 7);
+            assert!(gm.mtp_synced());
+        });
+    }
+
+    #[test]
+    fn prompt_cache_swaps_a_text_and_an_image_chat_when_cache_ram_holds_one() {
+        with_mtp_model("pc_image_swap", |gm| {
+            gm.prefill_cached(&[1, 2, 3, 4, 5, 6], 0, 5).unwrap();
+            gm.cache_ram = gm.snapshot_saved(usize::MAX).unwrap().unwrap().bytes();
+            ask_image(gm, &[9, 10], &[11, 12], 77);
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 5, 6], 0, 5).unwrap();
+            assert_eq!(reused, 5, "parking the image chat pushed out the state this prompt continues");
+            assert!(gm.parked.iter().map(|p| p.bytes()).sum::<usize>() <= gm.cache_ram);
+        });
+    }
+
+    #[test]
+    fn a_state_parked_with_the_head_gives_the_main_models_copies_without_it() {
+        with_mtp_model("pc_own_copies", |gm| {
+            gm.prefill_cached(&[1, 2, 3, 4, 5, 6], 0, 5).unwrap();
+            let mut pk = gm.snapshot_saved(usize::MAX).unwrap().unwrap();
+            // The stub reads zeros: number the copies to see which are used.
+            let part = &mut pk.parts[0];
+            for (i, d) in part.slot.iter_mut().chain(&mut part.kv).enumerate() { d.fill(i as u8); }
+            let first = |v: &[&[u8]]| v.iter().map(|d| d[0]).collect::<Vec<_>>();
+            let (slot, kv) = gm.own_copies(&pk.parts[0]);
+            assert_eq!((first(&slot), first(&kv)), (vec![0], vec![1, 2, 3, 4]), "head row, then main and head K/V");
+            ask_image(gm, &[9, 10], &[11, 12], 77);
+            let (slot, kv) = gm.own_copies(&pk.parts[0]);
+            assert_eq!((first(&slot), first(&kv)), (vec![], vec![1, 2]), "main K/V only");
+            assert!(gm.parked_fits(&pk));
+            pk.parts[0].kv.pop();
+            assert!(!gm.parked_fits(&pk), "a copy that is neither shape fits nothing");
+        });
     }
 }
