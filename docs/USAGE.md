@@ -1,6 +1,6 @@
 # Usage
 
-Every command, flag and environment variable of `rustingstrata`. Quick start: [README](../README.md).
+Every command, flag and environment variable of `rustystrata`. Quick start: [README](../README.md).
 Install and update: [INSTALL.md](INSTALL.md).
 A server for other people: [HOSTING.md](HOSTING.md). Measured speeds: [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -17,19 +17,19 @@ A server for other people: [HOSTING.md](HOSTING.md). Measured speeds: [BENCHMARK
 | `calibrate --model M` | Measures the best settings for this machine. See [Calibration](#calibration). |
 | `monitor` | Watches a running server in the terminal. See [Monitor](#monitor). |
 | `stats` | Prints what `serve` answered over all runs, by model and by API key name. |
-| `update` | Replaces the binary with the original project's newest release, without this fork's changes. `update --check` only checks. See [INSTALL.md](INSTALL.md#what-installs-the-original-build). |
+| `update` | Replaces the binary with the newest RustyStrata release. `update --check` only checks. See [INSTALL.md](INSTALL.md#update). |
 | `info`, `check`, `perplexity`, `score` | Developer tools. Run them with `--help`. |
 
 A failed command prints one `error: ...` line and exits with status 1. Colours go only to a terminal. `NO_COLOR=1`
 turns them off.
 
 `serve` adds each answered chat to `usage.json` next to the default models folder
-(`~/.local/share/rusting_strata/usage.json` on Linux). Servers sharing that folder use `usage.json.lock` to take turns
+(`~/.local/share/rustystrata/usage.json` on Linux). Servers sharing that folder use `usage.json.lock` to take turns
 updating the totals. To reset `stats`, stop the servers and delete only `usage.json`.
 
 ## Terminal
 
-`rustingstrata interface` asks for the model, the mode (terminal chat, chat page, API server or speed test), GPU or CPU,
+`rustystrata interface` asks for the model, the mode (terminal chat, chat page, API server or speed test), GPU or CPU,
 the context length and, for a server, the address. Enter takes the default in brackets. It prints the command it runs,
 so you can copy it.
 
@@ -43,20 +43,20 @@ so you can copy it.
 | `--graph` | off | Adds Braille graphs of prefill and decode speed. Requires `--pretty`. |
 | `--status-interval T` | `500ms` with `--pretty`, else `2s` | `100ms` through `5s`. Or `STRATA_STATUS_INTERVAL`; the flag wins. |
 
-`update` works on Linux and Windows x86_64. The old binary stays as `rustingstrata.old` until the next update. A
-source build of this fork is replaced by the original project's release build. A binary under `/usr/` or `/opt/` (the AUR package
-`rustingstrata-bin`) or in winget's or Scoop's folders is left alone: use the package manager.
+`update` works on Linux and Windows x86_64. It only looks at the releases of RustyStrata. There are none yet, and until
+the first one it says so and changes nothing. The old binary stays as `rustystrata.old` until the next update. A binary
+under `/usr/` or `/opt/` or in winget's or Scoop's folders is left alone: use the package manager.
 
 At start, `serve` and a double-clicked binary ask GitHub once, with a 5 s limit, and print one line if a newer release
-is out. `STRATA_NO_UPDATE_CHECK=1` turns that off.
+is out. Without a release they print nothing. `STRATA_NO_UPDATE_CHECK=1` turns that off.
 
 ### Monitor
 
-`rustingstrata monitor` shows a server that is already running: what it does now, its speed, the graphics card, memory,
+`rustystrata monitor` shows a server that is already running: what it does now, its speed, the graphics card, memory,
 and the latest requests. It only reads. Closing it never affects the server.
 
 ```sh
-rustingstrata monitor --api-key-file key.txt
+rustystrata monitor --api-key-file key.txt
 ```
 
 | Flag | Default | What it does |
@@ -77,9 +77,9 @@ rustingstrata monitor --api-key-file key.txt
 
 ## Chat page
 
-`rustingstrata` with no arguments opens the chat page. The page offers these models:
+`rustystrata` with no arguments opens the chat page. The page offers these models:
 
-- The models folder: `%LOCALAPPDATA%\rusting_strata\models` on Windows, `~/.local/share/rusting_strata/models`
+- The models folder: `%LOCALAPPDATA%\rustystrata\models` on Windows, `~/.local/share/rustystrata/models`
   elsewhere, or `serve --models-dir`.
 - GGUF files in the Hugging Face cache (`~/.cache/huggingface/hub`, `HF_HUB_CACHE`, `HF_HOME`) and in llama.cpp's
   cache (`~/.cache/llama.cpp`, `LLAMA_CACHE`).
@@ -110,7 +110,7 @@ to the model); `none` loads no projector.
 ### Tools (MCP)
 
 The chat page can call the tools of Model Context Protocol servers. List them in a JSON file, in the format other MCP
-clients use. Pass it with `serve --mcp FILE` or `STRATA_MCP`. The default is `mcp.json` in the `rusting_strata` folder
+clients use. Pass it with `serve --mcp FILE` or `STRATA_MCP`. The default is `mcp.json` in the `rustystrata` folder
 that holds the default models folder.
 
 ```json
@@ -452,8 +452,8 @@ device = [0, 1]
 ```
 
 ```bash
-rustingstrata serve --preset qwen-32k.toml --ctx 8192   # a flag on the command line wins
-rustingstrata calibrate --preset qwen-32k.toml          # writes the tuned chunk, mtp, short and threads into the file
+rustystrata serve --preset qwen-32k.toml --ctx 8192   # a flag on the command line wins
+rustystrata calibrate --preset qwen-32k.toml          # writes the tuned chunk, mtp, short and threads into the file
 ```
 
 - A key that only another command takes is skipped, so one file serves `serve`, `chat` and `calibrate`.
@@ -498,15 +498,15 @@ temp = 0.85
 ### Calibration
 
 ```bash
-rustingstrata calibrate --model model.gguf
-rustingstrata calibrate --model ~/models     # every model in the folder and its subfolders
+rustystrata calibrate --model model.gguf
+rustystrata calibrate --model ~/models     # every model in the folder and its subfolders
 ```
 
 `calibrate` measures the best chunk, draft count, short-prompt threshold and CPU thread count. Later runs read them unless flags override.
 The options and the file names are in [CALIBRATION.md](CALIBRATION.md).
 
-The result goes to `~/.cache/rusting_strata`, to `$XDG_CACHE_HOME/rusting_strata` when that is set, or to
-`%LOCALAPPDATA%\rusting_strata` on Windows. In a container, set `XDG_CACHE_HOME` to a mounted path: `docker run --rm`
+The result goes to `~/.cache/rustystrata`, to `$XDG_CACHE_HOME/rustystrata` when that is set, or to
+`%LOCALAPPDATA%\rustystrata` on Windows. In a container, set `XDG_CACHE_HOME` to a mounted path: `docker run --rm`
 otherwise discards the file on exit.
 
 CUDA NVRTC cubins use that same directory by default. `STRATA_CUBIN_CACHE_DIR` moves **only** the cubins, when
@@ -640,7 +640,7 @@ When a request repeats the previous request's messages and adds new ones, only t
 reports it as `usage.prompt_tokens_details.cached_tokens`.
 
 - Qwen3.6's template drops the think block of earlier replies, which forces a full prefill on each new user message.
-  RustingStrata keeps those blocks by default. `--preserve-thinking false` follows the template.
+  RustyStrata keeps those blocks by default. `--preserve-thinking false` follows the template.
 - A request with another history, such as an agent's side request for a title, parks the conversation in host memory
   (`--cache-ram`). The next request that continues it takes it back.
 - A request with an image parks it the same way, also when a model with a draft head (`--mtp`, DFlash) replies to
@@ -685,7 +685,7 @@ the model loaded with.
 ## Several GPUs
 
 ```bash
-rustingstrata serve --model model.gguf --gpu --device 0,1 --split 30,70
+rustystrata serve --model model.gguf --gpu --device 0,1 --split 30,70
 ```
 
 `--device 0,1` splits the layers over the cards in proportion to their free VRAM, so more experts stay in VRAM. The
@@ -764,7 +764,7 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_HA_MAILBOX=1` | The CPU attention waits on a spinning thread instead of a stream host function (measured the same). |
 | `STRATA_HA_PROF=1` | Prints the CPU attention's time per call every 320 calls. |
 | `STRATA_COLD_KEEP=1` | Marks bytes copied to VRAM reclaimable instead of dropping them from the page cache. |
-| `STRATA_CUBIN_CACHE_DIR` | unset: `XDG_CACHE_HOME`/`LOCALAPPDATA`/`~/.cache` + `rusting_strata` | Directory for CUDA NVRTC cubins only; an empty value is unset. It does not move calibration, routing profiles or HIP paths. The key and the NVRTC version/architecture guards are unchanged. See [Calibration](#calibration). |
+| `STRATA_CUBIN_CACHE_DIR` | unset: `XDG_CACHE_HOME`/`LOCALAPPDATA`/`~/.cache` + `rustystrata` | Directory for CUDA NVRTC cubins only; an empty value is unset. It does not move calibration, routing profiles or HIP paths. The key and the NVRTC version/architecture guards are unchanged. See [Calibration](#calibration). |
 | `STRATA_ADAPT_EVERY`, `STRATA_ADAPT_SWAPS` | How `serve` learns the expert placement from the reply. Default: 16 swaps every 16 tokens. |
 | `STRATA_PREFILL_PROTECT=0` | Lets a prompt place experts freely. By default a prompt in `serve` moves at most 10% of the expert slots. |
 | `STRATA_RESET_COUNTS=1` | Turns that `serve` behaviour on for other commands. |

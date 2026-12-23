@@ -1,5 +1,7 @@
 # Intel Arc (Vulkan)
 
+> The measurements on this page were made by [RustingStrata](https://github.com/RustingStudio/RustingStrata), the original project, unless they name RustyStrata.
+
 Tested on an Arc A770 16 GB (DG2), Mesa 26.2.5, with `Qwen4-35B-A3B` (IQ2_S / IQ2_XXS / IQ3_XXS experts, Q4_K / Q6_K / Q8_0
 dense), `--backend vulkan`, `--gpu`. NVIDIA and AMD were not run with this change; the shaders they use keep their
 arithmetic (see the PR text).

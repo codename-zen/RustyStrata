@@ -1,4 +1,4 @@
-# Compare RustingStrata and llama.cpp
+# Compare RustyStrata and llama.cpp
 
 Use the same machine and GGUF revision, including the same Engram or PLE file when the model uses one.
 Run one engine at a time. Close other GPU workloads and record the driver, backend, engine revisions and free VRAM.
@@ -12,7 +12,7 @@ no draft or MTP, and f16 for both K and V. Set `M` to your file. Use a longer pr
 ```bash
 M="$HOME/models/Qwen3-0.6B-Q8_0.gguf"
 P='The capital of France is'
-rustingstrata generate --model "$M" --gpu --backend vulkan --device 0 \
+rustystrata generate --model "$M" --gpu --backend vulkan --device 0 \
   --ctx 8192 --kv f16 --threads 6 --chunk 512 --mtp 0 --fixed-experts \
   --temp 0 --repeat-penalty 1 --prompt "$P" -n 128
 ```

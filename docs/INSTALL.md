@@ -1,6 +1,6 @@
 # Install, update and uninstall
 
-This fork has no release files, so you build it from source.
+RustyStrata has no release files yet, so you build it from source.
 
 ## Build from source
 
@@ -12,38 +12,47 @@ You need:
 - A graphics driver for one of the backends [below](#gpu-requirements).
 
 ```bash
-git clone https://github.com/codename-zen/RustingStrata
-cd RustingStrata
+git clone https://github.com/codename-zen/RustyStrata
+cd RustyStrata
 cargo build --release --locked
 ```
 
-The program is `target/release/rustingstrata`, or `target\release\rustingstrata.exe` on Windows.
+The program is `target/release/rustystrata`, or `target\release\rustystrata.exe` on Windows.
 Run it from there, or copy it to a folder on your `PATH`.
 
 The build is tuned for the processor it runs on (`target-cpu=native` in `.cargo/config.toml`), so build on the computer that will use it.
 The [Docker image](HOSTING.md#docker) is also built from this source, for x86-64-v3 processors.
 
-To update, get the new source and build again:
+## Update
+
+Get the new source and build again:
 
 ```bash
 git pull
 cargo build --release --locked
 ```
 
-## What installs the original build
+RustyStrata has no release files yet.
+Until the first release, `rustystrata update`, `install.ps1` and `install.sh` say so and change nothing.
+After that, they install the newest release of this project, and never a build of the original project.
+`update` keeps the binary it replaced beside the new one, as `rustystrata.old`.
+Set `STRATA_NO_UPDATE_CHECK=1` to turn off the line that `serve` prints when a newer release is out.
 
-These all fetch the release files of the [original project](https://github.com/RustingStudio/RustingStrata), without the changes in this fork:
+## Move from RustingStrata
 
-| Command or file | What it does |
-|---|---|
-| `rustingstrata update` | Asks the original project for its latest release. If that version is newer, it replaces your binary with it. |
-| `install.ps1`, `install.sh` | Download the original project's latest release file for Windows or Linux x86_64. |
-| `rustingstrata-bin` (AUR) | The original project's Arch Linux package. |
+RustyStrata uses its own folders and does not move the old ones.
+To keep your models, calibration and usage totals, stop the server and copy these folders before the first start:
 
-`rustingstrata update --check` only says whether a newer original release is out.
-`update` keeps the binary it replaced beside the new one, as `rustingstrata.old`.
-`serve` also prints a line at start when a newer original release is out.
-Set `STRATA_NO_UPDATE_CHECK=1` to turn that line off.
+| System | Copy | To |
+|---|---|---|
+| Windows | `%LOCALAPPDATA%\rusting_strata` | `%LOCALAPPDATA%\rustystrata` |
+| Linux | `~/.cache/rusting_strata` | `~/.cache/rustystrata` |
+| Linux | `~/.local/share/rusting_strata` | `~/.local/share/rustystrata` |
+
+With `XDG_CACHE_HOME` or `XDG_DATA_HOME` set, the folders are there instead.
+The `STRATA_*` variables, presets, calibration files and prompt cache files work as before.
+Scripts that start `rustingstrata` need the new name, `rustystrata`.
+To remove the original program, follow [its own guide](https://github.com/RustingStudio/RustingStrata#uninstall).
 
 ## GPU requirements
 
@@ -80,28 +89,26 @@ The models folder can be large: keep it if other tools use the files.
 Linux:
 
 ```bash
-rm -r ~/.cache/rusting_strata           # kernels, calibration, expert profiles
-rm -r ~/.local/share/rusting_strata     # downloaded models, usage stats
+rm -r ~/.cache/rustystrata           # kernels, calibration, expert profiles
+rm -r ~/.local/share/rustystrata     # downloaded models, usage stats
 ```
 
 Windows (PowerShell):
 
 ```powershell
-Remove-Item -Recurse "$env:LOCALAPPDATA\rusting_strata"
+Remove-Item -Recurse "$env:LOCALAPPDATA\rustystrata"
 ```
 
 `XDG_CACHE_HOME`, `XDG_DATA_HOME` and `--models-dir` move these folders: delete them where you pointed them.
 Models that the chat page found in the Hugging Face or llama.cpp cache stay there.
 
-### An install of the original build
-
-On Linux, delete `~/.local/bin/rustingstrata`, or run `yay -R rustingstrata-bin` for the AUR package.
-
-On Windows, this removes the program, its Start menu entry and its `PATH` entry:
+If you used `install.ps1`, this also removes the program, its Start menu entry and its `PATH` entry:
 
 ```powershell
-Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\RustingStrata"
-Remove-Item "$([Environment]::GetFolderPath('Programs'))\RustingStrata.lnk"
-$d = "$env:LOCALAPPDATA\Programs\RustingStrata"
+Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\RustyStrata"
+Remove-Item "$([Environment]::GetFolderPath('Programs'))\RustyStrata.lnk"
+$d = "$env:LOCALAPPDATA\Programs\RustyStrata"
 [Environment]::SetEnvironmentVariable('Path', ((([Environment]::GetEnvironmentVariable('Path','User')) -split ';') -ne $d) -join ';', 'User')
 ```
+
+If you used `install.sh`, delete `~/.local/bin/rustystrata`.

@@ -1,6 +1,8 @@
 # HIP (ROCm) backend
 
-`--backend hip` runs RustingStrata on an AMD card through ROCm. Status: experimental. It was brought up on one card,
+> The measurements on this page were made by [RustingStrata](https://github.com/RustingStudio/RustingStrata), the original project, unless they name RustyStrata.
+
+`--backend hip` runs RustyStrata on an AMD card through ROCm. Status: experimental. It was brought up on one card,
 an RX 9070 XT (gfx1201) with ROCm 7.2.3. Every number in this file was measured on that card.
 
 The Vulkan backend on AMD cards is in [AMD.md](AMD.md). The tested cards are in [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md).
@@ -12,9 +14,9 @@ The Vulkan backend on AMD cards is in [AMD.md](AMD.md). The tested cards are in 
 - For the matrix cores: a gfx11 or gfx12 target. Other targets run the slower CUDA-core paths.
 
 You do not need `hipcc`, ROCm headers or a C++ build step. `cargo build --release` is the whole build. hiprtc compiles
-the kernels at run time. The result is cached in `$XDG_CACHE_HOME/rusting_strata/<hash>.amdgcn`.
+the kernels at run time. The result is cached in `$XDG_CACHE_HOME/rustystrata/<hash>.amdgcn`.
 
-RustingStrata looks for the two libraries on the loader path, then in `/opt/rocm/lib`, `/usr/lib/x86_64-linux-gnu`
+RustyStrata looks for the two libraries on the loader path, then in `/opt/rocm/lib`, `/usr/lib/x86_64-linux-gnu`
 and `/usr/local/lib`. It also tries the names that end in `.so.7` and `.so.6`.
 On Windows it looks for the HIP SDK's `amdhip64_7.dll` (or `_6`) and `hiprtc0702.dll` (down to `0601`) on
 `PATH`, then in the `bin` and `lib` folders of `%ROCM_PATH%`, `%HIP_PATH%`, `%ROCM_HOME%` and `%HIP_ROOT%`. A
@@ -30,10 +32,10 @@ those folders for the `hiprtc*`/`amdhip64*` name. Tested on TheRock 10.2 on Wind
 ## Run
 
 ```bash
-rustingstrata serve --model model.gguf --gpu --backend hip
-rustingstrata bench --model model.gguf --gpu --backend hip --pp 4096 --tg 48
+rustystrata serve --model model.gguf --gpu --backend hip
+rustystrata bench --model model.gguf --gpu --backend hip --pp 4096 --tg 48
 # measure chunk, MTP drafts and the short-prompt threshold once; later runs read strata-<model>-hip.json
-rustingstrata calibrate --model model.gguf --backend hip
+rustystrata calibrate --model model.gguf --backend hip
 ```
 
 HIP is never picked on its own. Without `--backend hip`, CUDA opens when it loads, else Vulkan. The first line of
@@ -218,7 +220,7 @@ on the same stream it decoded 4.5-5.7 % slower.
 ## Run GigaChat 4 on a 16 GB card
 
 ```bash
-STRATA_DS_GPU_EXPERTS=4 rustingstrata serve --model GigaChat4-37B-A4B-Q4_K_M.gguf --backend hip --mtp 0
+STRATA_DS_GPU_EXPERTS=4 rustystrata serve --model GigaChat4-37B-A4B-Q4_K_M.gguf --backend hip --mtp 0
 ```
 
 GigaChat 4 37B-A4B Q4_K_M (23 GB) does not fit in VRAM. The plain weights and part of the experts sit on the card.
@@ -288,7 +290,7 @@ are in [MODELS.md](MODELS.md).
 ### Expert pool
 
 By default every layer keeps its most used experts in VRAM, and the CPU computes the rest. The routing counts are
-saved as `~/.cache/rusting_strata/inkling2-profile-*.f32` when the model unloads. They place the experts of the next
+saved as `~/.cache/rustystrata/inkling2-profile-*.f32` when the model unloads. They place the experts of the next
 load, so the first run of a model is slower.
 
 | 12 GB weight budget, desktop holds 3 GB | pp 512 | pp 4096 | decode |
@@ -381,7 +383,7 @@ set it for every command, `calibrate` included. `STRATA_EXPERT_MB` wins over it:
 pool, and the log line says the switch is ignored.
 
 ```bash
-STRATA_MAP_EXPERTS=1 rustingstrata serve --model model.gguf --gpu --backend hip
+STRATA_MAP_EXPERTS=1 rustystrata serve --model model.gguf --gpu --backend hip
 ```
 
 Qwen4-35B-A3B UD-Q4_K_XL on a Radeon 8060S (Ryzen AI Max+ PRO 395, 64 GB), HIP runtime 7.17, not calibrated,
@@ -417,7 +419,7 @@ expert on the CPU. With `--mtp 2 --tg 64`: 993 / 51.4 tok/s mapped, 899 / 48.2 w
 | `HIP device N: M device(s) present` | Pass a `--device` index that exists. |
 | `the hip backend runs one device: --device 0,1 needs cuda or vulkan` | Pass one index, or use CUDA or Vulkan. |
 | `--kv q8/q4 does not combine with --llama-numerics (its attention reads f16 KV)` | Drop one of the two flags. |
-| `hiprtc (<gfx>): ...` and a compiler log | Open an issue with the full output. |
+| `hiprtc (<gfx>): ...` and a compiler log | Open an [issue](https://github.com/codename-zen/RustyStrata/issues) with the full output. |
 | A fault that names no kernel | Rerun with `STRATA_HIP_SYNC=1`, or `STRATA_HIP_TRACE=1` if the process dies. |
 | Output you suspect the matrix cores of | Compare with `STRATA_HIP_WMMA=0`. |
 | VRAM fills with GigaChat 4 | Set `STRATA_DS_GPU_EXPERTS=4`. |

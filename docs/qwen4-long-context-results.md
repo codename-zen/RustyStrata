@@ -1,5 +1,8 @@
 # Qwen4-35B-A3B long-context tool and code generation on a 12 GB RTX 4070 Ti
 
+> This is a record from [RustingStrata](https://github.com/RustingStudio/RustingStrata), the original project, made before RustyStrata.
+> It was not repeated here. In the commands, the program is now called `rustystrata`.
+
 Community run on the contributor's machine (below), not on the reference machine. llama.cpp was not run.
 
 One client reads a deployment registry, submits three ordered checksums from the beginning, middle and end, then writes a Python function after the tool replies. The first turn starts on an empty prompt cache. The second turn reuses the same conversation. Each window is tested with three separate server processes. Trial numbers in the tables follow start time within each window.

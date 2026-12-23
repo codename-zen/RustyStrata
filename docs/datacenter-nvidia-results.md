@@ -1,5 +1,8 @@
 # A100, A30, L40S and H100 results
 
+> This is a record from [RustingStrata](https://github.com/RustingStudio/RustingStrata), the original project, made before RustyStrata.
+> It was not repeated here. In the commands, the program is now called `rustystrata`.
+
 Four data-center NVIDIA cards on one Slurm cluster, one GPU per job. Software: Rocky Linux 8.10, driver 615.71.09
 (Vulkan 1.4.351), NVRTC 13.0 from the CUDA 13.0.1 toolkit, Rust 1.99.1, `target-cpu=native`.
 

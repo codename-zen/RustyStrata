@@ -1,10 +1,12 @@
-# Hosting RustingStrata for other people
+# Hosting RustyStrata for other people
 
-How to run `rustingstrata serve` for other people, for example to sell API access to a model. Flags that are not
+> The measurements on this page were made by [RustingStrata](https://github.com/RustingStudio/RustingStrata), the original project, unless they name RustyStrata.
+
+How to run `rustystrata serve` for other people, for example to sell API access to a model. Flags that are not
 about hosting are in [USAGE.md](USAGE.md).
 
-The [license](../LICENSE.md) allows commercial services built on RustingStrata. Keep the license and the credit to
-the original author. You may not sell RustingStrata itself. The model has its own license (most Qwen models are
+The [license](../LICENSE.md) allows commercial services built on RustyStrata. Keep the license and the credit to
+the original author. You may not sell RustyStrata itself. The model has its own license (most Qwen models are
 Apache 2.0; check the model card).
 
 ## Quick start
@@ -14,14 +16,14 @@ On a Linux machine with an NVIDIA driver (or a Vulkan 1.3 driver):
 ```bash
 # 1. The binary: a release binary, or one built on this machine.
 cargo build --release
-sudo install -m 755 target/release/rustingstrata /usr/local/bin/rustingstrata
+sudo install -m 755 target/release/rustystrata /usr/local/bin/rustystrata
 
 # 2. A service user, a model, and the calibration (once per model and machine). Calibrate as the service user,
 #    with the --ctx and --kv of the server.
 sudo useradd --system --create-home --home-dir /var/lib/strata strata
 sudo usermod -aG video,render strata      # GPU device access on most distributions
 M=/srv/models/Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf
-sudo -u strata rustingstrata calibrate --model $M --ctx 32768 --kv q8
+sudo -u strata rustystrata calibrate --model $M --ctx 32768 --kv q8
 
 # 3. Keys: one admin key, and a file of customer keys.
 openssl rand -hex 24                            # run once per key
@@ -34,7 +36,7 @@ EOF
 sudo chown strata /etc/strata/keys.txt && sudo chmod 600 /etc/strata/keys.txt
 
 # 4. Run it on the loopback address. Only the reverse proxy faces the network.
-sudo -u strata env STRATA_API_KEY=<admin key> rustingstrata serve --model $M --gpu --ctx 32768 --addr 127.0.0.1:8080 \
+sudo -u strata env STRATA_API_KEY=<admin key> rustystrata serve --model $M --gpu --ctx 32768 --addr 127.0.0.1:8080 \
     --api-keys /etc/strata/keys.txt --usage-log /var/lib/strata/usage.jsonl --max-tokens 4096 --parallel 4 --kv q8 \
     --max-per-key 4
 ```
@@ -151,7 +153,7 @@ and 30 GB of RAM, `--parallel 16 --ctx 4096 --kv q8`, 2266 of 10240 experts on t
 A model whose experts mostly do not fit in VRAM gains less. Qwen3-Next-80B-A3B IQ1_S on the same 3060 (9199 of 24576
 experts resident with 4 slots), 4 requests: 56.5 tok/s with `--parallel 1`, 77.5 tok/s with `--parallel 4`.
 
-Prompts are prefilled one at a time, in chunks (`--chunk`, from `rustingstrata calibrate`), and the streams decode
+Prompts are prefilled one at a time, in chunks (`--chunk`, from `rustystrata calibrate`), and the streams decode
 between chunks. A smaller `--chunk` gives shorter pauses and a slower prefill. A 10K-token prompt that arrives while
 3 requests stream, on the 3060 with `--parallel 4`:
 
@@ -165,7 +167,7 @@ Prefilled in one piece, the same prompt took 6.5 s to its first token, and the t
 
 ## Reverse proxy and TLS
 
-RustingStrata speaks plain HTTP. Bind it to `127.0.0.1` and put a reverse proxy in front for TLS. With keys set, it
+RustyStrata speaks plain HTTP. Bind it to `127.0.0.1` and put a reverse proxy in front for TLS. With keys set, it
 accepts any `Host` header.
 
 - Turn off response buffering, so streamed replies arrive as they are written.
@@ -196,7 +198,7 @@ server {
     ssl_certificate     /etc/letsencrypt/live/api.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/api.example.com/privkey.pem;
 
-    client_max_body_size 8m;        # RustingStrata refuses bodies over --max-body (default 8 MiB)
+    client_max_body_size 8m;        # RustyStrata refuses bodies over --max-body (default 8 MiB)
     location / {
         proxy_pass http://127.0.0.1:8080;
         proxy_http_version 1.1;
@@ -224,7 +226,7 @@ A cap on requests per minute belongs in the proxy:
 # in http { }
 limit_req_zone  $http_authorization zone=perkey_rate:10m rate=60r/m;
 
-# in the location that passes /v1/ to RustingStrata
+# in the location that passes /v1/ to RustyStrata
 limit_req  zone=perkey_rate burst=20 nodelay;
 limit_req_status  429;
 ```
@@ -243,14 +245,14 @@ STRATA_API_KEY=<admin key>
 
 ```ini
 [Unit]
-Description=RustingStrata inference server
+Description=RustyStrata inference server
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 User=strata
 EnvironmentFile=/etc/strata/env
-ExecStart=/usr/local/bin/rustingstrata serve --model /srv/models/Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf --gpu --ctx 32768 \
+ExecStart=/usr/local/bin/rustystrata serve --model /srv/models/Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf --gpu --ctx 32768 \
     --addr 127.0.0.1:8080 --api-keys /etc/strata/keys.txt --usage-log /var/lib/strata/usage.jsonl --max-tokens 4096 \
     --parallel 4 --kv q8 --max-per-key 4
 StateDirectory=strata
@@ -271,7 +273,7 @@ journalctl -u strata -f
 ```
 
 - Run `calibrate` as the service user: the calibration and the CUDA kernel cache live in its
-  `~/.cache/rusting_strata`.
+  `~/.cache/rustystrata`.
 - The first start after an update compiles the CUDA kernels (about 15 s). `/health` answers `503` until the model has
   loaded.
 - When the GPU device is lost (a driver reset, a GPU hang), `serve` exits with status 1 and systemd starts it again.
@@ -287,12 +289,12 @@ The `Dockerfile` in the repository builds the server image: the binary, NVRTC fo
 loader. The GPU driver comes from the host, for NVIDIA cards through the NVIDIA Container Toolkit.
 
 ```bash
-docker build -t rustingstrata .
+docker build -t rustystrata .
 docker run -d --name strata --gpus all -p 127.0.0.1:8080:8080 \
-  -v /srv/models:/models -v /srv/strata-cache:/cache rustingstrata
+  -v /srv/models:/models -v /srv/strata-cache:/cache rustystrata
 
 # Calibrate once per model and machine, with the same mounts.
-docker run --rm --gpus all -v /srv/models:/models -v /srv/strata-cache:/cache rustingstrata calibrate --model /models/model.gguf
+docker run --rm --gpus all -v /srv/models:/models -v /srv/strata-cache:/cache rustystrata calibrate --model /models/model.gguf
 ```
 
 - The default command is `serve --gpu --addr 0.0.0.0:8080 --models-dir /models`. No model is loaded at the start, so
@@ -369,15 +371,15 @@ jq -r 'select(.finish != "error") | [(.at | strftime("%Y-%m-%d")), .key, .prompt
   | awk '{k=$1" "$2; p[k]+=$3; c[k]+=$4; o[k]+=$5} END {for (k in p) print k, p[k], c[k], o[k]}' | sort
 ```
 
-The file only grows. Rotate it with logrotate (`copytruncate`, because RustingStrata keeps it open).
+The file only grows. Rotate it with logrotate (`copytruncate`, because RustyStrata keeps it open).
 
 ## Several GPUs
 
 For more users, start one server per card on its own port and balance between them:
 
 ```bash
-rustingstrata serve --model $M --gpu --device 0 --addr 127.0.0.1:8081 --threads 6 ...
-rustingstrata serve --model $M --gpu --device 1 --addr 127.0.0.1:8082 --threads 6 ...
+rustystrata serve --model $M --gpu --device 0 --addr 127.0.0.1:8081 --threads 6 ...
+rustystrata serve --model $M --gpu --device 1 --addr 127.0.0.1:8082 --threads 6 ...
 ```
 
 ```nginx
@@ -397,7 +399,7 @@ last conversation. For many users on cards that each fit the model, one server p
 
 ## Checklist
 
-- [ ] RustingStrata listens on `127.0.0.1` only; the firewall opens 443 (and 80 for the certificate), not 8080.
+- [ ] RustyStrata listens on `127.0.0.1` only; the firewall opens 443 (and 80 for the certificate), not 8080.
 - [ ] An admin key, and customer keys in a file with mode 600.
 - [ ] The proxy streams without buffering and has a long read timeout.
 - [ ] `--max-tokens` and `--ctx` fit your price list and your GPU memory (times `--parallel`).
@@ -405,4 +407,4 @@ last conversation. For many users on cards that each fit the model, one server p
 - [ ] `--max-waiting` is set (no limit by default), and `--max-per-key` is below it.
 - [ ] `--usage-log` is on and rotated.
 - [ ] `/health` (or `/metrics`) is monitored, and systemd restarts the server on failure.
-- [ ] `rustingstrata calibrate` ran on this machine as the service user.
+- [ ] `rustystrata calibrate` ran on this machine as the service user.

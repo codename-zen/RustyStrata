@@ -1,5 +1,8 @@
 # llama.cpp baseline (M0)
 
+> This is a record from [RustingStrata](https://github.com/RustingStudio/RustingStrata), the original project, made before RustyStrata.
+> It was not repeated here.
+
 Reference machine: RTX 3060 12 GB (about 1.7 GB used by the desktop), Ryzen 5 7600X, 32 GB RAM, CachyOS.
 llama.cpp commit `5d8ccdf9d`, CUDA build (sm_86), flash attention on, all layers on GPU (`-ngl 99`).
 Model: `Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf` (11.70 GiB).

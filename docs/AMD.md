@@ -1,5 +1,7 @@
 # AMD GPUs
 
+> The measurements on this page were made by [RustingStrata](https://github.com/RustingStudio/RustingStrata), the original project, unless they name RustyStrata.
+
 An AMD card runs on Vulkan or on HIP. Without `--backend`, a machine without CUDA opens Vulkan.
 
 | Backend | Flags | Needs |
@@ -61,16 +63,18 @@ Environment variables. If one of them makes a problem go away, say which one in 
 | `STRATA_VK_GFX_QUEUE` | Runs on the graphics queue family, as earlier versions did, instead of a compute-only one (AMD's async compute). On the graphics queue a long prefill dispatch holds the desktop's frames back. |
 | `STRATA_VK_PRIORITY=low` | Runs the compute queue at low priority, so the desktop on the same GPU stays smooth (`medium`, `high` also work). Needs a driver with queue priorities. |
 | `STRATA_VK_SMEM_LIMIT=49152` | Treats the device as allowing this much workgroup shared memory. |
-| `radv_device_coherent_memory=false` | Undoes the RADV option RustingStrata sets. RADV hides device-coherent memory on RDNA4 (RX 9000) without it. |
+| `radv_device_coherent_memory=false` | Undoes the RADV option RustyStrata sets. RADV hides device-coherent memory on RDNA4 (RX 9000) without it. |
 
 - A card without cooperative matrices (RDNA2 and older) prints `prefill attention: tiled`.
 - `STRATA_VK_DP4` defaults to int8 when the card has int8 dot products in hardware, and always on RADV. Vega 10
   (gfx900) on the AMD proprietary driver takes the float GEMM, about 11x faster there. On RADV, a Vega 64 hung in
   long agentic runs with the float GEMM.
 - `STRATA_VK_SMEM_LIMIT`: the AMD proprietary driver reports 32768 on an RX 9070 XT although the card has 64 KB.
-  RustingStrata raises that to 49152 itself. Never set it above what the card has.
+  RustyStrata raises that to 49152 itself. Never set it above what the card has.
 
 ## What to send in an issue
+
+Report problems in the [Issues of RustyStrata](https://github.com/codename-zen/RustyStrata/issues), not in the original project.
 
 - GPU model, OS, driver and version (Mesa version on Linux).
 - The output of `vulkaninfo --summary`.
@@ -78,5 +82,5 @@ Environment variables. If one of them makes a problem go away, say which one in 
 - If decode is slow, the output of this with the same model:
 
 ```bash
-rustingstrata bench --model <file> --gpu --backend vulkan --pp 1024 --tg 128
+rustystrata bench --model <file> --gpu --backend vulkan --pp 1024 --tg 128
 ```

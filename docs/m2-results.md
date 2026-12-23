@@ -1,5 +1,8 @@
 # M2 results: GPU forward
 
+> This is a record from [RustingStrata](https://github.com/RustingStudio/RustingStrata), the original project, made before RustyStrata.
+> It was not repeated here. In the commands, the program is now called `rustystrata`.
+
 Model: Qwen3.6-35B-A3B-UD-Q2_K_XL, RTX 3060 12 GB, Ryzen 5 7600X. llama.cpp reference commit 5d8ccdf9d.
 
 ## Parity (20 prompts x 32 greedy positions vs llama-server)

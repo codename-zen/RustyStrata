@@ -1,5 +1,9 @@
 # V100 results
 
+> This is a record from [RustingStrata](https://github.com/RustingStudio/RustingStrata), the original project, made before RustyStrata.
+> It was not repeated here. In the commands, the program is now called `rustystrata`.
+> Numbers such as `#34` belong to the separate repository of the V100 port. They are not issues of RustyStrata or RustingStrata.
+
 Machine: Tesla V100-SXM2-32GB, driver 580.178.04, Vulkan 1.4.312, CachyOS.
 `strata` v1.2.0 + the `gemmi_dp` shared-memory fix (branch `v100`).
 

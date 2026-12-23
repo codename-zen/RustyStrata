@@ -1,5 +1,9 @@
 # M6 results: v1 gate
 
+> This is a record from [RustingStrata](https://github.com/RustingStudio/RustingStrata), the original project, made before RustyStrata.
+> It was not repeated here. In the commands, the program is now called `rustystrata`.
+> Numbers such as `#34` are entries of its work log, not issues.
+
 ## v1.0.0 gate run (2026-10-10, 9f4af2a)
 
 Model: Qwen3.6-35B-A3B-UD-Q2_K_XL, RTX 3060 12 GB, Ryzen 5 7600X. 01:00-01:14, same session for both engines,

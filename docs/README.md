@@ -4,12 +4,12 @@ The quick start and the headline numbers are in the [README](../README.md).
 
 ## Guides
 
-- [INSTALL.md](INSTALL.md): build from source, GPU requirements, update and uninstall.
+- [INSTALL.md](INSTALL.md): build from source, move from RustingStrata, GPU requirements, update and uninstall.
 - [Bundle](../bundle/README.md): Windows scripts that run Qwen4-35B-A3B with its monitor on 8 GB and 16 GB cards.
 - [USAGE.md](USAGE.md): every command and flag, the chat page, the server API, prompt caching, several GPUs.
 - [MODELS.md](MODELS.md): supported models and GGUF types, and the notes for each model.
 - [HOSTING.md](HOSTING.md): running a server for other people (keys, TLS, systemd, usage log).
-- [CALIBRATION.md](CALIBRATION.md): `rustingstrata calibrate` and the file it writes.
+- [CALIBRATION.md](CALIBRATION.md): `rustystrata calibrate` and the file it writes.
 - [VISION.md](VISION.md): image input.
 - [LORA.md](LORA.md): LoRA and abliteration adapters.
 - [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md): every GPU tried so far.
@@ -18,6 +18,8 @@ The quick start and the headline numbers are in the [README](../README.md).
 - [DEEPSEEK_L40S.md](DEEPSEEK_L40S.md): settings for DeepSeek-V4.1 on 2x L40S, not yet measured on that machine.
 
 ## Benchmark history
+
+[RustingStrata](https://github.com/RustingStudio/RustingStrata), the original project, made these measurements.
 
 - [BENCHMARKS.md](BENCHMARKS.md): every model against llama.cpp, and other engines where measured.
 

@@ -5,19 +5,19 @@ layers, the output head and sampling. Use it when one card does not hold the mod
 
 ## Setup
 
-Both machines need the same GGUF file and should run the same RustingStrata version. They check when they connect: a
+Both machines need the same GGUF file and should run the same RustyStrata version. They check when they connect: a
 worker with another file or another protocol version is refused. Two versions with the same protocol are not caught.
 
 On the worker machine:
 
 ```bash
-rustingstrata rpc-worker --model model.gguf --addr 0.0.0.0:50052
+rustystrata rpc-worker --model model.gguf --addr 0.0.0.0:50052
 ```
 
 On the main machine:
 
 ```bash
-rustingstrata serve --model model.gguf --gpu --rpc 192.168.1.5:50052
+rustystrata serve --model model.gguf --gpu --rpc 192.168.1.5:50052
 ```
 
 The load prints the split, such as `layers 0-11 on 192.168.1.5:50052, 12-35 on this machine`.

@@ -1,6 +1,9 @@
 # Benchmarks
 
-Every model RustingStrata runs, measured against llama.cpp. Some are also measured against other engines. Raw logs and
+> [RustingStrata](https://github.com/RustingStudio/RustingStrata), the original project, made all of these measurements before RustyStrata. They were not repeated here.
+> In the commands, the program is now called `rustystrata`.
+
+The models measured against llama.cpp. Some are also measured against other engines. Raw logs and
 older runs are in the [benchmark history](README.md#benchmark-history). See [how to compare engines](COMPARING.md) for a reproducible setup.
 
 Rules for every entry:
@@ -719,7 +722,7 @@ Write one section per model and file. Give:
 1. The machine.
 2. The file.
 3. The llama.cpp build and flags.
-4. The RustingStrata command.
+4. The RustyStrata command and version.
 5. The number of runs.
 6. What is not equal between the engines.
 

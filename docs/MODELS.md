@@ -1,6 +1,8 @@
 # Models
 
-Which GGUF files RustingStrata runs, with which command, and what is limited per model. Flags are in
+> The measurements on this page were made by [RustingStrata](https://github.com/RustingStudio/RustingStrata), the original project, unless they name RustyStrata.
+
+Which GGUF files RustyStrata runs, with which command, and what is limited per model. Flags are in
 [USAGE.md](USAGE.md). Speed tables are in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Architectures
@@ -31,7 +33,7 @@ The rows from Gemma 4 down have their own forward:
 - They open the GPU by themselves. `--gpu` is not needed.
 - The experts that do not fit in VRAM run on the CPU.
 - The chat page of one server loads them like the other models.
-- `rustingstrata calibrate` measures their prefill chunk too, except for DeepSeek. See [CALIBRATION.md](CALIBRATION.md).
+- `rustystrata calibrate` measures their prefill chunk too, except for DeepSeek. See [CALIBRATION.md](CALIBRATION.md).
 
 Every model runs with `chat`, `generate`, `serve` and `bench`. `score` runs the Qwen-family rows, MiniCPM5, Kolibri 1.1,
 GigaChat 4, NemoChonk Nano, Kaze-T1 and Inkling 2. `check` is in [USAGE.md](USAGE.md). Image input is in [VISION.md](VISION.md).
@@ -79,10 +81,10 @@ The Base model works with raw prompts in `generate`, `score` and `perplexity`. I
 
 ```bash
 M=Kaze-T1-10M-A7M-chat-F32.gguf
-rustingstrata check --model "$M"
-rustingstrata chat --model "$M" --temp 0
-rustingstrata serve --model "$M" --addr 127.0.0.1:8080
-rustingstrata bench --model "$M" --pp 32,384 --tg 128
+rustystrata check --model "$M"
+rustystrata chat --model "$M" --temp 0
+rustystrata serve --model "$M" --addr 127.0.0.1:8080
+rustystrata bench --model "$M" --pp 32,384 --tg 128
 ```
 
 With F32 and greedy decoding, asking `Tell me something cool` gives `A day on Venus is longer than its year.`
@@ -100,7 +102,7 @@ To check all four Chat files against native reference results, set `STRATA_KAZET
 Download a GGUF from [OpenBMB](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF) and start, for example:
 
 ```bash
-rustingstrata serve --gpu --backend cuda --model MiniCPM5-15B-A2.5B-Q4_K_M.gguf --ctx 8192 --mtp 0
+rustystrata serve --gpu --backend cuda --model MiniCPM5-15B-A2.5B-Q4_K_M.gguf --ctx 8192 --mtp 0
 ```
 
 The current MiniCPM5 GPU implementation requires CUDA; Vulkan and HIP are not implemented for this architecture.
@@ -111,7 +113,7 @@ first shard.
 ## Qwen models
 
 ```bash
-rustingstrata chat --gpu --model <file>.gguf
+rustystrata chat --gpu --model <file>.gguf
 ```
 
 Decode is greedy "The capital of France is" with `--gpu` (CUDA / Vulkan, second run) on an RTX 3060 12 GB with a
@@ -131,8 +133,8 @@ Ryzen 5 7600X and 32 GB RAM.
 ## Qwen4-35B-A3B (UD-Q5_K_M, 39.5 GB)
 
 ```bash
-rustingstrata chat --gpu --model Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf
-rustingstrata serve --gpu --model Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf --parallel 4 --ctx 16384
+rustystrata chat --gpu --model Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf
+rustystrata serve --gpu --model Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf --parallel 4 --ctx 16384
 ```
 
 - Pass the `-00001-of-00002` file. The second shard holds the 14.3 GiB n-gram table, which stays in RAM.
@@ -160,7 +162,7 @@ agrees with itself at 613 of 640. Speed is in [BENCHMARKS.md](BENCHMARKS.md).
 ## Ternary Bonsai 2 (2B and 9B, PTQ1_0)
 
 ```bash
-rustingstrata chat --model Ternary-Bonsai-2-9B-PTQ1_0.gguf --gpu
+rustystrata chat --model Ternary-Bonsai-2-9B-PTQ1_0.gguf --gpu
 ```
 
 - PrismML's files: `Ternary-Bonsai-2-2B-PTQ1_0.gguf` (429 MB) and `Ternary-Bonsai-2-9B-PTQ1_0.gguf` (2.0 GB).
@@ -173,7 +175,7 @@ file. The PTQ1_0 file gives the same top token at 637 of 640 steps (99.5%), 2B a
 ## Gemma 4 (26B-A4B UD-Q4_K_XL, 17 GB)
 
 ```bash
-rustingstrata chat --model <file>.gguf
+rustystrata chat --model <file>.gguf
 ```
 
 - `--kv`, `--chunk`, `--parallel` and `--cache-ram` have no effect.
@@ -189,8 +191,8 @@ Speed on the reference machine (RTX 3060 12 GB), a 595-token prompt and 64 reply
 The file is [Aleph-Alpha/Kolibri-1.1-GGUF](https://huggingface.co/Aleph-Alpha/Kolibri-1.1-GGUF).
 
 ```bash
-rustingstrata chat --model Kolibri-1.1-Q4_K_M.gguf
-rustingstrata serve --model Kolibri-1.1-Q4_K_M.gguf --addr 127.0.0.1:8080
+rustystrata chat --model Kolibri-1.1-Q4_K_M.gguf
+rustystrata serve --model Kolibri-1.1-Q4_K_M.gguf --addr 127.0.0.1:8080
 ```
 
 - The GPU is CUDA when an NVIDIA card and driver are present, Vulkan otherwise. `--backend vulkan` or `--backend cuda`
@@ -212,8 +214,8 @@ Use the target GGUF on its own for text. The model uses a sliding window on thre
 The remaining layers attend to the full history. Generation is greedy.
 
 ```sh
-rustingstrata generate --backend cuda --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --prompt "The capital of France is" -n 8
-rustingstrata serve --backend vulkan --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+rustystrata generate --backend cuda --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --prompt "The capital of France is" -n 8
+rustystrata serve --backend vulkan --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
 ```
 
 Text generation was tested on CUDA and Vulkan with the INT4-Q4_K GGUF. Image input is experimental and needs a matching `--mmproj`.
@@ -234,8 +236,8 @@ and the CPU (HIP also runs AtomicChat's MXFP4_MOE build: MXFP4 experts, the rest
 stops at load with that message; `STRATA_DS_GPU=0` runs it on the CPU.
 
 ```bash
-rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
-rustingstrata serve --backend cuda --model NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
+rustystrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
+rustystrata serve --backend cuda --model NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
 ```
 
 - Text only: there is no vision and no MTP head; a request with images is refused.
@@ -286,8 +288,8 @@ up to 32,768 keys, 1,024 queries per chunk and 16,777,216 query-key pairs per ch
 or insufficient device memory use CPU attention. Set `STRATA_NEMO_NOGPUATT=1` to disable this path.
 
 ```bash
-STRATA_NEMO_FAST=1 rustingstrata bench --backend cuda --model "$MODEL" --ctx 9216 --pp 256,2048,4096,8192 --tg 65 --reps 2 --threads 6
-STRATA_NEMO_FAST=1 rustingstrata bench --backend vulkan --model "$MODEL" --ctx 9216 --pp 256,2048,4096,8192 --tg 65 --reps 2 --threads 6
+STRATA_NEMO_FAST=1 rustystrata bench --backend cuda --model "$MODEL" --ctx 9216 --pp 256,2048,4096,8192 --tg 65 --reps 2 --threads 6
+STRATA_NEMO_FAST=1 rustystrata bench --backend vulkan --model "$MODEL" --ctx 9216 --pp 256,2048,4096,8192 --tg 65 --reps 2 --threads 6
 ```
 
 ### Vulkan execution
@@ -328,7 +330,7 @@ at 15.5 (226 and 16.5 with `STRATA_VK_GFX_QUEUE=1`, the graphics queue family: o
 family so that a long prefill does not hold back the desktop, and this workload runs about 18% slower there). With
 the recurrent layers and the attention of a chunk on the CPU, and a chunk of 256 tokens, the same prompts prefilled at
 55 and 54 tokens/s. What is left of a 1024-token chunk is the experts: the ones not in VRAM stream through PCIe once a
-chunk, 2 s of its 4.5 s at the link's 12 GB/s on the test machine's PCIe 3.0 x16. These figures cover RustingStrata on the RX 9070 XT.
+chunk, 2 s of its 4.5 s at the link's 12 GB/s on the test machine's PCIe 3.0 x16. These figures cover RustyStrata on the RX 9070 XT.
 
 On the same card with `--backend hip` (`--gpu --pp 512 --tg 64 --vram-margin 3000`, the `leo-ab` run
 `runs/nemochonk-hip/20261219-044627`): prefill 111 tokens/s and decode 14.85 tokens/s against Vulkan's 161.7 and 19.2.
@@ -360,8 +362,8 @@ token on the device path).
 
 ```bash
 echo '{"prompt":[1,2599,9056,1398,10188,1460,13125,1046,1879,9056,1398,26048,1460,19639,1046,1879,9056,1398,36096,1460],"continuation":[1]}' > rome.json
-rustingstrata score --backend vulkan --model NemoChonk-Nano-95B-A7B-Preview-MXFP4-BF16.gguf --input rome.json
-STRATA_DS_GPU=0 rustingstrata score --model NemoChonk-Nano-95B-A7B-Preview-MXFP4-BF16.gguf --input rome.json
+rustystrata score --backend vulkan --model NemoChonk-Nano-95B-A7B-Preview-MXFP4-BF16.gguf --input rome.json
+STRATA_DS_GPU=0 rustystrata score --model NemoChonk-Nano-95B-A7B-Preview-MXFP4-BF16.gguf --input rome.json
 ```
 
 `score` on 48 teacher-forced tokens after a 1024-token prompt gives the CPU's top token 48 times out of 48 with the
@@ -375,8 +377,8 @@ is not a regression test.
 The file is [ai-sage/GigaChat4-37B-A4B](https://huggingface.co/ai-sage/GigaChat4-37B-A4B).
 
 ```bash
-rustingstrata chat --model GigaChat4-37B-A4B-Q4_K_M.gguf
-rustingstrata serve --model GigaChat4-37B-A4B-Q4_K_M.gguf --addr 127.0.0.1:8080
+rustystrata chat --model GigaChat4-37B-A4B-Q4_K_M.gguf
+rustystrata serve --model GigaChat4-37B-A4B-Q4_K_M.gguf --addr 127.0.0.1:8080
 ```
 
 - `--mtp 1` drafts one token a step with the MTP layer of the file. It is off by default.
@@ -401,9 +403,9 @@ Quality: same top token as llama.cpp at 625 of 640 steps (97.7%). Speed is in [B
 
 ```bash
 M=DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf
-rustingstrata chat     --model $M [--think]
-rustingstrata generate --model $M --prompt "The capital of France is" -n 64
-rustingstrata serve    --model $M --addr 127.0.0.1:8080 [--api-key K]
+rustystrata chat     --model $M [--think]
+rustystrata generate --model $M --prompt "The capital of France is" -n 64
+rustystrata serve    --model $M --addr 127.0.0.1:8080 [--api-key K]
 ```
 
 - Pass the first shard. The others are found next to it.
@@ -423,9 +425,9 @@ rustingstrata serve    --model $M --addr 127.0.0.1:8080 [--api-key K]
 
 ```bash
 M=GLM-5.3-Flash-UD-Q2_K_XL-00001-of-00004.gguf
-rustingstrata chat     --model $M
-rustingstrata generate --model $M --prompt "The capital of France is" -n 64
-rustingstrata serve    --model $M --addr 127.0.0.1:8080 [--api-key K]
+rustystrata chat     --model $M
+rustystrata generate --model $M --prompt "The capital of France is" -n 64
+rustystrata serve    --model $M --addr 127.0.0.1:8080 [--api-key K]
 ```
 
 - Pass the first shard.
@@ -445,9 +447,9 @@ Speed is in [BENCHMARKS.md](BENCHMARKS.md).
 
 ```bash
 M=Hy4-flash-AD-IQ2_S-IQ2_XXS-00001-of-00002.gguf
-rustingstrata chat     --model $M
-rustingstrata generate --model $M --prompt "The capital of France is" -n 64
-rustingstrata serve    --model $M --addr 127.0.0.1:8080 [--api-key K]
+rustystrata chat     --model $M
+rustystrata generate --model $M --prompt "The capital of France is" -n 64
+rustystrata serve    --model $M --addr 127.0.0.1:8080 [--api-key K]
 ```
 
 Pass the first shard.
@@ -489,9 +491,9 @@ cache:
 
 ```bash
 M=Inkling-2-Mini-IQ4_NL.gguf
-rustingstrata chat     --model $M
-rustingstrata generate --model $M --prompt "The capital of France is" -n 64
-rustingstrata serve    --model $M --addr 127.0.0.1:8080 [--api-key K]
+rustystrata chat     --model $M
+rustystrata generate --model $M --prompt "The capital of France is" -n 64
+rustystrata serve    --model $M --addr 127.0.0.1:8080 [--api-key K]
 ```
 
 Unsloth's quants from `unsloth/Inkling-2-Mini-GGUF` load too:

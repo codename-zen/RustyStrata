@@ -1,5 +1,7 @@
 # DeepSeek-V4.1 on 2x L40S + 1 TB RAM
 
+> The measurements on this page were made by [RustingStrata](https://github.com/RustingStudio/RustingStrata), the original project, unless they name RustyStrata.
+
 Not yet measured on L40S. The settings follow from the code and from the synthetic 2-layer test
 (`tests/deepseek_synthetic.rs`, run on one RTX 3060 listed twice). Measure on the real host before you trust them, and
 add the numbers to [BENCHMARKS.md](BENCHMARKS.md) with their conditions.
@@ -8,12 +10,12 @@ add the numbers to [BENCHMARKS.md](BENCHMARKS.md) with their conditions.
 
 ```bash
 M=/models/DeepSeek-V4.1-Flash-1214.gguf  # for a split GGUF use the first shard
-rustingstrata serve --model "$M" --gpu --device 0,1 --addr 127.0.0.1:18236
+rustystrata serve --model "$M" --gpu --device 0,1 --addr 127.0.0.1:18236
 ```
 
 ```bash
 # quick speed check with the per-token profile
-STRATA_DS_PROF=1 rustingstrata bench --model "$M" --gpu --device 0,1 --pp 512,4096 --tg 128 --reps 3
+STRATA_DS_PROF=1 rustystrata bench --model "$M" --gpu --device 0,1 --pp 512,4096 --tg 128 --reps 3
 ```
 
 What the model supports is in [MODELS.md](MODELS.md). All flags are in [USAGE.md](USAGE.md).
@@ -74,7 +76,7 @@ cargo run --release --example ds_cpu_bench -- IQ2_XXS,Q4_K <threads> 8
 
 It needs no model file and no GPU. It prints three numbers per quant type: the one-thread dot rate, the decode expert
 step and the prefill step. Run it with the physical cores of one socket, of both sockets, and with the logical count.
-Then try the same counts with `rustingstrata bench ... --threads N` and keep the fastest.
+Then try the same counts with `rustystrata bench ... --threads N` and keep the fastest.
 
 Measured on the development machine only (Ryzen 5 7600X, 6 cores and 12 threads):
 
@@ -88,14 +90,14 @@ Not measured on two nodes. `numactl --interleave=all` is the reliable way to spr
 sockets. Try it against one socket alone:
 
 ```bash
-numactl --interleave=all rustingstrata serve ...
-numactl --cpunodebind=0 --membind=0 rustingstrata serve ... --threads <cores of node 0>
+numactl --interleave=all rustystrata serve ...
+numactl --cpunodebind=0 --membind=0 rustystrata serve ... --threads <cores of node 0>
 echo 3 > /proc/sys/vm/drop_caches     # between the two runs, so the second reads the file under its own policy
 ```
 
 Choose the second only if the model fits in the RAM of one node.
 
-Without `numactl`, RustingStrata reads the GGUF into the page cache at load with one reader thread per CPU. The pages
+Without `numactl`, RustyStrata reads the GGUF into the page cache at load with one reader thread per CPU. The pages
 should then spread over both sockets, but the scheduler decides where the reader threads run.
 
 ## Build
@@ -125,7 +127,7 @@ The build does not change decode: the memory bandwidth limits it.
 | Decode is much slower than llama.cpp on the same host | Collect the output below. |
 
 ```bash
-STRATA_DS_PROF=1 rustingstrata bench --model $M --gpu --device 0,1 --pp 512 --tg 64 --threads <N>
+STRATA_DS_PROF=1 rustystrata bench --model $M --gpu --device 0,1 --pp 512 --tg 64 --threads <N>
 cargo run --release --example ds_cpu_bench -- IQ2_XXS,Q4_K <N> 8
 ```
 

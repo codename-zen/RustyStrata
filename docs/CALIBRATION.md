@@ -1,20 +1,22 @@
 # Calibration
 
-`rustingstrata calibrate` measures which prefill chunk, MTP draft count, short-prompt threshold and CPU thread count are fastest for one
+> The measurements on this page were made by [RustingStrata](https://github.com/RustingStudio/RustingStrata), the original project, unless they name RustyStrata.
+
+`rustystrata calibrate` measures which prefill chunk, MTP draft count, short-prompt threshold and CPU thread count are fastest for one
 model on this machine. It writes them to `strata-<model>.json` in the cache folder, and later runs read that file.
 
 ```bash
-rustingstrata calibrate --model model.gguf
+rustystrata calibrate --model model.gguf
 
 # Live panel: percent done, samples left, ETA
-rustingstrata calibrate --model model.gguf --pretty --status-interval 250ms
+rustystrata calibrate --model model.gguf --pretty --status-interval 250ms
 
 # Two tasks, and a trace of every sample
-rustingstrata calibrate --model model.gguf --task prose --task coding --pp 128,512,2048 --tg 128 --samples 32 \
+rustystrata calibrate --model model.gguf --task prose --task coding --pp 128,512,2048 --tg 128 --samples 32 \
     --out ./calib-reports
 
 # Every .gguf in a folder and its subfolders; a model that fails is reported and the rest go on
-rustingstrata calibrate --model ~/models
+rustystrata calibrate --model ~/models
 ```
 
 One run per model, backend and device combination is enough. Every supported architecture is measured.
@@ -75,7 +77,7 @@ score = sqrt((prefill / baseline_prefill) · (decode / baseline_decode))
 `calibrate spec` finds the best spec type and draft count for each task.
 
 ```bash
-rustingstrata calibrate spec \
+rustystrata calibrate spec \
     --model ~/Models/Inkling2/Inkling-2-Mini-UD-Q3_K_XL.gguf \
     --draft-model ~/Models/Inkling2/dspark-Inkling-2-Mini-Q8_0.gguf \
     --tasks prose,coding --spec-types ngram-simple,ngram-mod,ngram-cache \
@@ -93,7 +95,7 @@ task's winner goes under `spec` in the same calibration file. Nothing else in th
 
 ## The calibration file
 
-The file is `~/.cache/rusting_strata/strata-<model>[-backend][-dev…].json`. `XDG_CACHE_HOME` moves the folder. The
+The file is `~/.cache/rustystrata/strata-<model>[-backend][-dev…].json`. `XDG_CACHE_HOME` moves the folder. The
 name holds the backend that opened and the device order (`-vulkan`, `-dev0-1`).
 
 | Field | Meaning |

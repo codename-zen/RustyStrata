@@ -3,14 +3,14 @@
 `--lora` applies a GGUF LoRA adapter when the model loads. The base GGUF is not changed. The main use is abliteration:
 an adapter that removes the refusal direction.
 
-Contributed by [@jazir555](https://github.com/jazir555) in
-[#15](https://github.com/RustingStudio/RustingStrata/pull/15).
+Contributed to the original project by [@jazir555](https://github.com/jazir555) in
+[RustingStrata PR 15](https://github.com/RustingStudio/RustingStrata/pull/15).
 
 ## Usage
 
 ```bash
-rustingstrata generate --model MODEL.gguf --lora ADAPTER.gguf --prompt "..." -n 50
-rustingstrata serve --model MODEL.gguf --lora ADAPTER.gguf:0.8 --ctx 32768
+rustystrata generate --model MODEL.gguf --lora ADAPTER.gguf --prompt "..." -n 50
+rustystrata serve --model MODEL.gguf --lora ADAPTER.gguf:0.8 --ctx 32768
 ```
 
 | Flag | Default | Meaning |

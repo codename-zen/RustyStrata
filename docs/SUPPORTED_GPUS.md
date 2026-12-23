@@ -1,6 +1,9 @@
 # Supported GPUs
 
-Find your card in the first table. "Tested" means a person ran RustingStrata on that card. "Compiles" means the
+> These tests were made with [RustingStrata](https://github.com/RustingStudio/RustingStrata), the original project. RustyStrata itself was run on an RX 9070 XT with Vulkan on Windows.
+> The people named here helped the original project.
+
+Find your card in the first table. "Tested" means a person ran the program on that card. "Compiles" means the
 source builds for that architecture but nobody has run it there.
 
 AMD setup is in [AMD.md](AMD.md). The experimental HIP backend, brought up on an RX 9070 XT, is in [HIP.md](HIP.md).
@@ -13,9 +16,9 @@ AMD setup is in [AMD.md](AMD.md). The experimental HIP backend, brought up on an
 | NVIDIA RTX 3060 12 GB | Ampere, sm_86 | Vulkan | Full test suite passes | maintainer | Prefill is slower than CUDA. |
 | NVIDIA Tesla V100-SXM2 32 GB | Volta, sm_70 | CUDA | Runs, parity measured | TheBrutalX | Needs the CUDA 12.x NVRTC (CUDA 13 dropped sm_70). See [V100-results.md](V100-results.md). |
 | NVIDIA Tesla V100-SXM2 32 GB | Volta, sm_70 | Vulkan | Runs, parity measured | TheBrutalX | No cooperative matrices. Run the kernel tests with `STRATA_VK_F16_TRUNC=1` on this driver. |
-| AMD Radeon VII (Vega 20) | GCN5, wave64 | Vulkan | Runs | masanork (PR #5) | RADV Mesa 26.0.8. See [AMD.md](AMD.md). |
+| AMD Radeon VII (Vega 20) | GCN5, wave64 | Vulkan | Runs | masanork ([RustingStrata PR 5](https://github.com/RustingStudio/RustingStrata/pull/5)) | RADV Mesa 26.0.8. See [AMD.md](AMD.md). |
 | AMD Radeon RX 9070 XT | RDNA 4 | Vulkan | Runs, known issues | user reports | Linux (RADV) and Windows (AMD driver). See [AMD.md](AMD.md) for the issues and what to send. |
-| NVIDIA Turing card | Turing, sm_75 | CUDA | Runs | x-Pepsy (PR #6) | The GPU model was not recorded in the PR. |
+| NVIDIA Turing card | Turing, sm_75 | CUDA | Runs | x-Pepsy ([RustingStrata PR 6](https://github.com/RustingStudio/RustingStrata/pull/6)) | The GPU model was not recorded in the PR. |
 | NVIDIA GeForce GTX 1660 SUPER 6 GB | Turing, sm_75 (TU116, no tensor cores) | CUDA | Runs | PedroRossi | MTP pays with 1.8.2 (stock clocks, 125 W cap) but is off unless asked (`mtp 0 (default)` here): `--mtp 1` gives +7% chat decode on Qwen3.6-35B-A3B UD-Q2_K_XL (66.8 to 71.2 tok/s) and +16% on Qwen4-35B-A3B UD-IQ2_XXS (46.8 to 54.1 tok/s, Unsloth's Dec 7 MTP layer). Each extra draft gains less than `--mtp 1`; `--mtp 4` is slower than none on Qwen3.6 (-3%, -13% after a 28K prompt). |
 | NVIDIA GeForce GTX 1660 SUPER 6 GB | Turing, sm_75 (TU116) | Vulkan | Runs | PedroRossi | No cooperative matrices. |
 | NVIDIA GeForce GTX 1650 Max-Q 4 GB | Turing, sm_75 (TU117, no tensor cores) | CUDA | Runs, parity measured | keylimesoda | |
@@ -33,7 +36,7 @@ The tested Ampere, Ada and Hopper cards have cooperative matrices (f16 and int8)
 
 ## Measured speed
 
-`rustingstrata bench` on `Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf`. Compare numbers only within one row. More tables are in
+`rustystrata bench` on `Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf`. Compare numbers only within one row. More tables are in
 [BENCHMARKS.md](BENCHMARKS.md).
 
 | GPU | Backend | Prefill, pp 4096 (tok/s) | Decode (tok/s) | Calibrated in a later job: decode (tok/s) | Same job, `--mtp 0` |
@@ -137,18 +140,18 @@ TU116/TU117 cards are the GTX 16 series, MX450/MX550, T400-T2000 and CMP 30HX.
 
 ## Add your GPU
 
-Open an issue or PR that adds a row. Please send:
+Open an [issue](https://github.com/codename-zen/RustyStrata/issues) or PR in this repo that adds a row. Please send:
 
 1. The first lines of output with `STRATA_VERBOSE=1` (`cuda device ...` or `vulkan: ...`). They name the GPU, driver
    and capabilities.
 2. The model file name and the output of this command:
 
    ```bash
-   rustingstrata bench --model <gguf> --gpu --pp 512,4096 --tg 128 --reps 3
+   rustystrata bench --model <gguf> --gpu --pp 512,4096 --tg 128 --reps 3
    ```
 
 3. The `cargo test --release` result or the failing test names. For Vulkan, also
-   `rustingstrata check --backend vulkan --model <gguf>`.
+   `rustystrata check --backend vulkan --model <gguf>`.
 4. The exact error text of anything that failed.
 
 Mark rows "Tested" only for cards you ran yourself.
