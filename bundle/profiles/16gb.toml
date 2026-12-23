@@ -1,0 +1,11 @@
+# 16 GB card, 256K context.
+alias = "qwen4-35b-a3b"
+gpu = true
+ctx = 262144
+kv = "q8"
+chunk = 2048
+mtp = 2
+cache_ram = 3072
+temp = 1.0
+top_p = 0.95
+top_k = 20

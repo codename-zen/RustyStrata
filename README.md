@@ -139,6 +139,16 @@ Every command and flag is in [USAGE.md](docs/USAGE.md).
 
 </details>
 
+### Ready-made setup for Windows
+
+The [bundle](bundle/README.md) sets up Qwen4-35B-A3B, starts it with the monitor, and checks that it works.
+It has one profile for 8 GB cards and one for 16 GB cards.
+
+```powershell
+bundle\setup.ps1
+bundle\start.ps1 -Profile 8gb
+```
+
 ## Models
 
 | Family | Models |

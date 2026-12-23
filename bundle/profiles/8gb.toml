@@ -1,0 +1,12 @@
+# 8 GB card, 64K context.
+alias = "qwen4-35b-a3b"
+gpu = true
+ctx = 65536
+kv = "q8"
+kv_host = "all"   # the KV cache in system RAM saves 0.6 GB of GPU memory at 64K
+chunk = 2048
+mtp = 2
+cache_ram = 3072
+temp = 1.0
+top_p = 0.95
+top_k = 20
