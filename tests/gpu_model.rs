@@ -376,6 +376,60 @@ fn qwen4_an_image_prompt_keeps_another_conversations_parked_state() {
     }
 }
 
+/// A chat longer than the 2052 positions where QSA starts selecting, through an image turn and back: the image turn
+/// continues the state parked with the MTP head, the text turn after it takes the head's state back. Each gives the
+/// logits, and the greedy steps after it, of the same turn continued in place. The rows of the image are embeddings
+/// of ordinary tokens. Exact with STRATA_FIXED_EXPERTS=1 and STRATA_CPU_FRAC=0.5.
+#[test]
+fn qwen4_turns_across_an_image_match_the_chat_in_place() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::qwen4_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let mut chat = tok.encode(&"The river bends twice before the old mill, where the miller keeps a ledger of every sack of grain. ".repeat(130)).unwrap();
+    chat.truncate(2700);
+    let ask = tok.encode("What does the miller keep, and where?").unwrap();
+    let (h, rows) = (chat.len(), 16);
+    let with_rows = |n: usize| {
+        let ids = [&chat[..], &vec![ask[0]; n], &ask].concat();
+        let positions = (0..ids.len() as i32).map(|i| [i; 4]).collect();
+        let images = (n > 0).then_some(rusting_strata::vision::ImageSpan { start: h, width: 4, height: n / 4 }).into_iter().collect();
+        rusting_strata::vision::Prompt { next_position: ids.len() as i32, ids, positions, images }
+    };
+    let (image, plain) = (with_rows(rows), with_rows(0));
+    let embs = vec![chat[..rows].iter().map(|&t| m.embed(t)).collect::<Vec<_>>()];
+    for (bk, gpu) in common::backends() {
+        let mut gm = GpuModel::load(&m, gpu, 4096, 512, 512 << 20, 2).unwrap();
+        gm.adapt_every = 0;
+        gm.cache_ram = 3 << 30;
+        let turn = |gm: &mut GpuModel, img: bool, want: usize| -> Vec<Vec<f32>> {
+            let keep = if img { image.ids.len() - 1 } else { plain.ids.len() - 1 };
+            let (l, reused) = if img { gm.prefill_image_with(&image, &embs, &[7], keep, &mut |_| Ok(())) } else { gm.prefill_cached(&plain.ids, 0, keep) }.unwrap();
+            assert_eq!(reused, want, "{bk}: tokens reused");
+            let mut out = vec![l];
+            for _ in 0..8 { out.push(gm.step(ops::argmax(out.last().unwrap()) as u32).unwrap()); }
+            out
+        };
+        // Each owner reuses only its own states. The image turn in place: the chat is read with the head aside already.
+        gm.owner = 1;
+        gm.prefill_image_with(&plain, &[], &[], h, &mut |_| Ok(())).unwrap();
+        let image_want = turn(&mut gm, true, h);
+        gm.owner = 2;
+        gm.prefill_cached(&plain.ids, 0, h).unwrap();
+        let text_want = turn(&mut gm, false, h);
+        gm.owner = 3;
+        gm.prefill_cached(&plain.ids, 0, h).unwrap();
+        let image_got = turn(&mut gm, true, h);
+        let text_got = turn(&mut gm, false, h);
+        for (what, got, want) in [("image", image_got, image_want), ("text", text_got, text_want)] {
+            let diff = got.iter().flatten().zip(want.iter().flatten()).fold(0f32, |d, (x, y)| d.max((x - y).abs()));
+            eprintln!("{bk}: {what} turn: max |dlogit| {diff}");
+            assert!(diff < 1e-2, "{bk}: {what} turn: {diff}");
+        }
+    }
+}
+
 /// Qwen4 (hyper-connections, PLE, QSA) in `--parallel` slots: `step_rows` over three slots gives each slot the tokens
 /// and logits it gets alone in one slot. Slot 2's prompt passes 2052 positions, where QSA starts selecting blocks, so
 /// each row's PLE ring, QSA ring and pooled keys must be its own slot's. Also with the layers split in two parts.
