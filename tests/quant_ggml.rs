@@ -1,5 +1,5 @@
 //! Dequant vs ggml: fixtures from tools/deepseek_ref/dequant_gen.c (random blocks, ggml to_float output).
-use rusting_strata::quant::{GgmlType, dequant_row};
+use rustystrata::quant::{GgmlType, dequant_row};
 
 fn check(name: &str, ty: GgmlType) {
     let d = format!("{}/tools/deepseek_ref/dequant/", env!("CARGO_MANIFEST_DIR"));

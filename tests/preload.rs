@@ -1,7 +1,7 @@
-//! The preload decision counts a model file only while it is mapped (issue #49). One test in its own file: the count
+//! The preload decision counts a model file only while it is mapped (RustingStrata#49). One test in its own file: the count
 //! is one number for the whole process.
 
-use rusting_strata::{gguf::Gguf, memory::total_ram, weights::fits_ram};
+use rustystrata::{gguf::Gguf, memory::total_ram, weights::fits_ram};
 use std::io::Write;
 
 #[test]

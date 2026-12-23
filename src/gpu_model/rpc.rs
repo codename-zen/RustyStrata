@@ -160,7 +160,7 @@ impl Remote {
         let b = self.recv(HELLO_OK)?;
         let mut r = Rd(&b);
         let version = r.u32()?;
-        ensure!(version == VERSION, "worker speaks another protocol version ({version}, this machine {VERSION}): update RustingStrata on both");
+        ensure!(version == VERSION, "worker speaks another protocol version ({version}, this machine {VERSION}): update RustyStrata on both");
         Ok(Hello { version, file_size: r.u64()?, header_hash: r.u64()?, n_layer: r.u32()?, free_vram: r.u64()?, backend: r.str()?, device: r.str()? })
     }
 
@@ -252,7 +252,7 @@ fn serve_client<'a>(m: &'a Model<'a>, open: &dyn Fn() -> anyhow::Result<Box<dyn 
             // An old client sends no key: its version is checked by the client against HELLO_OK, so let it through
             // only when the worker has no key.
             if !(*op == HELLO && (hello_ok(b, &want) || want.is_empty() && Rd(b).bytes().is_ok_and(|m| m == MAGIC))) {
-                let msg = if *op == HELLO && !want.is_empty() { "wrong STRATA_RPC_KEY: give both machines the same key" } else { "not a RustingStrata client" };
+                let msg = if *op == HELLO && !want.is_empty() { "wrong STRATA_RPC_KEY: give both machines the same key" } else { "not a RustyStrata client" };
                 let _ = write_frame(&mut s, ERR, &Body::new().str(msg).0);
                 bail!("{msg}");
             }
@@ -292,7 +292,7 @@ fn handle<'a>(m: &'a Model<'a>, open: &dyn Fn() -> anyhow::Result<Box<dyn Backen
     let mut r = Rd(b);
     Ok(match op {
         HELLO => {
-            ensure!(r.bytes()? == MAGIC, "not a RustingStrata client");
+            ensure!(r.bytes()? == MAGIC, "not a RustyStrata client");
             let _client = r.u32()?;
             if gpu.is_none() && g.is_none() { *gpu = Some(open()?); }
             let free = match (gpu.as_ref(), g.as_ref()) { (Some(d), _) => d.mem_info()?.0, (None, Some(g)) => g.gpu.mem_info()?.0, _ => 0 };

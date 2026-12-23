@@ -4,7 +4,7 @@
 //! on Vulkan, so this covers the load, the expert placement (resident and with no expert budget) and the MoE dispatch,
 //! not only the kernels.
 mod common;
-use rusting_strata::{gguf::Gguf, gpu_model::GpuModel, model::{Model, State}, ops, quant::GgmlType};
+use rustystrata::{gguf::Gguf, gpu_model::GpuModel, model::{Model, State}, ops, quant::GgmlType};
 
 const EMBD: usize = 256;
 const HEADS: usize = 4;

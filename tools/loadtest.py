@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Load test for `rustingstrata serve --parallel N` (or any OpenAI-compatible server).
+"""Load test for `rustystrata serve --parallel N` (or any OpenAI-compatible server).
 
 Sends C streamed chat requests at once (each with a different prompt, so no request reuses another's cache) and prints
 one line per C: total tok/s, time to first token and per-request decode tok/s.

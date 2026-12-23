@@ -1,4 +1,4 @@
-//! The small HTTP/1.1 subset `rustingstrata serve` speaks (std::net, one request per connection) and its chat request.
+//! The small HTTP/1.1 subset `rustystrata serve` speaks (std::net, one request per connection) and its chat request.
 
 use crate::chat::{Json, Msg, tool_def};
 use anyhow::{Context, bail};
@@ -242,7 +242,7 @@ const KEEP: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// The error text for a prompt longer than the context. Clients that compact a conversation when it overflows (Pi, and
 /// others with the same patterns) look for these words: "prompt is too long" (Anthropic) and "exceeds the available
-/// context size" (llama.cpp server) (issue #130).
+/// context size" (llama.cpp server) (RustingStrata#130).
 pub fn too_long(prompt: usize, limit: usize) -> String {
     format!("prompt is too long: {prompt} tokens, the limit is {limit} (the request exceeds the available context size; raise --ctx)")
 }
@@ -670,7 +670,7 @@ pub fn list_models(dir: &Path) -> Vec<(String, PathBuf, u64)> {
 
 /// Whether the GGUF at `p` is a supported model to load, not a file that only `--lora` (`general.type` "adapter"),
 /// `--mmproj` (`general.type` "mmproj"), `--draft-model` (a DFlash drafter), or `--mtp-model` (an MTP head) takes,
-/// nor an architecture or tokenizer `serve` cannot load (issues #211, #473).
+/// nor an architecture or tokenizer `serve` cannot load (RustingStrata#211, RustingStrata#473).
 /// A file whose header does not read stays listed, so loading it says why.
 fn loads(p: &Path) -> bool {
     let Ok(g) = crate::gguf::Gguf::head(p) else { return true };
@@ -699,7 +699,7 @@ pub fn cached_models() -> Vec<(String, PathBuf, u64)> {
 /// The models of a Hugging Face hub cache folder (`cached_models`).
 /// Scans `refs/main` first when valid, then remaining snapshot directories newest-first by mtime, keeping
 /// the first complete, loadable model seen for each relative file path so incomplete or multi-commit
-/// snapshots neither hide nor duplicate cached models (issue #473).
+/// snapshots neither hide nor duplicate cached models (RustingStrata#473).
 pub fn hub_models(hub: &Path) -> Vec<(String, PathBuf, u64)> {
     let mut out = Vec::new();
     for repo in std::fs::read_dir(hub).into_iter().flatten().flatten().map(|e| e.path()) {
@@ -1170,7 +1170,7 @@ pub struct Last {
     pub finish: String,
 }
 
-/// Totals of answered chat requests for one model or one API key, kept across server runs (`rustingstrata stats`).
+/// Totals of answered chat requests for one model or one API key, kept across server runs (`rustystrata stats`).
 #[derive(Clone, Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Totals {
@@ -1185,7 +1185,7 @@ pub struct Totals {
     pub last: u64,
 }
 
-/// The file behind `rustingstrata stats`: totals by model and by key name ("open" without `--api-keys`).
+/// The file behind `rustystrata stats`: totals by model and by key name ("open" without `--api-keys`).
 #[derive(Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Usage {
@@ -1231,7 +1231,7 @@ impl Usage {
         Ok(std::fs::rename(&tmp, path)?)
     }
 
-    /// The table `rustingstrata stats` prints.
+    /// The table `rustystrata stats` prints.
     pub fn table(&self) -> String {
         let n = |v: u64| match v {
             v if v >= 1_000_000_000 => format!("{:.2}B", v as f64 / 1e9),

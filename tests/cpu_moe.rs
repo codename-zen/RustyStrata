@@ -1,5 +1,5 @@
 mod common;
-use rusting_strata::{cpu_moe, gguf::Gguf, model::Model};
+use rustystrata::{cpu_moe, gguf::Gguf, model::Model};
 
 /// Integer Q8_K expert path matches the f32 reference within activation-quantization error, and is timed.
 #[test]

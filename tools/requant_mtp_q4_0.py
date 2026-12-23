@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Requantize 2D+ Q8_0 tensors in a GGUF v3 file (e.g., mtp-Q8_0.gguf) to Q4_0.
 
-Block layout matches llama.cpp / rustingstrata `src/quant/mod.rs::q5_codes`:
+Block layout matches llama.cpp / rustystrata `src/quant/mod.rs::q5_codes`:
 - Q8_0 (type 8, 34 B / 32 elems): f16 d, 32 x int8 qs
 - Q4_0 (type 2, 18 B / 32 elems): f16 d, 16 B nibbles (low nibble = elem 0..15, high nibble = elem 16..31), code - 8
 """

@@ -1,4 +1,4 @@
-//! `rustingstrata generate|chat|serve` for Inkling 2: greedy, GPU for the matvecs and the expert cache, state kept across turns.
+//! `rustystrata generate|chat|serve` for Inkling 2: greedy, GPU for the matvecs and the expert cache, state kept across turns.
 //! A reply is a list of blocks, each `<|message_model|>`, a content token, the body and `<|end_message|>`; the model
 //! writes the block headers itself, so the prompt has no generation prefix.
 use super::forward::{Checkpoint, Inkling2Model};
@@ -46,7 +46,7 @@ impl Inkling2Opts {
         let mut m = Inkling2Model::new_with_ctx(g, self.max_ctx)?;
         m.dspark = dspark;
         // DSpark drafts 3 unless --spec-draft-n-max says otherwise (16 is its default): a `--spec-type` alone must not
-        // lengthen them, 8-row verifies cost a bandwidth-bound iGPU more than the extra drafts return (#154).
+        // lengthen them, 8-row verifies cost a bandwidth-bound iGPU more than the extra drafts return (RustingStrata#154).
         m.spec_draft_max = if self.ngram_cfg.draft_max != 16 { self.ngram_cfg.draft_max } else { 3 };
         if self.ngram_cfg.is_enabled() {
             let mut cfg = self.ngram_cfg.clone();
@@ -357,7 +357,7 @@ pub fn decode_with(
     (n, false)
 }
 
-/// `rustingstrata generate`: raw prompt (no template), prints the continuation with its block tokens.
+/// `rustystrata generate`: raw prompt (no template), prints the continuation with its block tokens.
 pub fn generate(g: &Gguf, prompt: &str, n: usize) -> anyhow::Result<()> {
     generate_opts(g, prompt, n, Inkling2Opts::default())
 }
@@ -501,7 +501,7 @@ pub fn chat_image_opts(
     Ok(())
 }
 
-/// The chat of `rustingstrata serve` for Inkling 2 (see `serve::Own`): one request at a time, JSON or SSE, with the
+/// The chat of `rustystrata serve` for Inkling 2 (see `serve::Own`): one request at a time, JSON or SSE, with the
 /// sampler, `reasoning_effort`, `thinking_budget`, `stop` strings, images (with a projector) and the drafts of `opts`.
 /// Thinking is on unless the request turns it off (`chat_template_kwargs.enable_thinking: false`); it arrives as `reasoning_content`.
 /// The state is reused when the new prompt extends the last sequence or the prompt of the last turn (a checkpoint),

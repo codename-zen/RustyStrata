@@ -1,6 +1,6 @@
 #version 460
 // Prefill attention without cooperative matrices: attn_prefill.glsl's inputs and output, but Q and the softmax weights
-// stay f32 (rounded to f16 as in attn_prefill, parity measured lower, #124), one subgroup per query, lane l holding dims
+// stay f32 (rounded to f16 as in attn_prefill, parity measured lower, RustingStrata#124), one subgroup per query, lane l holding dims
 // l + 32 j, and keys taken one at a time with an online softmax. Workgroup (x, h): queries 4x .. 4x + 3 of head h.
 layout(local_size_x = 128) in;
 #include "common.glsl"

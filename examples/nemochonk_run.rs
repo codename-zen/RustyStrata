@@ -1,6 +1,6 @@
 //! Run NemoChonk on token ids and write the final logits: `nemochonk_run GGUF OUT_DIR ID,ID,... [N_GEN]`.
 //! `STRATA_DS_DUMP=dir` also dumps the per-layer tensors; STRATA_DS_GPU=0 keeps everything on the host.
-use rusting_strata::{gguf::Gguf, nemochonk::forward::NemoModel, tokenizer::Tokenizer};
+use rustystrata::{gguf::Gguf, nemochonk::forward::NemoModel, tokenizer::Tokenizer};
 
 fn main() -> anyhow::Result<()> {
     let a: Vec<String> = std::env::args().collect();

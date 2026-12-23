@@ -7925,7 +7925,7 @@ extern "C" __global__ void moe_route(const float* p, int n, int k, float extra_s
         }
     }
     __syncthreads();
-    // No CPU part and so no flag to raise: nobody reads this layer's words (R2 of issue #34).
+    // No CPU part and so no flag to raise: nobody reads this layer's words (R2 of V100 port issue 34).
     if (!mb) return;
     if (threadIdx.x == 0) mb[1] = T;  // also read by routing() after the token
     // No miss: nobody waits on this layer. Raise only the skip flag, without the ~4 us system fence.
@@ -7962,7 +7962,7 @@ extern "C" __global__ void minicpm5_moe_route(const float* p, int n, int k, floa
         }
     }
     __syncthreads();
-    // No CPU part and so no flag to raise: nobody reads this layer's words (R2 of issue #34).
+    // No CPU part and so no flag to raise: nobody reads this layer's words (R2 of V100 port issue 34).
     if (!mb) return;
     if (threadIdx.x == 0) mb[1] = T;  // also read by routing() after the token
     // No miss: nobody waits on this layer. Raise only the skip flag, without the ~4 us system fence.
@@ -8036,7 +8036,7 @@ extern "C" __global__ void moe_combine(float* x, const float* ye, const float* w
     unsigned int seq = step[1];
     int tk = blockIdx.y;
     // Every pointer offset is size_t. On sm_120 (NVRTC 13.0) compute-sanitizer showed a read through a pointer cut
-    // to its low 32 bits here (#34); `w` and `sg` were the two with an int offset and one address for all threads.
+    // to its low 32 bits here (RustingStrata#34); `w` and `sg` were the two with an int offset and one address for all threads.
     x += (size_t)tk * n; ye += (size_t)tk * k * n; w += (size_t)tk * k; slots += (size_t)tk * k; y_off += tk * n;
     if (sh) { sh += (size_t)tk * n; if (sg) sg += (size_t)tk; }
     __shared__ int miss;

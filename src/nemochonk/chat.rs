@@ -1,4 +1,4 @@
-//! `rustingstrata generate|chat|serve` for NemoChonk Nano: the engine's sampler, the thinking budget and the
+//! `rustystrata generate|chat|serve` for NemoChonk Nano: the engine's sampler, the thinking budget and the
 //! template's reasoning effort; the projections and resident experts on the GPU when it is open, the K/V and the
 //! recurrent state kept across requests while the new prompt extends them.
 //! Tool calls (`[TOOL_CALLS]name[ARGS]{..}`) go out as OpenAI `tool_calls`, `tool_choice` is enforced; images are refused.
@@ -270,7 +270,7 @@ fn show(s: &str) -> bool {
     std::io::stdout().flush().is_ok()
 }
 
-/// `rustingstrata generate`: raw prompt (no template, BOS in front), sampled with `smp`, prints the continuation.
+/// `rustystrata generate`: raw prompt (no template, BOS in front), sampled with `smp`, prints the continuation.
 pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler) -> Result<()> {
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
@@ -287,7 +287,7 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler) -> Result<()
     Ok(())
 }
 
-/// `rustingstrata chat`: the first turn renders the template, later turns add the end of the reply and the next user
+/// `rustystrata chat`: the first turn renders the template, later turns add the end of the reply and the next user
 /// turn to the cache. Reasoning prints dimmed in brackets; `budget` caps it.
 pub fn chat(g: &Gguf, system: Option<String>, n: usize, effort: &str, smp: Sampler, budget: usize) -> Result<()> {
     gpu_defaults();
@@ -363,7 +363,7 @@ fn request_sampler(smp: &Sampler, q: &crate::serve::ChatRequest, tok: &Tokenizer
     Ok(smp)
 }
 
-/// The chat of `rustingstrata serve` for NemoChonk Nano (see `serve::Own`): one request at a time, JSON or SSE, the
+/// The chat of `rustystrata serve` for NemoChonk Nano (see `serve::Own`): one request at a time, JSON or SSE, the
 /// request's sampling over the server's `smp`, `thinking_budget` over `budget`. The text between `[THINK]` and
 /// `[/THINK]` arrives as `reasoning_content`, `[TOOL_CALLS]` as `tool_calls`; images are refused. The recurrent state and the
 /// K/V cannot be cut back, so the cache is reused only when the new prompt starts with every token fed so far, else

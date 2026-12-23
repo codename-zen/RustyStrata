@@ -1,6 +1,6 @@
 //! Universal calibration search.
 //!
-//! This module is the model- and backend-agnostic half of `rustingstrata calibrate`. It knows nothing about GGUFs,
+//! This module is the model- and backend-agnostic half of `rustystrata calibrate`. It knows nothing about GGUFs,
 //! GPUs or tokenizers: the caller supplies a `measure` closure that, given a set of knobs and a workload matrix,
 //! returns throughput numbers. That makes the same search usable with every engine the binary supports.
 //!

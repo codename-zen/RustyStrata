@@ -1,4 +1,4 @@
-//! `rustingstrata generate|chat|serve` for KRAFTON Raon-1 mini (`raon1`).
+//! `rustystrata generate|chat|serve` for KRAFTON Raon-1 mini (`raon1`).
 use super::{dflash::RaonDFlash, forward::RaonModel};
 use crate::{chat::{Json, Msg}, gguf::Gguf, tokenizer::Tokenizer};
 use std::io::{BufRead, Write};

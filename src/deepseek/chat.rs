@@ -1,4 +1,4 @@
-//! `rustingstrata chat` for DeepSeek-V4.1: greedy, CUDA or Vulkan for the matvecs and expert staging, KV kept across turns.
+//! `rustystrata chat` for DeepSeek-V4.1: greedy, CUDA or Vulkan for the matvecs and expert staging, KV kept across turns.
 use super::forward::DsModel;
 use crate::{chat::{Msg, Template}, gguf::{Gguf, Value}, tokenizer::Tokenizer};
 use std::io::{BufRead, Write};
@@ -9,7 +9,7 @@ pub fn gpu_defaults() {
 }
 
 /// `gpu_defaults` for DeepSeek itself: without `--device` (STRATA_DS_DEVICES unset) it runs on every CUDA device, as
-/// `rustingstrata interface` does, so a second card adds VRAM for the expert cache instead of sitting idle.
+/// `rustystrata interface` does, so a second card adds VRAM for the expert cache instead of sitting idle.
 pub fn ds_defaults() {
     gpu_defaults();
     let cuda = std::env::var("STRATA_DS_BACKEND").map_or(true, |b| b == "cuda");
@@ -70,7 +70,7 @@ fn prompt(m: &DsModel, tok: &Tokenizer, text: &str, images: &[&str], path: Optio
     Ok((ids, features))
 }
 
-/// `rustingstrata generate`: raw prompt (no template), greedy, prints the continuation.
+/// `rustystrata generate`: raw prompt (no template), greedy, prints the continuation.
 pub fn generate(g: &Gguf, prompt: &str, n: usize) -> anyhow::Result<()> {
     generate_images(g, prompt, n, &[], None)
 }
@@ -161,7 +161,7 @@ fn ctx_limit(g: &Gguf) -> usize {
         .or_else(|| g.meta.get(&format!("{arch}.context_length")).and_then(Value::as_u64).map(|v| v as usize)).unwrap_or(usize::MAX))
 }
 
-/// The chat of `rustingstrata serve` for DeepSeek (see `serve::Own`): one request at a time, JSON or SSE.
+/// The chat of `rustystrata serve` for DeepSeek (see `serve::Own`): one request at a time, JSON or SSE.
 /// Earlier reasoning is kept by default, like llama-server (`chat_template_kwargs.preserve_thinking:false` drops it).
 /// ponytail: greedy only; the KV cache is reused only when the new prompt extends the last sequence.
 pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Result<crate::serve::Own<'a>> {

@@ -240,7 +240,7 @@ pub struct Sampler {
     pub repeat: f32,
     /// llama.cpp `penalty_last_n`, the window of `repeat`, `presence` and `frequency` (as llama.cpp): 0 turns them
     /// off, a negative value takes the whole reply. Counted over the whole reply, a frequency penalty of 0.2 took
-    /// 10 logits from a comma used 50 times: a long reply lost its common tokens and broke apart (#175).
+    /// 10 logits from a comma used 50 times: a long reply lost its common tokens and broke apart (RustingStrata#175).
     pub last_n: i32,
     /// DRY ("don't repeat yourself") multiplier; 0 is off. A token that would extend a sequence of `n >=
     /// dry_allowed` tokens that already appeared in the reply loses `dry_mult * dry_base^(n - dry_allowed)` of logit.
@@ -492,7 +492,7 @@ impl Sampler {
             i
         } else if let Some(c) = self.limit.take() {
             // As llama.cpp: draw without the grammar, and mask the whole vocabulary and draw again only when the
-            // grammar refuses that token. The mask walks every token, so doing it each step costs ~100 ms (#162).
+            // grammar refuses that token. The mask walks every token, so doing it each step costs ~100 ms (RustingStrata#162).
             let mut l = self.penalized(logits).unwrap_or_else(|| logits.to_vec());
             c.add_bias(&mut l);
             let mut i = self.draw(&self.cands(&l));

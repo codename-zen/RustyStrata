@@ -3,9 +3,9 @@
 //! Decoder tests need `/usr/bin/ffmpeg` and `/usr/bin/ffprobe`; encoder tests need the Qwen4 mmproj
 //! (`STRATA_QWEN4_MMPROJ`, the tests skip without it). Clips are generated with ffmpeg into a temp dir and kept between runs.
 
-use rusting_strata::vision::video::{self, FrameReader, VideoSource};
-use rusting_strata::vision::projector::qwen3vl_patch_embed;
-use rusting_strata::vision::{PreprocessedImage, VisionProjector};
+use rustystrata::vision::video::{self, FrameReader, VideoSource};
+use rustystrata::vision::projector::qwen3vl_patch_embed;
+use rustystrata::vision::{PreprocessedImage, VisionProjector};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -15,7 +15,7 @@ fn have_ffmpeg() -> bool {
 }
 
 fn dir() -> PathBuf {
-    let d = std::env::temp_dir().join("rustingstrata-video-tests");
+    let d = std::env::temp_dir().join("rustystrata-video-tests");
     std::fs::create_dir_all(&d).expect("create scratch dir");
     d
 }
@@ -223,7 +223,7 @@ fn encoder_frame0_uses_the_first_kernel() {
     let mut bias = vec![0f32; n_embd];
     p.model.tensor("v.patch_embd.bias").unwrap().row(0, &mut bias);
     // Frame b is all-zero, so only the `.weight` term contributes.
-    let want = rusting_strata::weights::dot(&row0, &patch) + bias[0];
+    let want = rustystrata::weights::dot(&row0, &patch) + bias[0];
     let got = qwen3vl_patch_embed(&p, &a, Some(&z)).unwrap()[0];
     assert!((got - want).abs() <= 1e-3, "frame 0 kernel: {got} vs {want}");
 }
@@ -246,7 +246,7 @@ fn clip_25_frames() -> PathBuf {
     ])
 }
 
-fn assert_groups(input: &rusting_strata::vision::VideoInput, stamps: &[&str], dim: usize) {
+fn assert_groups(input: &rustystrata::vision::VideoInput, stamps: &[&str], dim: usize) {
     assert_eq!(input.groups.len(), stamps.len(), "group count");
     for (g, (group, stamp)) in input.groups.iter().zip(stamps).enumerate() {
         assert_eq!(&group.stamp, stamp, "group {g} stamp");
@@ -262,7 +262,7 @@ fn e2e_video_groups_and_stamps() {
     let Some(p) = mmproj() else { return };
     let dim = p.cfg().projection_dim;
     let d = std::time::Instant::now();
-    let input = rusting_strata::vision::encode_video(&p, &VideoSource::Path(test_pattern())).unwrap();
+    let input = rustystrata::vision::encode_video(&p, &VideoSource::Path(test_pattern())).unwrap();
     let stamps = ["<0.3 seconds>", "<1.4 seconds>", "<2.6 seconds>"];
     assert_groups(&input, &stamps, dim);
     eprintln!("3 s clip: {} groups of 10x8 in {:.1} s", input.groups.len(), d.elapsed().as_secs_f64());
@@ -273,7 +273,7 @@ fn e2e_lone_last_frame() {
     if !have_ffmpeg() { eprintln!("skip: no /usr/bin/ffmpeg"); return; }
     let Some(p) = mmproj() else { return };
     let dim = p.cfg().projection_dim;
-    let input = rusting_strata::vision::encode_video(&p, &VideoSource::Path(clip_25_frames())).unwrap();
+    let input = rustystrata::vision::encode_video(&p, &VideoSource::Path(clip_25_frames())).unwrap();
     // 25 frames at 10 fps: n = 5 samples, groups of 2, 2, 1; the lone last frame is encoded as a still.
     assert_groups(&input, &["<0.3 seconds>", "<1.5 seconds>", "<2.4 seconds>"], dim);
 }
@@ -286,7 +286,7 @@ fn layout_matches_encode_from_bytes() {
     for path in [test_pattern(), clip_25_frames()] {
         let src = bytes_source(&path);
         let layout = video::layout(&p, &src).unwrap();
-        let input = rusting_strata::vision::encode_video(&p, &src).unwrap();
+        let input = rustystrata::vision::encode_video(&p, &src).unwrap();
         let stamps: Vec<String> = input.groups.iter().map(|g| g.stamp.clone()).collect();
         assert_eq!(layout.stamps, stamps, "{}", path.display());
         assert!(input.groups.iter().all(|g| (g.nx, g.ny) == layout.grid));
@@ -298,10 +298,10 @@ fn layout_matches_encode_from_bytes() {
 fn tokenizer_video_prompt_layout() {
     if !have_ffmpeg() { eprintln!("skip: no /usr/bin/ffmpeg"); return; }
     let Some(p) = mmproj() else { return };
-    let input = rusting_strata::vision::encode_video(&p, &VideoSource::Path(test_pattern())).unwrap();
+    let input = rustystrata::vision::encode_video(&p, &VideoSource::Path(test_pattern())).unwrap();
     let tok_path = match std::env::var("STRATA_QWEN4") { Ok(p) => p, Err(_) => { eprintln!("skip: STRATA_QWEN4 unset"); return; } };
-    let g = rusting_strata::gguf::Gguf::open(Path::new(&tok_path)).expect("open tokenizer gguf");
-    let tok = rusting_strata::tokenizer::Tokenizer::from_gguf(&g).expect("tokenizer");
+    let g = rustystrata::gguf::Gguf::open(Path::new(&tok_path)).expect("open tokenizer gguf");
+    let tok = rustystrata::tokenizer::Tokenizer::from_gguf(&g).expect("tokenizer");
     for t in ["<|vision_start|>", "<|vision_end|>", "<|image_pad|>"] {
         assert!(tok.token_id(t).is_some(), "missing {t}");
     }
@@ -309,7 +309,7 @@ fn tokenizer_video_prompt_layout() {
     let grids: Vec<(usize, usize)> = input.groups.iter().map(|g| (g.nx, g.ny)).collect();
     let before = "Describe the video.";
     let after = " What happens?";
-    let prompt = rusting_strata::vision::video::video_prompt(&tok, before, &stamps, after, &grids).unwrap();
+    let prompt = rustystrata::vision::video::video_prompt(&tok, before, &stamps, after, &grids).unwrap();
     // Every stamp is its own piece: the ids of the three stamps, plus the vision tokens and the two texts.
     let s: usize = stamps.iter().map(|s| tok.encode(s).unwrap().len()).sum();
     let n_text = tok.encode(before).unwrap().len() + tok.encode(after).unwrap().len();

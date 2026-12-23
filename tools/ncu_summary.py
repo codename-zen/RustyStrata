@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Aggregate `ncu --csv --page raw` DRAM metrics per kernel (M2-T5, issue #30).
+"""Aggregate `ncu --csv --page raw` DRAM metrics per kernel (M2-T5, V100 port issue 30).
 
 Usage: python3 -I tools/ncu_summary.py <raw.csv> [--tokens N] [--peak 898.0]
 
 Input: the CSV produced by `tools/ncu_gemv.sh` (one row per kernel launch and metric). Output: one line per
 kernel family with launches, DRAM bytes read, summed kernel time, achieved GB/s and the mean
 `dram__throughput.avg.pct_of_peak_sustained_elapsed`; then the total against the analytic per-token byte budget of
-issue #30 (1.7313 GB, dense 81 % / routed experts 19 %).
+V100 port issue 30 (1.7313 GB, dense 81 % / routed experts 19 %).
 
 Missing metrics are reported, never invented: on Volta/driver 580 a counter may not be collected, in which case the
 summary falls back to whatever bytes/time columns are present (and says so).
@@ -17,7 +17,7 @@ import csv
 import sys
 
 PEAK_GBS = 898.0  # V100-SXM2-32GB: 2 x 877 MHz x 4096 bit / 8
-BUDGET_GB = 1.7313  # per decode token, issue #30
+BUDGET_GB = 1.7313  # per decode token, V100 port issue 30
 BUDGET_DENSE = 0.81
 BUDGET_MOE = 0.19
 

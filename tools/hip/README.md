@@ -1,7 +1,7 @@
 # HIP micro-benchmarks
 
 Device-side probes for the HIP backend (`docs/HIP.md`). Build and run with the ROCm compiler; they need no model and
-no RustingStrata binary:
+no RustyStrata binary:
 
 ```sh
 hipcc --offload-arch=gfx1201 -O3 wmma_rate.cpp -o wmma_rate && ./wmma_rate

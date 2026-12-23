@@ -103,7 +103,7 @@ impl Conn {
                 Conn::Http { agent, url: url.clone(), headers: headers.clone(), session: None, protocol: VERSION.into() }
             }
         };
-        let init = c.rpc(1, "initialize", json!({"protocolVersion": VERSION, "capabilities": {}, "clientInfo": {"name": "rustingstrata", "version": env!("CARGO_PKG_VERSION")}}))?;
+        let init = c.rpc(1, "initialize", json!({"protocolVersion": VERSION, "capabilities": {}, "clientInfo": {"name": "rustystrata", "version": env!("CARGO_PKG_VERSION")}}))?;
         if let Some(v) = init.get("protocolVersion").filter(|v| !v.is_null()) {
             let Some(v) = v.as_str().filter(|s| SUPPORTED_VERSIONS.contains(s)) else {
                 bail!("unsupported MCP protocolVersion {v}");

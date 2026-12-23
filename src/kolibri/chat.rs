@@ -1,4 +1,4 @@
-//! `rustingstrata generate|chat|serve` for Kolibri 1.1: greedy, CUDA for the matvecs and expert staging, KV kept across turns.
+//! `rustystrata generate|chat|serve` for Kolibri 1.1: greedy, CUDA for the matvecs and expert staging, KV kept across turns.
 use super::forward::KolibriModel;
 use crate::{chat::{Json, Msg}, gguf::Gguf, tokenizer::Tokenizer};
 use std::io::{BufRead, Write};
@@ -129,7 +129,7 @@ fn show(s: &str) -> bool {
     std::io::stdout().flush().is_ok()
 }
 
-/// `rustingstrata generate`: raw prompt (no template), greedy, prints the continuation.
+/// `rustystrata generate`: raw prompt (no template), greedy, prints the continuation.
 pub fn generate(g: &Gguf, prompt: &str, n: usize) -> anyhow::Result<()> {
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
@@ -181,7 +181,7 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool) -> anyhow::
     Ok(())
 }
 
-/// The chat of `rustingstrata serve` for Kolibri 1.1 (see `serve::Own`): one request at a time, JSON or SSE.
+/// The chat of `rustystrata serve` for Kolibri 1.1 (see `serve::Own`): one request at a time, JSON or SSE.
 /// ponytail: greedy only; thinking arrives inside `content` up to `</think>` (split it into
 /// `reasoning_content` when a client needs that); the KV cache is reused only when the new prompt extends the last
 /// sequence.

@@ -158,7 +158,7 @@ impl Msg {
     pub fn new(role: &str, content: &str) -> Msg { Msg { role: role.into(), content: content.into(), reasoning: None, calls: vec![], images: vec![], texts: None } }
 
     /// Parses one OpenAI message. Roles are limited to the ones the templates know, because the role goes into the
-    /// prompt verbatim. OpenAI's `developer` role means `system` and is read as one (#136).
+    /// prompt verbatim. OpenAI's `developer` role means `system` and is read as one (RustingStrata#136).
     pub fn from_json(m: &Json) -> anyhow::Result<Msg> {
         let role = m.get("role").as_str().context("message without role")?;
         let role = if role == "developer" { "system" } else { role };
@@ -782,7 +782,7 @@ impl Template {
                             s += &format!("\n<tool_response>\n{c}\n</tool_response>");
                             tool_end(&mut s, i);
                         }
-                        // Qwen's own template refuses a later system message; dropping it lost text without a word (#143).
+                        // Qwen's own template refuses a later system message; dropping it lost text without a word (RustingStrata#143).
                         _ => s += &format!("<|im_start|>system\n{c}<|im_end|>\n"),
                     }
                 }

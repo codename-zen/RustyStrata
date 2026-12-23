@@ -417,7 +417,7 @@ impl<'a> Weights<'a> {
             }
         }
         // Each target becomes an F32 copy: a dense model with every projection targeted needs 4 bytes a weight
-        // (about 100 GB for 27B), which swapped for minutes with no message (issue #142). Refuse that up front.
+        // (about 100 GB for 27B), which swapped for minutes with no message (RustingStrata#142). Refuse that up front.
         let mut names: Vec<&String> = todo.iter().map(|t| t.1).collect();
         names.sort();
         names.dedup();
@@ -480,7 +480,7 @@ fn madvise(p: usize, n: usize, advice: i32) {
 fn madvise(_: usize, _: usize, _: i32) {}
 
 /// `STRATA_MLOCK_EXPERTS` set and not "0". Linux only: elsewhere `mlock` is a no-op, and on Windows the expert pages
-/// registered with the device then failed their staging copies (CUDA_ERROR_INVALID_VALUE in a long prefill, #263).
+/// registered with the device then failed their staging copies (CUDA_ERROR_INVALID_VALUE in a long prefill, RustingStrata#263).
 pub fn mlock_experts_asked() -> bool {
     std::env::var_os("STRATA_MLOCK_EXPERTS").is_some_and(|v| v != "0")
 }
@@ -509,7 +509,7 @@ pub fn munlock(_: usize, _: usize) {}
 
 /// Windows counts the file pages a process has touched as its memory, so a model on the card looked loaded twice in
 /// Task Manager. Emptying the working set after the upload leaves the pages in the file cache; the ones the CPU still
-/// reads come back on use (issue #100).
+/// reads come back on use (RustingStrata#100).
 pub fn trim_working_set() {
     #[cfg(windows)]
     {
@@ -579,7 +579,7 @@ pub fn fits_ram() -> bool {
 
 /// Whether `path` is on a network file system (SMB, NFS, 9p, Ceph, Gluster or a FUSE mount), from
 /// `/proc/self/mountinfo`. `preload` asks for the whole file at once: a server on the network then gets every read
-/// together, and they take the link from all other programs (issue #94). So such a file is read when its pages are
+/// together, and they take the link from all other programs (RustingStrata#94). So such a file is read when its pages are
 /// touched. `STRATA_PRELOAD=1` reads it ahead all the same.
 pub fn net_fs(path: &std::path::Path) -> bool {
     if std::env::var_os("STRATA_PRELOAD").is_some() { return false; }
@@ -611,7 +611,7 @@ fn fs_type_in<'m>(p: &std::path::Path, mounts: &'m str) -> Option<&'m str> {
 
 /// `p` is on a btrfs mount with `compress` or `compress-force` (the CachyOS default). A model that does not fit in RAM
 /// re-reads expert pages from the drive, and each re-read decompresses: on a 7900 XTX + 9800X3D the CPU worker took
-/// 11.6-12.3 ms a token instead of 5.4 on XFS, decode 48-78 tok/s instead of 76-86 (issue #168).
+/// 11.6-12.3 ms a token instead of 5.4 on XFS, decode 48-78 tok/s instead of 76-86 (RustingStrata#168).
 fn btrfs_compressed_in(p: &std::path::Path, mounts: &str) -> bool {
     mount_line(p, mounts).and_then(|l| l.split_once(" - ")).is_some_and(|(_, b)| {
         let mut f = b.split(' ');
@@ -619,7 +619,7 @@ fn btrfs_compressed_in(p: &std::path::Path, mounts: &str) -> bool {
     })
 }
 
-/// The file has `chattr +m` (no compression) or `+C` (no copy-on-write, which btrfs never compresses) set (issue #177).
+/// The file has `chattr +m` (no compression) or `+C` (no copy-on-write, which btrfs never compresses) set (RustingStrata#177).
 #[cfg(target_os = "linux")]
 fn uncompressed_file(p: &std::path::Path) -> bool {
     use std::os::fd::AsRawFd;
@@ -648,7 +648,7 @@ pub fn warn_compressed_fs(path: &std::path::Path) {
 /// Rows of a mapped table read from its file with `pread` and `O_DIRECT`, past the page cache and the file system's
 /// own readahead. On ZFS a page fault in the mapped Flash-Next n-gram table starts ZFS's prefetch (up to 64 MB by
 /// default), which no madvise reaches: a few scattered rows a token then read about 40 times the bytes they need
-/// (issue #132). `STRATA_DIRECT_ROWS=1` reads this way on any file system, `0` never; by default on ZFS when the model
+/// (RustingStrata#132). `STRATA_DIRECT_ROWS=1` reads this way on any file system, `0` never; by default on ZFS when the model
 /// does not fit in RAM (when it fits, the preload keeps the table in the page cache).
 // Only Linux opens one (O_DIRECT); elsewhere `open` returns `None`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -921,7 +921,7 @@ pub fn preload_file(b: &[u8], path: &std::path::Path, read: bool) -> Option<Prel
 
 /// Counts a newly mapped model file; with `read`, when the files fit in RAM (`fits_ram`), a background thread starts
 /// reading it into the page cache, so experts that run on the CPU do not wait for the drive on their first use
-/// (issue #49).
+/// (RustingStrata#49).
 pub fn preload(b: &[u8], read: bool) {
     #[cfg(test)]
     THREAD_PRELOAD.with(|c| {

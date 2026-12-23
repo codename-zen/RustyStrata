@@ -53,7 +53,7 @@ impl Hy4Config {
         let arr_u = |s: &str| -> anyhow::Result<Vec<u64>> {
             g.get(&k(s))?.as_arr().with_context(|| k(s))?.iter().map(|v| v.as_u64().with_context(|| k(s))).collect()
         };
-        // `block_count` also counts the MTP draft blocks at the end, which have no hyper-connections (#160); the
+        // `block_count` also counts the MTP draft blocks at the end, which have no hyper-connections (RustingStrata#160); the
         // per-layer arrays cover every block.
         let n_blocks = u("block_count")?;
         let n_nextn = g.meta.get(&k("nextn_predict_layers")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;

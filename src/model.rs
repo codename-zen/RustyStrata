@@ -2187,7 +2187,7 @@ mod tests {
 
     #[test]
     fn load_llamacpp_dflash2_aux_gguf() {
-        let dir = std::env::temp_dir().join(format!("rusting_strata_llamacpp_dflash_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rustystrata_llamacpp_dflash_{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
 

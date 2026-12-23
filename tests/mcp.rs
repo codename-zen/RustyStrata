@@ -1,4 +1,4 @@
-use rusting_strata::mcp::{Hub, Spec, parse};
+use rustystrata::mcp::{Hub, Spec, parse};
 use serde_json::json;
 
 const ECHO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mcp_echo.py");

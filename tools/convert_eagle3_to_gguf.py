@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Convert HuggingFace LlamaForCausalLMEagle3 checkpoints to GGUF v3 for RustingStrata.
+"""Convert HuggingFace LlamaForCausalLMEagle3 checkpoints to GGUF v3 for RustyStrata.
 
-Preserves 2D linear weights in native BF16 (matching RustingStrata's Vulkan/CPU
+Preserves 2D linear weights in native BF16 (matching RustyStrata's Vulkan/CPU
 BF16 kernels with zero dequantization loss), converts 1D norms to F32, keeps Q/K
 projections in HuggingFace NeoX half-split order (`eagle3.rope.neox = true`),
 and stores `d2t` as absolute target vocabulary IDs (I32).

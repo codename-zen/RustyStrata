@@ -3,8 +3,8 @@
 //! `cargo test --release --test moe_probe -- --ignored --nocapture`. `STRATA_RPW_MOE` / `STRATA_GEMV_BLOCK_MOE` apply.
 mod common;
 use common::{down, up};
-use rusting_strata::backend::{Backend, GpuTensor};
-use rusting_strata::quant::GgmlType;
+use rustystrata::backend::{Backend, GpuTensor};
+use rustystrata::quant::GgmlType;
 
 fn data(ty: GgmlType, rows: usize, cols: usize, seed: u32) -> Vec<u8> {
     let mut s = seed.wrapping_mul(2654435761) | 1;

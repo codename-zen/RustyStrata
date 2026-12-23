@@ -1,22 +1,22 @@
 use clap::{Args, Parser, Subcommand};
 use anyhow::Context;
-use rusting_strata::{kazet, memory};
-use rusting_strata::calibrate::{self, KnobSpec, Knobs, Measurement, Objective, SearchConfig, Workload};
+use rustystrata::{kazet, memory};
+use rustystrata::calibrate::{self, KnobSpec, Knobs, Measurement, Objective, SearchConfig, Workload};
 use std::cell::RefCell;
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicUsize;
-use rusting_strata::{detail, say, term};
-use rusting_strata::model::{Model, State};
-use rusting_strata::{backend, gpu_model::{GpuModel, rpc::Remote}};
-use rusting_strata::{config::ModelConfig, gguf::Gguf, hf, ops, ops::{Sampler, dry_breakers, seed}, quant::GgmlType, serve, tokenizer::Tokenizer};
-use rusting_strata::chat::{Hold, Jinja, Msg, Template, Think};
-use rusting_strata::vision::{self, VisionProjector};
+use rustystrata::{detail, say, term};
+use rustystrata::model::{Model, State};
+use rustystrata::{backend, gpu_model::{GpuModel, rpc::Remote}};
+use rustystrata::{config::ModelConfig, gguf::Gguf, hf, ops, ops::{Sampler, dry_breakers, seed}, quant::GgmlType, serve, tokenizer::Tokenizer};
+use rustystrata::chat::{Hold, Jinja, Msg, Template, Think};
+use rustystrata::vision::{self, VisionProjector};
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::{collections::BTreeMap, net::{TcpListener, TcpStream}, sync::atomic::Ordering::Relaxed, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime}};
 
 #[derive(Parser)]
-#[command(name = "rustingstrata", version, about = "Rust inference engine for Qwen3.5/3.6-family GGUF models")]
+#[command(name = "rustystrata", version, about = "Rust inference engine for Qwen3.5/3.6-family GGUF models")]
 struct Cli {
     /// Without a command, strata serves the chat page on 127.0.0.1:8080 on the GPU (else the CPU) and opens it in
     /// the browser.
@@ -280,7 +280,7 @@ struct Engine {
     /// on a slow PCIe link fewer layers) [default: in proportion to free VRAM].
     #[arg(long)]
     split: Option<String>,
-    /// Run the first layers on RustingStrata workers at HOST:PORT (see docs/RPC.md).
+    /// Run the first layers on RustyStrata workers at HOST:PORT (see docs/RPC.md).
     #[arg(long, value_delimiter = ',')]
     rpc: Vec<String>,
     /// Prompts shorter than this skip the batched prefill [default: from `strata calibrate`, else 32].
@@ -305,7 +305,7 @@ struct Engine {
     /// The sampling values the loaded GGUF's `general.sampling.*` supplied (`Sampling`, set before its sampler is
     /// built); empty for a model that has none or a command with no GGUF.
     #[arg(skip)]
-    sampling: rusting_strata::sampling::Sampling,
+    sampling: rustystrata::sampling::Sampling,
 }
 
 /// Resolve the independent K and V cache types. `--kv` supplies both unless `--k`/`--v` override a half.
@@ -325,7 +325,7 @@ mod kv_host_tests {
     use super::parse_kv_host;
     #[test]
     fn kv_host_switches_back_to_the_environment() {
-        use rusting_strata::host_attn::{on_host, set_kv_host};
+        use rustystrata::host_attn::{on_host, set_kv_host};
         let before = on_host(0);
         set_kv_host(Some("all"));
         assert!(on_host(0));
@@ -723,24 +723,24 @@ impl Engine {
     }
 
     fn open_model_with_defer(&mut self, path: &Path, defer_preload: bool) -> anyhow::Result<Gguf> {
-        let g = Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
+        let g = Gguf::open_with_moe_options(path, rustystrata::gguf::MoeOptions {
             arena: self.arena, pin: self.pin, prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
             defer_preload,
         })?;
         if kazet::is(&g) {
-            self.ctx = rusting_strata::ctx_limit(kazet::WINDOW);
+            self.ctx = rustystrata::ctx_limit(kazet::WINDOW);
             anyhow::ensure!(self.rpc.is_empty() && self.aux_model_path().is_none() && self.lora.is_empty()
                 && self.mtp.unwrap_or(0) == 0, "Kaze-T1 does not support RPC, speculative decoding or LoRA");
             if self.gpu { say!("Kaze-T1 runs on CPU"); self.gpu = false; }
             return Ok(g);
         }
-        if !self.rpc.is_empty() && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| rusting_strata::config::OWN_ARCHS.contains(&a)) {
+        if !self.rpc.is_empty() && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| rustystrata::config::OWN_ARCHS.contains(&a)) {
             anyhow::bail!("--rpc needs a Qwen-family model");
         }
         // A model without an MTP head takes the head file next to it, unless a draft file is given or `--mtp 0`.
         if self.gpu && self.aux_model_path().is_none() && self.mtp != Some(0) && !model_has_mtp(&g, false)
-            && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| !rusting_strata::config::OWN_ARCHS.contains(&a))
+            && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| !rustystrata::config::OWN_ARCHS.contains(&a))
             && let Some(p) = find_mtp_head(path, &g) {
             say!("MTP head: {}", p.display());
             self.mtp_model = Some(p);
@@ -748,7 +748,7 @@ impl Engine {
         }
         // PTQ1 repacking and tokenization can start Rayon before runner gets control.
         if self.fast_cpu && !self.gpu && g.get("general.architecture").ok().and_then(|v| v.as_str())
-            .is_some_and(|arch| !rusting_strata::config::OWN_ARCHS.contains(&arch)) {
+            .is_some_and(|arch| !rustystrata::config::OWN_ARCHS.contains(&arch)) {
             let path_cal = calibration_path(path, "cuda", &self.device);
             let cal = read_calibration(path, &path_cal, false);  // `runner` reads it again and says why it is ignored
             if let Some(n) = self.worker_threads(&cal, true) { global_pool(n); }
@@ -836,10 +836,10 @@ impl Engine {
     /// `load_split_margins`. Also sets `--tail-skip`, which Inkling 2's CPU worker reads (it answers one request at a
     /// time).
     fn own_margin(&self) -> anyhow::Result<()> {
-        rusting_strata::backend::set_margin_floor(self.margin_given());
+        rustystrata::backend::set_margin_floor(self.margin_given());
         let mb = if self.margin_given() { vram_margins(&self.vram_margin, &self.device)? } else { vec![] };
-        rusting_strata::deepseek::mat::dev_set_margin_mb(&mb);
-        rusting_strata::cpu_worker::set_tail_skip(self.tail_skip);
+        rustystrata::deepseek::mat::dev_set_margin_mb(&mb);
+        rustystrata::cpu_worker::set_tail_skip(self.tail_skip);
         Ok(())
     }
 
@@ -850,20 +850,20 @@ impl Engine {
     /// before its forward opens the GPUs.
     fn own_reserve(&self, g: &Gguf) {
         let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) else { return };
-        if !rusting_strata::config::OWN_ARCHS.contains(&arch) { return; }
+        if !rustystrata::config::OWN_ARCHS.contains(&arch) { return; }
         if !self.margin_given() {
             // Inkling 2 and GigaChat 4 always sized their pool and budget with the 512 MB default; the others had none.
-            if rusting_strata::inkling2::is_arch(arch) || arch == rusting_strata::gigachat4::ARCH {
-                if let Ok(mb) = vram_margins(&self.margin_spec(), &self.device) { rusting_strata::deepseek::mat::dev_set_margin_mb(&mb); }
+            if rustystrata::inkling2::is_arch(arch) || arch == rustystrata::gigachat4::ARCH {
+                if let Ok(mb) = vram_margins(&self.margin_spec(), &self.device) { rustystrata::deepseek::mat::dev_set_margin_mb(&mb); }
             }
             return;
         }
         // What the engines read: `--ctx` through `crate::ctx_limit`, else the trained context (Hy4 and Raon default to
         // 32768 when the file does not say).
         let trained = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64()).map(|v| v as usize)
-            .unwrap_or(if arch == rusting_strata::hy4::ARCH || arch == rusting_strata::raon::ARCH { 32768 } else { self.ctx });
-        let ctx = rusting_strata::ctx_limit(trained);
-        rusting_strata::deepseek::mat::dev_set_reserve(rusting_strata::deepseek::mat::reserve_for(arch, ctx, own_chunk(arch)));
+            .unwrap_or(if arch == rustystrata::hy4::ARCH || arch == rustystrata::raon::ARCH { 32768 } else { self.ctx });
+        let ctx = rustystrata::ctx_limit(trained);
+        rustystrata::deepseek::mat::dev_set_reserve(rustystrata::deepseek::mat::reserve_for(arch, ctx, own_chunk(arch)));
     }
 
     /// Models on their own code path never call `Engine::runner`, the only place that reads a calibration file.
@@ -874,7 +874,7 @@ impl Engine {
         restore_calib_env();
         // The header only: a full open maps the other shards and `--ple` and says so, and `open_model` says it again.
         let Some(arch) = Gguf::arch(model) else { return };
-        if !rusting_strata::config::OWN_ARCHS.contains(&arch.as_str()) { return; }
+        if !rustystrata::config::OWN_ARCHS.contains(&arch.as_str()) { return; }
         // A CPU-only DeepSeek run has no GPU chunk to calibrate. Avoid opening a device
         // and compiling its kernels just to look for a calibration file.
         if arch == "deepseek41" && std::env::var("STRATA_DS_GPU").as_deref() == Ok("0") { return; }
@@ -981,7 +981,7 @@ impl Engine {
             }
         }
         if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
-        rusting_strata::host_attn::set_kv_host(self.kv_host.as_deref());
+        rustystrata::host_attn::set_kv_host(self.kv_host.as_deref());
         set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;  // read by Gpu::new and Vk::new
         let open = || backend::open_all(self.backend.as_deref(), &self.device);
         let bk = match self.gpu.then(open).transpose() {
@@ -995,7 +995,7 @@ impl Engine {
             v = serde_json::Value::Null;
         }
         if !v.is_null() { say!("calibration: {}", path.display()); }
-        else if bk.is_some() { say!("note: not calibrated on this machine, the defaults are used. Run `rustingstrata calibrate --model {}` once to tune them.", model.display()); }
+        else if bk.is_some() { say!("note: not calibrated on this machine, the defaults are used. Run `rustystrata calibrate --model {}` once to tune them.", model.display()); }
         let get = |k: &str| v[k].as_u64().map(|x| x as usize);
         if let Some(dp) = &self.draft_model {
             anyhow::ensure!(dp.exists(), "draft model path does not exist: {}", dp.display());
@@ -1071,20 +1071,20 @@ impl Engine {
         if self.tail_skip > 0 && parallel > 1 {
             say!("--tail-skip {} and --parallel {parallel}: not supported together, running every expert", self.tail_skip);
         }
-        rusting_strata::cpu_worker::set_tail_skip(if parallel > 1 { 0 } else { self.tail_skip });
+        rustystrata::cpu_worker::set_tail_skip(if parallel > 1 { 0 } else { self.tail_skip });
         if self.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }  // read by ExpertCache::new
         // Before the first weight is uploaded: fail if a pipeline these weight types need does not fit the device's
         // shared memory (Vulkan; a no-op elsewhere). No pipeline or model buffer exists yet.
-        let mut types = rusting_strata::gpu_model::gpu_weight_types(&m.w.g);
+        let mut types = rustystrata::gpu_model::gpu_weight_types(&m.w.g);
         if let Some(dm) = &m.draft_model {
-            for t in rusting_strata::gpu_model::gpu_weight_types(&dm.w.g) {
+            for t in rustystrata::gpu_model::gpu_weight_types(&dm.w.g) {
                 if !types.contains(&t) {
                     types.push(t);
                 }
             }
         }
         for b in &bk { b.preflight(&types, false)?; }
-        rusting_strata::backend::set_margin_floor(self.margin_given());
+        rustystrata::backend::set_margin_floor(self.margin_given());
         let margins = vram_margins(&self.margin_spec(), &self.device)?.into_iter().map(|mb| mb << 20).collect::<Vec<_>>();
         if (ngram_cfg.is_enabled() || m.cfg.dflash.is_some() || m.draft_model.is_some()) && self.parallel <= 1 {
             unsafe { std::env::set_var("STRATA_SPEC_SNAP", "1") };
@@ -1156,7 +1156,7 @@ impl Engine {
         }
         if ngram_cfg.is_enabled() && self.parallel <= 1 {
             let tok = Tokenizer::from_gguf(&m.w.g).ok();
-            g.ngram = Some(rusting_strata::ngram::NgramDrafter::new(ngram_cfg, tok.as_ref())?);
+            g.ngram = Some(rustystrata::ngram::NgramDrafter::new(ngram_cfg, tok.as_ref())?);
         }
         // ponytail: no host copies of saved states with --rpc, the workers cannot take them back.
         if !self.rpc.is_empty() { self.cache_ram = 0; }
@@ -1179,13 +1179,13 @@ impl Engine {
     /// the first local layer, and the local devices' shares.
     #[allow(clippy::type_complexity)]
     fn rpc_load(&self, m: &Model<'_>, bk: &[Box<dyn backend::Backend>], k: usize) -> anyhow::Result<(Vec<(Remote, usize, usize)>, usize, Option<Vec<f64>>)> {
-        rusting_strata::gpu_model::rpc::refuse(m)?;
+        rustystrata::gpu_model::rpc::refuse(m)?;
         let hash = m.w.g.header_hash();
         let mut conns = vec![];
         for a in &self.rpc {
             let mut r = Remote::connect(a)?;
             let h = r.hello()?;
-            rusting_strata::gpu_model::rpc::check_model(a, &h, hash)?;
+            rustystrata::gpu_model::rpc::check_model(a, &h, hash)?;
             detail!("worker {a}: {} {} ({}), {} MB free", h.backend, h.device, h.n_layer, h.free_vram >> 20);
             conns.push((r, h.free_vram as f64));
         }
@@ -1194,7 +1194,7 @@ impl Engine {
             Some(s) => s,
             None => conns.iter().map(|c| Ok(c.1)).chain(bk.iter().map(|b| Ok(b.mem_info()?.0 as f64))).collect::<anyhow::Result<Vec<_>>>()?,
         };
-        let ends = rusting_strata::gpu_model::split_ends(&share, m.cfg.n_layer);
+        let ends = rustystrata::gpu_model::split_ends(&share, m.cfg.n_layer);
         let start = ends[self.rpc.len()];
         anyhow::ensure!(start < m.cfg.n_layer, "this machine gets no layers (see --split)");
         let (kk, kv) = effective_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
@@ -1209,11 +1209,11 @@ impl Engine {
         Ok((out, start, (bk.len() > 1).then(|| share[self.rpc.len()..].to_vec())))
     }
 
-    fn ngram_config(&self) -> anyhow::Result<rusting_strata::ngram::NgramConfig> {
-        let types = rusting_strata::ngram::SpecType::parse_list(&self.spec_type)?;
-        anyhow::ensure!((1..=rusting_strata::cpu_worker::TMAX - 1).contains(&self.spec_draft_n_max),
-            "--spec-draft-n-max {}: must be between 1 and {}", self.spec_draft_n_max, rusting_strata::cpu_worker::TMAX - 1);
-        Ok(rusting_strata::ngram::NgramConfig {
+    fn ngram_config(&self) -> anyhow::Result<rustystrata::ngram::NgramConfig> {
+        let types = rustystrata::ngram::SpecType::parse_list(&self.spec_type)?;
+        anyhow::ensure!((1..=rustystrata::cpu_worker::TMAX - 1).contains(&self.spec_draft_n_max),
+            "--spec-draft-n-max {}: must be between 1 and {}", self.spec_draft_n_max, rustystrata::cpu_worker::TMAX - 1);
+        Ok(rustystrata::ngram::NgramConfig {
             types,
             draft_max: self.spec_draft_n_max,
             size_n: self.spec_ngram_size_n.max(1),
@@ -1234,8 +1234,8 @@ impl Engine {
             dry_base: self.dry_base, dry_allowed: self.dry_allowed_length, ..Sampler::greedy() }
     }
     /// The sampling flags that were given, for `Sampling::resolve` (the ones that were not keep `None`).
-    fn sampling_flags(&self) -> rusting_strata::sampling::Sampling {
-        rusting_strata::sampling::Sampling { temp: self.temp, top_k: self.top_k, top_p: self.top_p, min_p: self.min_p,
+    fn sampling_flags(&self) -> rustystrata::sampling::Sampling {
+        rustystrata::sampling::Sampling { temp: self.temp, top_k: self.top_k, top_p: self.top_p, min_p: self.min_p,
             repeat: self.repeat_penalty, last_n: self.penalty_last_n }
     }
     /// Take the sampling defaults of a loaded GGUF (`general.sampling.*`) for the samplers built from here on, and
@@ -1243,11 +1243,11 @@ impl Engine {
     /// `STRATA_VERBOSE`). Models with their own decoder (`config::OWN_ARCHS`, except Inkling 2 and NemoChonk) decode greedily and
     /// never read the sampler, so they print neither line.
     fn take_sampling(&mut self, g: &Gguf) {
-        self.sampling = rusting_strata::sampling::Sampling::from_meta(&g.meta);
+        self.sampling = rustystrata::sampling::Sampling::from_meta(&g.meta);
         let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
-        if rusting_strata::config::OWN_ARCHS.contains(&arch) && !rusting_strata::inkling2::is_arch(arch) && arch != rusting_strata::nemochonk::ARCH { return; }
+        if rustystrata::config::OWN_ARCHS.contains(&arch) && !rustystrata::inkling2::is_arch(arch) && arch != rustystrata::nemochonk::ARCH { return; }
         if let Some(line) = self.sampling.describe() { say!("{line}"); }
-        if let Some(line) = self.sampling_flags().resolve(&self.sampling).warning { rusting_strata::detail!("{line}"); }
+        if let Some(line) = self.sampling_flags().resolve(&self.sampling).warning { rustystrata::detail!("{line}"); }
     }
     fn chunk(&self) -> usize {
         match self.chunk { Some(ChunkArg::Fixed(n)) => n, Some(ChunkArg::Dynamic) => auto_min_chunk(self.ctx), None => 4096 }
@@ -1290,12 +1290,12 @@ impl Engine {
     /// Says which draft options do nothing for a model outside the main engine (`config::OWN_ARCHS`).
     fn own_warn(&self, g: &Gguf) {
         let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) else { return };
-        if !rusting_strata::config::OWN_ARCHS.contains(&arch) { return; }
+        if !rustystrata::config::OWN_ARCHS.contains(&arch) { return; }
         if !self.lora.is_empty() { say!("warning: '{arch}' models do not apply LoRA adapters: --lora is ignored"); }
         let mtp = self.mtp.is_some_and(|n| n > 0) || self.mtp_model.is_some();
         // GigaChat 4 drafts one token a step with the MTP block of its own file.
-        if arch == rusting_strata::gigachat4::ARCH {
-            rusting_strata::gigachat4::MTP.store(self.mtp.is_some_and(|n| n > 0), std::sync::atomic::Ordering::Relaxed);
+        if arch == rustystrata::gigachat4::ARCH {
+            rustystrata::gigachat4::MTP.store(self.mtp.is_some_and(|n| n > 0), std::sync::atomic::Ordering::Relaxed);
             if self.mtp.is_some_and(|n| n > 1) { say!("warning: '{arch}' models draft one MTP token a step: --mtp counts as 1"); }
             if self.mtp_model.is_some() || self.draft_model.is_some() || self.spec_type != "none" {
                 say!("warning: '{arch}' models draft only with the MTP block of the file: --mtp-model, --draft-model and --spec-type are ignored");
@@ -1303,13 +1303,13 @@ impl Engine {
             return;
         }
         // Muse Glimmer drafts with its bundled DFlash2 file (`--draft-model`); it has no MTP head or n-grams.
-        if arch == rusting_strata::muse_glimmer::ARCH {
+        if arch == rustystrata::muse_glimmer::ARCH {
             if mtp { say!("warning: '{arch}' models have no MTP drafts: --mtp and --mtp-model are ignored"); }
             if self.spec_type != "none" { say!("warning: '{arch}' models do not support --spec-type: ignored"); }
             return;
         }
         // Inkling 2 drafts with a DSpark file (`--draft-model`) and with n-grams (`--spec-type`); it has no MTP head.
-        if rusting_strata::inkling2::is_arch(arch) {
+        if rustystrata::inkling2::is_arch(arch) {
             if mtp { say!("warning: '{arch}' models have no MTP drafts: --mtp and --mtp-model are ignored"); }
         } else if mtp || self.draft_model.is_some() || self.spec_type != "none" {
             say!("warning: '{arch}' models decode without drafts: --mtp, --mtp-model, --draft-model and --spec-type are ignored");
@@ -1594,7 +1594,7 @@ fn media_grids(mmproj: &Path, images: &[String], keep_raw: bool) -> anyhow::Resu
     let mut m = Media { grids: vec![], hashes: vec![], owner: vec![], group: vec![], stamps: vec![], raw: vec![] };
     for (si, src) in images.iter().enumerate() {
         let key = image_key(mmproj, src);
-        if let Some(url) = rusting_strata::chat::video_source(src) {
+        if let Some(url) = rustystrata::chat::video_source(src) {
             let cached = {
                 let mut c = VIDEO_LAYOUT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
                 c.iter().position(|e| e.0 == key).map(|i| { let e = c.remove(i).unwrap(); c.push_front(e.clone()); e.1 })
@@ -1704,7 +1704,7 @@ where
         let mut videos_done: Vec<usize> = Vec::new();
         for &i in &unique {
             let si = media.owner[i];
-            if let Some(url) = rusting_strata::chat::video_source(&images[si]) {
+            if let Some(url) = rustystrata::chat::video_source(&images[si]) {
                 if videos_done.contains(&si) { continue; }
                 videos_done.push(si);
                 let bytes = match media.raw.get(si).and_then(|b| b.as_deref()) {
@@ -1801,7 +1801,7 @@ fn build_media_prompt(tok: &Tokenizer, input: &ImageInput, stamps: &[Vec<String>
     );
     let tokens = "<|vision_start|><|image_pad|><|vision_end|>";
     let unit = |s: &Vec<String>| if s.is_empty() { tokens.to_string() } else { s.iter().map(|t| format!("{t}{tokens}")).collect() };
-    let mark = rusting_strata::chat::image_mark(prompt);
+    let mark = rustystrata::chat::image_mark(prompt);
     let n_mark = if stamps.is_empty() { 0 } else { prompt.matches(mark).count() };
     // The text around each attachment is tokenized apart from it, as mtmd does with its chunks: a space before a
     // stamp must not merge with the stamp's `<`.
@@ -1882,7 +1882,7 @@ fn calibration_path(model: &Path, backend: &str, devices: &[usize]) -> PathBuf {
     let stem = model.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
     let mut sfx = if backend == "cuda" { String::new() } else { format!("-{backend}") };
     if devices.len() > 1 { sfx += &format!("-dev{}", devices.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("-")); }
-    rusting_strata::expert_cache::cache_dir().join(format!("strata-{stem}{sfx}.json"))
+    rustystrata::expert_cache::cache_dir().join(format!("strata-{stem}{sfx}.json"))
 }
 
 fn sanitize_cache_stem(raw: &str) -> String {
@@ -1908,7 +1908,7 @@ fn sanitize_cache_stem(raw: &str) -> String {
 }
 
 /// Resolve `--prompt-cache PATH` for `model`: an existing directory or a path ending in a directory separator holds one
-/// `<model>-<hash>.stratapc` file per model path (issue #327); any other path stays a single file.
+/// `<model>-<hash>.stratapc` file per model path (RustingStrata#327); any other path stays a single file.
 fn prompt_cache_path(cache: &Path, model: &Path) -> PathBuf {
     let is_dir = cache.is_dir() || {
         let bytes = cache.as_os_str().as_encoded_bytes();
@@ -1919,7 +1919,7 @@ fn prompt_cache_path(cache: &Path, model: &Path) -> PathBuf {
     }
     let safe = sanitize_cache_stem(&stem(model));
     let id_path = std::fs::canonicalize(model).unwrap_or_else(|_| model.to_path_buf());
-    let hash = rusting_strata::gguf::fnv1a64(id_path.as_os_str().as_encoded_bytes());
+    let hash = rustystrata::gguf::fnv1a64(id_path.as_os_str().as_encoded_bytes());
     cache.join(format!("{safe}-{hash:016x}.stratapc"))
 }
 
@@ -1937,7 +1937,7 @@ fn read_calibration(model: &Path, path: &Path, warn: bool) -> serde_json::Value 
 /// device).
 fn split_arg(flag: Option<&str>, n: usize) -> anyhow::Result<Option<Vec<f64>>> {
     let Some(s) = flag.map(String::from).or_else(|| std::env::var("STRATA_SPLIT").ok()).filter(|s| !s.is_empty() && n > 1) else { return Ok(None) };
-    rusting_strata::gpu_model::split_shares(&s, n).map(Some)
+    rustystrata::gpu_model::split_shares(&s, n).map(Some)
 }
 
 /// The layers per device that `calibrate` chose, if file `v` has them for these devices: the same GPU indices and
@@ -2216,8 +2216,8 @@ enum Cmd {
     Serve {
         #[arg(long)]
         model: Option<PathBuf>,
-        /// Folder of .gguf models the chat page offers [default: $XDG_DATA_HOME/rusting_strata/models,
-        /// %LOCALAPPDATA%\rusting_strata\models on Windows, else ~/.local/share/rusting_strata/models].
+        /// Folder of .gguf models the chat page offers [default: $XDG_DATA_HOME/rustystrata/models,
+        /// %LOCALAPPDATA%\rustystrata\models on Windows, else ~/.local/share/rustystrata/models].
         #[arg(long)]
         models_dir: Option<PathBuf>,
         /// Serve the models of FILE, one loaded at a time: the `name = value` lines above the first section are flags for
@@ -2426,7 +2426,7 @@ enum Cmd {
     },
 }
 
-/// `rustingstrata calibrate spec …`: sweep speculative-decoding settings per task.
+/// `rustystrata calibrate spec …`: sweep speculative-decoding settings per task.
 #[derive(Subcommand, Clone, Debug)]
 enum CalibrateSub {
     /// Measure every combination of spec type, draft count and n-gram size on each task corpus, and store the best
@@ -2483,7 +2483,7 @@ enum CalibrateSub {
 }
 // Print the version to stderr after every bench, so stdout stays parseable.
 fn print_bench_build() {
-    eprintln!("\nRustingStrata {}", env!("CARGO_PKG_VERSION"));
+    eprintln!("\nRustyStrata {}", env!("CARGO_PKG_VERSION"));
 }
 
 // Private exit status for a calibration bench child. Preserve the typed GPU error
@@ -2495,8 +2495,8 @@ fn main() {
     let r = start();
     // The shared device lives in a static. Join its Vulkan driver workers before process
     // teardown unloads the shader compiler, including when a command returns an error.
-    rusting_strata::deepseek::mat::dev_free();
-    if let Some(line) = rusting_strata::cpu_worker::tail_skip_report() { say!("{line}"); }
+    rustystrata::deepseek::mat::dev_free();
+    if let Some(line) = rustystrata::cpu_worker::tail_skip_report() { say!("{line}"); }
     if let Err(e) = r {
         say!("error: {e:#}");
         if std::env::var_os("STRATA_CALIB_CHILD").is_some() && serve::gpu_dead(&e) {
@@ -2584,7 +2584,7 @@ fn expand_preset(args: Vec<std::ffi::OsString>) -> anyhow::Result<Vec<std::ffi::
     let path = PathBuf::from(match s[i].strip_prefix("--preset=") { Some(p) => p, None => s.get(i + 1).context("--preset needs a file")? });
     let root = <Cli as clap::CommandFactory>::command();
     let sub = s.get(1).and_then(|n| root.find_subcommand(n))
-        .with_context(|| format!("--preset goes after a command, as in `rustingstrata serve --preset {}`", path.display()))?;
+        .with_context(|| format!("--preset goes after a command, as in `rustystrata serve --preset {}`", path.display()))?;
     let given = given_flags(sub, &s[2..]);
     let text = std::fs::read_to_string(&path).with_context(|| format!("--preset {}", path.display()))?;
     let (mut out, mut set) = (args[..2].to_vec(), vec![]);
@@ -2776,10 +2776,10 @@ fn verbose_requested(m: &clap::ArgMatches) -> bool {
 #[test]
 fn verbose_is_known_before_loading_a_model() {
     for args in [vec!["serve", "--verbose"], vec!["generate", "--model", "unused.gguf", "--prompt", "test", "--verbose"]] {
-        let m = cli_command().try_get_matches_from(std::iter::once("rustingstrata").chain(args)).unwrap();
+        let m = cli_command().try_get_matches_from(std::iter::once("rustystrata").chain(args)).unwrap();
         assert!(verbose_requested(&m));
     }
-    assert!(!verbose_requested(&cli_command().try_get_matches_from(["rustingstrata", "serve"]).unwrap()));
+    assert!(!verbose_requested(&cli_command().try_get_matches_from(["rustystrata", "serve"]).unwrap()));
 }
 
 fn start() -> anyhow::Result<()> {
@@ -2792,7 +2792,7 @@ fn start() -> anyhow::Result<()> {
     }
     if let Some((_, sm)) = m.subcommand() && let Ok(Some(&n)) = sm.try_get_one::<usize>("ctx")
         && sm.value_source("ctx") == Some(clap::parser::ValueSource::CommandLine) {
-        rusting_strata::CTX.store(n, std::sync::atomic::Ordering::Relaxed);
+        rustystrata::CTX.store(n, std::sync::atomic::Ordering::Relaxed);
     }
     if let Some((_, sm)) = m.subcommand() && sm.try_contains_id("device").is_ok() && sm.value_source("device") == Some(clap::parser::ValueSource::CommandLine) {
         DEVICE_GIVEN.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2805,7 +2805,7 @@ fn start() -> anyhow::Result<()> {
     }
     let Some(cmd) = <Cli as clap::FromArgMatches>::from_arg_matches(&m).unwrap_or_else(|e| e.exit()).cmd else {
         // Started without arguments, as by a double click: keep the window open on an error so it can be read.
-        let Some(Cmd::Serve { model, models_dir, router, default_model, addr, api_key, mcp, open, host, mut engine }) = Cli::parse_from(["rustingstrata", "serve", "--gpu", "--open"]).cmd else { unreachable!() };
+        let Some(Cmd::Serve { model, models_dir, router, default_model, addr, api_key, mcp, open, host, mut engine }) = Cli::parse_from(["rustystrata", "serve", "--gpu", "--open"]).cmd else { unreachable!() };
         engine.cpu_fallback = true;
         let r = run(Cmd::Serve { model, models_dir, router, default_model, addr, api_key, mcp, open, host, engine });
         if let Err(e) = &r {
@@ -2820,7 +2820,7 @@ fn start() -> anyhow::Result<()> {
 
 fn run(cmd: Cmd) -> anyhow::Result<()> {
     // The CPU kernels are chosen at compile time. A build without AVX2 (RUSTFLAGS in the environment replaces
-    // .cargo/config.toml's target-cpu=native) runs MoE experts that miss the VRAM cache about 10x slower (#44).
+    // .cargo/config.toml's target-cpu=native) runs MoE experts that miss the VRAM cache about 10x slower (RustingStrata#44).
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
     if std::arch::is_x86_feature_detected!("avx2") {
         say!("warning: this binary was built without AVX2 but this CPU has it: CPU work is about 10x slower. Rebuild with \
@@ -2833,25 +2833,25 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             if u.models.is_empty() { println!("no requests recorded yet in {}", f.display()); }
             else { print!("{}", u.table()); println!("({})", f.display()); }
         }
-        Cmd::Monitor { url, api_key_file } => rusting_strata::monitor::run(&url, api_key_file.as_deref())?,
-        Cmd::Update { check } => rusting_strata::update::run(check)?,
+        Cmd::Monitor { url, api_key_file } => rustystrata::monitor::run(&url, api_key_file.as_deref())?,
+        Cmd::Update { check } => rustystrata::update::run(check)?,
         Cmd::RpcWorker { model, addr, mut engine } => {
             anyhow::ensure!(engine.device.len() == 1, "rpc-worker uses one GPU");
             anyhow::ensure!(engine.rpc.is_empty(), "rpc-worker does not take --rpc");
             engine.gpu = true;
             let g = engine.open_model(&model)?;
-            anyhow::ensure!(g.get("general.architecture").ok().and_then(|v| v.as_str()).is_none_or(|a| !rusting_strata::config::OWN_ARCHS.contains(&a)),
+            anyhow::ensure!(g.get("general.architecture").ok().and_then(|v| v.as_str()).is_none_or(|a| !rustystrata::config::OWN_ARCHS.contains(&a)),
                 "--rpc needs a Qwen-family model");
             let m = engine.load_inference_model(&g, None)?;
-            rusting_strata::gpu_model::rpc::refuse(&m)?;
+            rustystrata::gpu_model::rpc::refuse(&m)?;
             if engine.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }
             if engine.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }
             let (k, v) = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             set_kv_env(&k, &v);
             if let Some(n) = engine.threads.or_else(physical_cores) { global_pool(n); }
-            rusting_strata::backend::set_margin_floor(engine.margin_given());
+            rustystrata::backend::set_margin_floor(engine.margin_given());
             let margin = vram_margins(&engine.margin_spec(), &engine.device)?[0] << 20;
-            let types = rusting_strata::gpu_model::gpu_weight_types(&m.w.g);
+            let types = rustystrata::gpu_model::gpu_weight_types(&m.w.g);
             let (kind, dev) = (engine.backend.clone(), engine.device[0]);
             let open = || -> anyhow::Result<Box<dyn backend::Backend>> {
                 let b = backend::open(kind.as_deref(), dev)?;
@@ -2860,12 +2860,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             };
             let l = std::net::TcpListener::bind(&addr).with_context(|| format!("cannot listen on {addr}"))?;
             say!("listening on {}", l.local_addr()?);
-            if !l.local_addr()?.ip().is_loopback() && rusting_strata::gpu_model::rpc::key().is_empty() {
+            if !l.local_addr()?.ip().is_loopback() && rustystrata::gpu_model::rpc::key().is_empty() {
                 say!("warning: no STRATA_RPC_KEY, so anyone who can reach this port can use the GPU. Set the same key on both machines.");
             }
-            let opts = rusting_strata::gpu_model::rpc::WorkerOpts { kv: format!("{k}/{v}"), llama_numerics: engine.llama_numerics,
+            let opts = rustystrata::gpu_model::rpc::WorkerOpts { kv: format!("{k}/{v}"), llama_numerics: engine.llama_numerics,
                 fixed_experts: engine.fixed_experts, vram_margin: margin };
-            rusting_strata::gpu_model::rpc::serve_worker(&m, &open, &opts, l)?;
+            rustystrata::gpu_model::rpc::serve_worker(&m, &open, &opts, l)?;
         }
         Cmd::Info { model } => {
             let g = Gguf::open(&model)?;
@@ -2917,11 +2917,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 return Ok(());
             }} }
             let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
-            if arch == rusting_strata::kolibri::ARCH { score_tokenwise!(rusting_strata::kolibri::chat, rusting_strata::kolibri::forward::KolibriModel) }
-            if arch == rusting_strata::gigachat4::ARCH { score_tokenwise!(rusting_strata::gigachat4::chat, rusting_strata::gigachat4::forward::GigaChat4Model) }
-            if arch == rusting_strata::nemochonk::ARCH { score_tokenwise!(rusting_strata::nemochonk::chat, rusting_strata::nemochonk::forward::NemoModel) }
-            if rusting_strata::inkling2::is_arch(arch) { score_tokenwise!(rusting_strata::inkling2::chat, rusting_strata::inkling2::forward::Inkling2Model) }
-            if arch == rusting_strata::muse_glimmer::ARCH { score_tokenwise!(rusting_strata::muse_glimmer, rusting_strata::muse_glimmer::forward::MuseModel) }
+            if arch == rustystrata::kolibri::ARCH { score_tokenwise!(rustystrata::kolibri::chat, rustystrata::kolibri::forward::KolibriModel) }
+            if arch == rustystrata::gigachat4::ARCH { score_tokenwise!(rustystrata::gigachat4::chat, rustystrata::gigachat4::forward::GigaChat4Model) }
+            if arch == rustystrata::nemochonk::ARCH { score_tokenwise!(rustystrata::nemochonk::chat, rustystrata::nemochonk::forward::NemoModel) }
+            if rustystrata::inkling2::is_arch(arch) { score_tokenwise!(rustystrata::inkling2::chat, rustystrata::inkling2::forward::Inkling2Model) }
+            if arch == rustystrata::muse_glimmer::ARCH { score_tokenwise!(rustystrata::muse_glimmer, rustystrata::muse_glimmer::forward::MuseModel) }
             let aux_g = open_mtp_gguf(engine.aux_model_path())?;
             let m = engine.load_text_model(&g, aux_g.as_ref())?;
             if let Some(&t) = prompt.iter().chain(&cont).find(|&&t| t as usize >= m.vocab()) {
@@ -2956,13 +2956,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 anyhow::ensure!(video.is_none(), "--video is not supported for gemma4");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
-                if image.is_empty() { return rusting_strata::gemma4::generate(&g, &prompt, n); }
+                if image.is_empty() { return rustystrata::gemma4::generate(&g, &prompt, n); }
                 let mmproj = engine.mmproj_for(&model);
                 let mmproj = mmproj.as_deref().context("--image needs --mmproj")?;
                 let input = load_images(mmproj, &image)?;
-                return rusting_strata::gemma4::generate_image(&g, &prompt, &input.grids, &input.embeddings, n);
+                return rustystrata::gemma4::generate_image(&g, &prompt, &input.grids, &input.embeddings, n);
             }
-            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::muse_glimmer::ARCH) {
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rustystrata::muse_glimmer::ARCH) {
                 anyhow::ensure!(video.is_none(), "--video is not supported for muse-glimmer");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let input = if image.is_empty() { None } else {
@@ -2971,64 +2971,64 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     Some(load_images(mmproj, &image)?)
                 };
                 let _live = term::Live::start();
-                return rusting_strata::muse_glimmer::generate(&g, &prompt, n, input.as_ref().map(|i| (&i.grids[..], &i.embeddings[..])), engine.draft_model.as_deref());
+                return rustystrata::muse_glimmer::generate(&g, &prompt, n, input.as_ref().map(|i| (&i.grids[..], &i.embeddings[..])), engine.draft_model.as_deref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("glm5-next") {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for glm5-next");
                 anyhow::ensure!(video.is_none(), "--video is not supported for glm5-next");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
-                return rusting_strata::glm::generate(&g, &prompt, n);
+                return rustystrata::glm::generate(&g, &prompt, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("deepseek41") {
                 anyhow::ensure!(video.is_none(), "--video is not supported for deepseek41");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
                 engine.ds_threads();
-                return rusting_strata::deepseek::chat::generate_images(&g, &prompt, n, &image, engine.mmproj_for(&model).as_deref());
+                return rustystrata::deepseek::chat::generate_images(&g, &prompt, n, &image, engine.mmproj_for(&model).as_deref());
             }
-            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::hy4::ARCH) {
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rustystrata::hy4::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for hy_v4_flash");
                 anyhow::ensure!(video.is_none(), "--video is not supported for hy_v4_flash");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
-                return rusting_strata::hy4::chat::generate(&g, &prompt, n);
+                return rustystrata::hy4::chat::generate(&g, &prompt, n);
             }
-            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::gigachat4::ARCH) {
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rustystrata::gigachat4::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for gigachat4");
                 anyhow::ensure!(video.is_none(), "--video is not supported for gigachat4");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
-                return rusting_strata::gigachat4::chat::generate(&g, &prompt, n);
+                return rustystrata::gigachat4::chat::generate(&g, &prompt, n);
             }
-            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::kolibri::ARCH) {
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rustystrata::kolibri::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for kolibri1");
                 anyhow::ensure!(video.is_none(), "--video is not supported for kolibri1");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
-                return rusting_strata::kolibri::chat::generate(&g, &prompt, n);
+                return rustystrata::kolibri::chat::generate(&g, &prompt, n);
             }
-            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::nemochonk::ARCH) {
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rustystrata::nemochonk::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for nemochonk");
                 anyhow::ensure!(video.is_none(), "--video is not supported for nemochonk");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
-                return rusting_strata::nemochonk::chat::generate(&g, &prompt, n, engine.sampler());
+                return rustystrata::nemochonk::chat::generate(&g, &prompt, n, engine.sampler());
             }
-            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rustystrata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");
                 anyhow::ensure!(video.is_none(), "--video is not supported for raon1");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
-                return rusting_strata::raon::chat::generate(&g, &prompt, n, engine.draft_model.as_deref());
+                return rustystrata::raon::chat::generate(&g, &prompt, n, engine.draft_model.as_deref());
             }
-            if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rusting_strata::inkling2::is_arch) {
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rustystrata::inkling2::is_arch) {
                 anyhow::ensure!(video.is_none(), "--video is not supported for inkling2");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
                 let max_ctx = 0;
                 let mmproj = engine.mmproj_for(&model);
-                let opts = rusting_strata::inkling2::chat::Inkling2Opts {
+                let opts = rustystrata::inkling2::chat::Inkling2Opts {
                     max_ctx,
                     sampler: engine.sampler(),
                     seed: engine.seed,
@@ -3039,11 +3039,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     ngram_cfg: engine.ngram_config()?,
                 };
                 if image.is_empty() {
-                    return rusting_strata::inkling2::chat::generate_opts(&g, &prompt, n, opts);
+                    return rustystrata::inkling2::chat::generate_opts(&g, &prompt, n, opts);
                 }
                 let mmproj = mmproj.as_deref().context("--image needs --mmproj")?;
                 let input = load_images(mmproj, &image)?;
-                return rusting_strata::inkling2::chat::generate_image_opts(&g, &prompt, Some((&input.grids, &input.embeddings)), n, opts);
+                return rustystrata::inkling2::chat::generate_image_opts(&g, &prompt, Some((&input.grids, &input.embeddings)), n, opts);
             }
             let aux_g = open_mtp_gguf(engine.aux_model_path())?;
             let m = engine.load_text_model(&g, aux_g.as_ref())?;
@@ -3109,19 +3109,19 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             // score the same way, so `--kld-base` compares them with another build the same as it compares
             // llama.cpp with the others.
             let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
-            let mut ink = if rusting_strata::inkling2::is_arch(arch) {
-                rusting_strata::inkling2::chat::gpu_defaults();
+            let mut ink = if rustystrata::inkling2::is_arch(arch) {
+                rustystrata::inkling2::chat::gpu_defaults();
                 engine.ds_env()?;
                 engine.own_reserve(&g);
-                Some(rusting_strata::inkling2::forward::Inkling2Model::new_with_ctx(&g, n)?)
+                Some(rustystrata::inkling2::forward::Inkling2Model::new_with_ctx(&g, n)?)
             } else {
                 None
             };
-            let mut muse = if arch == rusting_strata::muse_glimmer::ARCH {
-                rusting_strata::muse_glimmer::gpu_defaults();
+            let mut muse = if arch == rustystrata::muse_glimmer::ARCH {
+                rustystrata::muse_glimmer::gpu_defaults();
                 engine.ds_env()?;
                 engine.own_reserve(&g);
-                let mut mu = rusting_strata::muse_glimmer::forward::MuseModel::new(&g)?;
+                let mut mu = rustystrata::muse_glimmer::forward::MuseModel::new(&g)?;
                 mu.cfg.n_ctx = mu.cfg.n_ctx.max(n);
                 Some(mu)
             } else {
@@ -3184,38 +3184,38 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let needed = pp.iter().max().unwrap().checked_add(tg).context("benchmark context overflow")?;
             engine.ctx = engine.ctx.max(needed);
             if let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) {
-                if arch == "deepseek41" || arch == "glm5-next" || arch == "gemma4" || arch == rusting_strata::hy4::ARCH || arch == rusting_strata::kolibri::ARCH || arch == rusting_strata::gigachat4::ARCH || arch == rusting_strata::raon::ARCH || arch == rusting_strata::nemochonk::ARCH || arch == rusting_strata::muse_glimmer::ARCH || rusting_strata::inkling2::is_arch(arch) {
+                if arch == "deepseek41" || arch == "glm5-next" || arch == "gemma4" || arch == rustystrata::hy4::ARCH || arch == rustystrata::kolibri::ARCH || arch == rustystrata::gigachat4::ARCH || arch == rustystrata::raon::ARCH || arch == rustystrata::nemochonk::ARCH || arch == rustystrata::muse_glimmer::ARCH || rustystrata::inkling2::is_arch(arch) {
                     engine.ds_env()?;
                     // A --ctx below the test grows to fit it, as on the main engine.
-                    if rusting_strata::CTX.load(std::sync::atomic::Ordering::Relaxed) != 0 { rusting_strata::CTX.store(engine.ctx, std::sync::atomic::Ordering::Relaxed); }
+                    if rustystrata::CTX.load(std::sync::atomic::Ordering::Relaxed) != 0 { rustystrata::CTX.store(engine.ctx, std::sync::atomic::Ordering::Relaxed); }
                     // After the context is final: the reserve is sized from the `--ctx` this run really uses.
                     engine.own_reserve(&g);
                     let r = if arch == "deepseek41" {
                         bench_deepseek(&g, &model, &pp, tg, reps, json_out, &mut engine)
                     } else if arch == "gemma4" {
                         bench_gemma4(&g, &model, &pp, tg, reps, json_out, &mut engine)
-                    } else if arch == rusting_strata::hy4::ARCH {
+                    } else if arch == rustystrata::hy4::ARCH {
                         bench_hy4(&g, &model, &pp, tg, reps, json_out, &mut engine)
-                    } else if arch == rusting_strata::kolibri::ARCH {
+                    } else if arch == rustystrata::kolibri::ARCH {
                         bench_kolibri(&g, &model, &pp, tg, reps, json_out, &mut engine)
-                    } else if arch == rusting_strata::gigachat4::ARCH {
+                    } else if arch == rustystrata::gigachat4::ARCH {
                         bench_gigachat4(&g, &model, &pp, tg, reps, json_out, &mut engine)
-                    } else if arch == rusting_strata::nemochonk::ARCH {
+                    } else if arch == rustystrata::nemochonk::ARCH {
                         bench_nemochonk(&g, &model, &pp, tg, reps, json_out, &mut engine)
-                    } else if arch == rusting_strata::raon::ARCH {
+                    } else if arch == rustystrata::raon::ARCH {
                         bench_raon(&g, &model, &pp, tg, reps, json_out, &mut engine)
-                    } else if arch == rusting_strata::muse_glimmer::ARCH {
+                    } else if arch == rustystrata::muse_glimmer::ARCH {
                         bench_muse(&g, &model, &pp, tg, reps, json_out, &mut engine)
-                    } else if rusting_strata::inkling2::is_arch(arch) {
+                    } else if rustystrata::inkling2::is_arch(arch) {
                         bench_inkling2(&g, &model, &pp, tg, reps, json_out, &mut engine)
                     } else {
                         bench_glm(&g, &model, &pp, tg, reps, json_out, &mut engine)
                     };
                     // What the weight budget holds at the end: the VRAM peak less the desktop and this is what the
                     // engine allocated outside the budget, the reserve `deepseek::mat::reserve_for` has to leave.
-                    if let Some((_, slots, bytes)) = rusting_strata::deepseek::mat::dev_info() {
+                    if let Some((_, slots, bytes)) = rustystrata::deepseek::mat::dev_info() {
                         say!("gpu: {} MiB in the weight budget ({slots} expert slots), {} MiB of it left", bytes >> 20,
-                            rusting_strata::deepseek::mat::budget_left() >> 20);
+                            rustystrata::deepseek::mat::budget_left() >> 20);
                     }
                     print_bench_build();
                     return r;
@@ -3331,7 +3331,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             if settings.pp.is_empty() || settings.pp.iter().any(|&n| n == 0) { anyhow::bail!("--pp needs at least one positive prompt depth"); }
             if settings.samples == 0 { anyhow::bail!("--samples must be positive"); }
             if !model.is_dir() { return calibrate_v2(&settings); }
-            let list = rusting_strata::serve::list_models(&model);
+            let list = rustystrata::serve::list_models(&model);
             anyhow::ensure!(!list.is_empty(), "no .gguf models in {}", model.display());
             anyhow::ensure!(settings.aux.is_none(), "--mtp-model and --draft-model belong to one model: give --model a file");
             let mut failed = vec![];
@@ -3355,49 +3355,49 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 println!("check: Kaze-T1 CPU ok, {} tensors, tokenizer and forward verified", g.tensors.len());
                 return Ok(());
             }
-            if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rusting_strata::inkling2::is_arch) {
-                let m = rusting_strata::inkling2::forward::Inkling2Model::new(&g)?;
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rustystrata::inkling2::is_arch) {
+                let m = rustystrata::inkling2::forward::Inkling2Model::new(&g)?;
                 println!("check: inkling2 ok: {} layers ({} layer runs a token), {} experts ({} used), {} tensors, every tensor of the forward is present", m.cfg.n_layer, m.cfg.n_slot(), m.cfg.n_expert, m.cfg.n_used, g.tensors.len());
                 return Ok(());
             }
-            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::hy4::ARCH) {
-                let m = rusting_strata::hy4::forward::Hy4Model::new(&g)?;
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rustystrata::hy4::ARCH) {
+                let m = rustystrata::hy4::forward::Hy4Model::new(&g)?;
                 println!("check: hy_v4_flash ok: {} layers, {} experts ({} used), {} tensors, every tensor of the forward is present", m.cfg.n_layer, m.cfg.n_expert, m.cfg.n_used, g.tensors.len());
                 return Ok(());
             }
-            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::gigachat4::ARCH) {
-                let m = rusting_strata::gigachat4::forward::GigaChat4Model::new(&g)?;
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rustystrata::gigachat4::ARCH) {
+                let m = rustystrata::gigachat4::forward::GigaChat4Model::new(&g)?;
                 println!("check: gigachat4 ok: {} layers, {} experts ({} used), {} tensors, every tensor of the forward is present", m.cfg.n_layer, m.cfg.n_expert, m.cfg.n_used, g.tensors.len());
                 return Ok(());
             }
-            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::kolibri::ARCH) {
-                let m = rusting_strata::kolibri::forward::KolibriModel::new(&g)?;
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rustystrata::kolibri::ARCH) {
+                let m = rustystrata::kolibri::forward::KolibriModel::new(&g)?;
                 println!("check: kolibri1 ok: {} layers, {} experts ({} used), {} tensors, every tensor of the forward is present", m.cfg.n_layer, m.cfg.n_expert, m.cfg.n_used, g.tensors.len());
                 return Ok(());
             }
-            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::nemochonk::ARCH) {
-                let m = rusting_strata::nemochonk::forward::NemoModel::new(&g)?;
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rustystrata::nemochonk::ARCH) {
+                let m = rustystrata::nemochonk::forward::NemoModel::new(&g)?;
                 println!("check: nemochonk ok: {} layers ({} recurrent), {} experts ({} used), {} tensors, every tensor of the forward is present", m.cfg.n_layer, (0..m.cfg.n_layer).filter(|&il| m.cfg.recurrent(il)).count(), m.cfg.n_expert, m.cfg.n_used, g.tensors.len());
                 return Ok(());
             }
-            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
-                let m = rusting_strata::raon::forward::RaonModel::new(&g)?;
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rustystrata::raon::ARCH) {
+                let m = rustystrata::raon::forward::RaonModel::new(&g)?;
                 println!("check: raon1 ok: {} layers, {} experts ({} used), {} tensors, every tensor of the forward is present", m.cfg.n_layer, m.cfg.n_expert, m.cfg.n_used, g.tensors.len());
                 return Ok(());
             }
-            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::muse_glimmer::ARCH) {
-                let m = rusting_strata::muse_glimmer::forward::MuseModel::new(&g)?;
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rustystrata::muse_glimmer::ARCH) {
+                let m = rustystrata::muse_glimmer::forward::MuseModel::new(&g)?;
                 println!("check: muse-glimmer ok: {} layers, {} heads ({} kv), hidden {}, {} tensors, every tensor of the forward is present", m.cfg.n_layer, m.cfg.n_head, m.cfg.n_head_kv, m.cfg.n_embd, g.tensors.len());
                 return Ok(());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("deepseek41") {
-                let c = rusting_strata::deepseek::DsConfig::from_gguf(&g)?;
+                let c = rustystrata::deepseek::DsConfig::from_gguf(&g)?;
                 c.validate(&g)?;
                 println!("check: deepseek41 ok: {} layers, {} experts ({} used), {} tensors, tensor table valid", c.n_layer, c.n_expert, c.n_used, g.tensors.len());
                 return Ok(());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("glm5-next") {
-                let c = rusting_strata::glm::GlmConfig::from_gguf(&g)?;
+                let c = rustystrata::glm::GlmConfig::from_gguf(&g)?;
                 c.validate(&g)?;
                 println!("check: glm5-next ok: {} layers ({} KDA, {} DSA) + {} NextN, {} experts ({} used), {} tensors, tensor table valid", c.n_layer, c.n_kda(), c.n_dsa(), c.n_nextn, c.n_expert, c.n_used, g.tensors.len());
                 return Ok(());
@@ -3410,11 +3410,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("sensenova_loop") {
                 let c = ModelConfig::from_gguf(&g)?;
                 let phys_layers = c.phys_layer.iter().copied().collect::<std::collections::BTreeSet<_>>().len();
-                let n_delta = c.layers.iter().filter(|&&k| k == rusting_strata::config::LayerKind::Delta).count();
+                let n_delta = c.layers.iter().filter(|&&k| k == rustystrata::config::LayerKind::Delta).count();
                 let n_attn = c.layers.len() - n_delta;
                 println!("check: sensenova_loop ok: {} virtual layers ({phys_layers} physical, mhc_streams={}, {} DeltaNet, {} Attn), {} tensors", c.n_layer, c.mhc_streams, n_delta, n_attn, g.tensors.len());
             }
-            let types = rusting_strata::gpu_model::gpu_weight_types(&g);
+            let types = rustystrata::gpu_model::gpu_weight_types(&g);
             let b = backend::open(backend.as_deref(), device)?;
             if b.name() != "vulkan" {
                 say!("check: the shared-memory preflight is Vulkan-only; nothing to check on {}", b.name());
@@ -3423,9 +3423,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             b.preflight(&types, true)?;
         }
         Cmd::Interface { models_dir } => {
-            println!("{}", term::paint(term::out(), "1", concat!("RustingStrata ", env!("CARGO_PKG_VERSION"))));
-            // The models picked in earlier runs come first, the last one at the top (issue #82).
-            let hist = rusting_strata::expert_cache::cache_dir().join("interface-models.txt");
+            println!("{}", term::paint(term::out(), "1", concat!("RustyStrata ", env!("CARGO_PKG_VERSION"))));
+            // The models picked in earlier runs come first, the last one at the top (RustingStrata#82).
+            let hist = rustystrata::expert_cache::cache_dir().join("interface-models.txt");
             let old: Vec<PathBuf> = std::fs::read_to_string(&hist).unwrap_or_default().lines().map(PathBuf::from).filter(|p| p.is_file()).collect();
             let mut models: Vec<_> = old.iter().map(|p| {
                 let name = p.file_name().map_or_else(|| p.to_string_lossy(), |n| n.to_string_lossy()).into_owned();
@@ -3436,14 +3436,14 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let p = m.1.canonicalize().unwrap_or_else(|_| m.1.clone());
                 if !models.iter().any(|x| x.1 == p) { models.push(m); }
             }
-            let mut args = interface_args(&mut std::io::stdin().lock(), models, rusting_strata::cuda::device_uuids().len())?;
+            let mut args = interface_args(&mut std::io::stdin().lock(), models, rustystrata::cuda::device_uuids().len())?;
             if let Ok(p) = std::path::Path::new(&args[2]).canonicalize() {
                 let keep: Vec<_> = std::iter::once(&p).chain(old.iter().filter(|&o| *o != p)).take(10).map(|p| p.to_string_lossy()).collect();
                 let _ = std::fs::create_dir_all(hist.parent().unwrap()).and_then(|_| std::fs::write(&hist, keep.join("\n") + "\n"));
             }
             if let Some(d) = models_dir.filter(|_| args[0] == "serve") { args.extend(["--models-dir".into(), d.to_string_lossy().into()]); }
             let shown: Vec<_> = args.iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() }).collect();
-            println!("\n{} rustingstrata {}\n", term::paint(term::out(), "2", "running:"), shown.join(" "));
+            println!("\n{} rustystrata {}\n", term::paint(term::out(), "2", "running:"), shown.join(" "));
             // The same process image runs the command, so it behaves as if it were typed.
             let mut cmd = std::process::Command::new(std::env::current_exe()?);
             cmd.args(&args);
@@ -3473,11 +3473,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 };
                 let _live = term::Live::start();
                 return match &input {
-                    Some(i) => rusting_strata::gemma4::chat(&g, system, n, think, Some((&i.grids, &i.embeddings))),
-                    None => rusting_strata::gemma4::chat(&g, system, n, think, None),
+                    Some(i) => rustystrata::gemma4::chat(&g, system, n, think, Some((&i.grids, &i.embeddings))),
+                    None => rustystrata::gemma4::chat(&g, system, n, think, None),
                 };
             }
-            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::muse_glimmer::ARCH) {
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rustystrata::muse_glimmer::ARCH) {
                 anyhow::ensure!(video.is_none(), "--video is not supported for muse-glimmer");
                 let input = if image.is_empty() { None } else {
                     let mmproj = engine.mmproj_for(&model);
@@ -3485,56 +3485,56 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     Some(load_images(mmproj, &image)?)
                 };
                 let _live = term::Live::start();
-                return rusting_strata::muse_glimmer::chat(&g, system, n, think, input.as_ref().map(|i| (&i.grids[..], &i.embeddings[..])), engine.draft_model.as_deref());
+                return rustystrata::muse_glimmer::chat(&g, system, n, think, input.as_ref().map(|i| (&i.grids[..], &i.embeddings[..])), engine.draft_model.as_deref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("glm5-next") {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for glm5-next");
                 anyhow::ensure!(video.is_none(), "--video is not supported for glm5-next");
                 let _live = term::Live::start();
-                return rusting_strata::glm::chat(&g, system, n);
+                return rustystrata::glm::chat(&g, system, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("deepseek41") {
                 anyhow::ensure!(video.is_none(), "--video is not supported for deepseek41");
                 let _live = term::Live::start();
                 engine.ds_threads();
-                return rusting_strata::deepseek::chat::chat_images(&g, system, n, think, &image, engine.mmproj_for(&model).as_deref());
+                return rustystrata::deepseek::chat::chat_images(&g, system, n, think, &image, engine.mmproj_for(&model).as_deref());
             }
-            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::hy4::ARCH) {
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rustystrata::hy4::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for hy_v4_flash");
                 anyhow::ensure!(video.is_none(), "--video is not supported for hy_v4_flash");
                 let _live = term::Live::start();
-                return rusting_strata::hy4::chat::chat(&g, system, n, think);
+                return rustystrata::hy4::chat::chat(&g, system, n, think);
             }
-            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::gigachat4::ARCH) {
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rustystrata::gigachat4::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for gigachat4");
                 anyhow::ensure!(video.is_none(), "--video is not supported for gigachat4");
                 let _live = term::Live::start();
-                return rusting_strata::gigachat4::chat::chat(&g, system, n, think);
+                return rustystrata::gigachat4::chat::chat(&g, system, n, think);
             }
-            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::kolibri::ARCH) {
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rustystrata::kolibri::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for kolibri1");
                 anyhow::ensure!(video.is_none(), "--video is not supported for kolibri1");
                 let _live = term::Live::start();
-                return rusting_strata::kolibri::chat::chat(&g, system, n, think);
+                return rustystrata::kolibri::chat::chat(&g, system, n, think);
             }
-            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::nemochonk::ARCH) {
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rustystrata::nemochonk::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for nemochonk");
                 anyhow::ensure!(video.is_none(), "--video is not supported for nemochonk");
                 let _live = term::Live::start();
-                let effort = rusting_strata::nemochonk::chat::effort(Some(think), engine.reasoning_effort.as_deref());
-                return rusting_strata::nemochonk::chat::chat(&g, system, n, effort, engine.sampler(), engine.thinking_budget);
+                let effort = rustystrata::nemochonk::chat::effort(Some(think), engine.reasoning_effort.as_deref());
+                return rustystrata::nemochonk::chat::chat(&g, system, n, effort, engine.sampler(), engine.thinking_budget);
             }
-            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rustystrata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");
                 anyhow::ensure!(video.is_none(), "--video is not supported for raon1");
                 let _live = term::Live::start();
-                return rusting_strata::raon::chat::chat(&g, system, n, think, engine.draft_model.as_deref());
+                return rustystrata::raon::chat::chat(&g, system, n, think, engine.draft_model.as_deref());
             }
-            if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rusting_strata::inkling2::is_arch) {
+            if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rustystrata::inkling2::is_arch) {
                 anyhow::ensure!(video.is_none(), "--video is not supported for inkling2");
                 let max_ctx = 0;
                 let mmproj = engine.mmproj_for(&model);
-                let opts = rusting_strata::inkling2::chat::Inkling2Opts {
+                let opts = rustystrata::inkling2::chat::Inkling2Opts {
                     max_ctx,
                     sampler: engine.sampler(),
                     seed: engine.seed,
@@ -3552,8 +3552,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 };
                 let _live = term::Live::start();
                 return match &input {
-                    Some(i) => rusting_strata::inkling2::chat::chat_image_opts(&g, system, n, Some((&i.grids, &i.embeddings)), opts),
-                    None => rusting_strata::inkling2::chat::chat_opts(&g, system, n, opts),
+                    Some(i) => rustystrata::inkling2::chat::chat_image_opts(&g, system, n, Some((&i.grids, &i.embeddings)), opts),
+                    None => rustystrata::inkling2::chat::chat_opts(&g, system, n, opts),
                 };
             }
             let aux_g = open_mtp_gguf(engine.aux_model_path())?;
@@ -3589,7 +3589,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let mut msgs: Vec<Msg> = system.iter().map(|s| Msg::new("system", s)).collect();
             let stdin = std::io::stdin();
             'turn: loop {
-                print!("{}", rusting_strata::term::prompt());
+                print!("{}", rustystrata::term::prompt());
                 std::io::stdout().flush()?;
                 let mut line = String::new();
                 if stdin.lock().read_line(&mut line)? == 0 { break; }
@@ -3668,7 +3668,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             r.finish()?;
         }
         Cmd::Serve { model, models_dir, router, default_model, addr, api_key, mcp, open, host, mut engine } => {
-            rusting_strata::update::notice();
+            rustystrata::update::notice();
             let (interval, pretty, graph) = engine.status_options()?;
             let _server_status = term::server_status(interval, pretty, graph);
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
@@ -3721,7 +3721,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let mcp = mcp.or_else(|| std::env::var_os("STRATA_MCP").map(PathBuf::from)).unwrap_or_else(|| models_dir_default().with_file_name("mcp.json"));
             // The page's chats (`chats/`) and the sandbox's files (`workspaces/`) go beside the MCP file.
             let store = std::sync::Arc::new(mcp.parent().map_or_else(PathBuf::new, PathBuf::from));
-            let hub = std::sync::Arc::new(rusting_strata::mcp::Hub::new(mcp));
+            let hub = std::sync::Arc::new(rustystrata::mcp::Hub::new(mcp));
             let keys_file = host.api_keys.clone();
             let usage = match &host.usage_log {
                 Some(f) => Some(std::sync::Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(f)
@@ -3829,8 +3829,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                              g.model.clone().unwrap_or_else(|| g.file.clone()), g.ctx) };
                         let waiting = oc.load(Relaxed) - 1;
                         // A model that `--auto-unload` freed still answers chats (after its load), so it is "ok".
-                        return if unloaded { reply(json!({"status": "ok", "service": "rustingstrata", "model": name, "max_context": max_context, "unloaded": true, "waiting": waiting}), "200 OK") }
-                            else if model { reply(json!({"status": "ok", "service": "rustingstrata", "model": name, "max_context": max_context, "waiting": waiting, "slots": slots}), "200 OK") }
+                        return if unloaded { reply(json!({"status": "ok", "service": "rustystrata", "model": name, "max_context": max_context, "unloaded": true, "waiting": waiting}), "200 OK") }
+                            else if model { reply(json!({"status": "ok", "service": "rustystrata", "model": name, "max_context": max_context, "waiting": waiting, "slots": slots}), "200 OK") }
                             else { reply(json!({"status": if loading { "loading" } else { "no model" }}), "503 Service Unavailable") };
                     }
                     // The page's side panel is answered here, so it stays current while a reply is generated or a
@@ -3862,19 +3862,19 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     // docs/USAGE.md says to set a key there.
                     if let Ok(r) = &q && let route = r.path.split('?').next().unwrap_or_default()
                         && (matches!((r.method.as_str(), route), ("GET", "/api/mcp") | ("POST", "/api/mcp/reload" | "/api/mcp/call"))
-                            || rusting_strata::sandbox::route(&r.method, route) || rusting_strata::chats::route(&r.method, route)) {
+                            || rustystrata::sandbox::route(&r.method, route) || rustystrata::chats::route(&r.method, route)) {
                         if !local(r) {
                             return reply(json!({"error": {"message": "tools and saved chats need an API key (--api-key) for requests from another computer or through a proxy", "type": "forbidden"}}), "403 Forbidden");
                         }
                         if tools_ok(r) {
-                            if rusting_strata::chats::route(&r.method, route) {
-                                let (status, v) = rusting_strata::chats::answer(&store, &r.method, &r.path, &r.body);
+                            if rustystrata::chats::route(&r.method, route) {
+                                let (status, v) = rustystrata::chats::answer(&store, &r.method, &r.path, &r.body);
                                 return reply(v, status);
                             }
-                            if rusting_strata::sandbox::route(&r.method, route) {
+                            if rustystrata::sandbox::route(&r.method, route) {
                                 if route == "/api/sandbox/run" { say!("request {i}: run a command"); }
                                 if route == "/api/sandbox/setup" { say!("request {i}: making the sandbox image, this takes minutes"); }
-                                let (status, head, b) = rusting_strata::sandbox::answer(&store, &r.method, &r.path, &r.body, &|| serve::gone(&c));
+                                let (status, head, b) = rustystrata::sandbox::answer(&store, &r.method, &r.path, &r.body, &|| serve::gone(&c));
                                 if status.starts_with('5') { say!("request {i}: {}", serde_json::from_slice::<serde_json::Value>(&b).unwrap_or_default()["error"]["message"].as_str().unwrap_or(status)); }
                                 let _ = write!(&c, "HTTP/1.1 {status}\r\n{head}Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n", b.len(), cors = serve::cors(&c));
                                 let _ = c.write_all(&b);
@@ -3962,14 +3962,14 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             }
                             return reply(json!({"object": "list", "data": data}), "200 OK");
                         }
-                        // llama-server's server properties: clients with a llama.cpp provider (maki, issue #131) read
+                        // llama-server's server properties: clients with a llama.cpp provider (maki, RustingStrata#131) read
                         // the context length here.
                         Ok(r) if r.method == "GET" && r.path.split('?').next() == Some("/props") && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
                             let state = st.lock().unwrap();
                             let alias = state.model.clone().unwrap_or_else(|| state.file.clone());
                             let b = json!({"role": "model", "model_alias": alias, "model_path": state.file, "total_slots": state.slots.max(1),
                                 "default_generation_settings": {"n_ctx": state.ctx, "params": {}}, "n_ctx_train": state.ctx_train,
-                                "build_info": concat!("rustingstrata ", env!("CARGO_PKG_VERSION"))});
+                                "build_info": concat!("rustystrata ", env!("CARGO_PKG_VERSION"))});
                             drop(state);
                             return reply(b, "200 OK");
                         }
@@ -4023,7 +4023,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             // `--threads`, which sizes rayon's global pool: the page's `threads` 0 takes it back.
             let threads0 = engine.threads;
             // `--router`: `--ctx` as given on the command line or above the first section.
-            let ctx0 = rusting_strata::CTX.load(Relaxed);
+            let ctx0 = rustystrata::CTX.load(Relaxed);
             say!("listening on {} (models folder: {})", term::hl(&url), s.dir.display());
             // Chats wait while a model loads; the page shows at once.
             if open { open_browser(&url); }
@@ -4044,7 +4044,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 };
                 let p = &target.path;
                 // The page's load options stay for later loads; a load that fails takes the old ones back.
-                let (old, old_ctx, old_ds_devices) = (engine.clone(), rusting_strata::CTX.load(Relaxed), std::env::var_os("STRATA_DS_DEVICES"));
+                let (old, old_ctx, old_ds_devices) = (engine.clone(), rustystrata::CTX.load(Relaxed), std::env::var_os("STRATA_DS_DEVICES"));
                 let o = s.opts.lock().unwrap().take();
                 // `--router`: each load starts from its model's flags (its section over the shared ones), or from the shared ones and the command line for
                 // a model without a section; this load's options from the page go on top. The page's projector choices stay.
@@ -4058,14 +4058,14 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     for (k, v) in &env0 { match v { Some(v) => unsafe { std::env::set_var(k, v) }, None => unsafe { std::env::remove_var(k) } } }
                     prep = engine.ds_env_with(r.map_or_else(|| DEVICE_GIVEN.load(Relaxed), |r| r.device_given))
                         .and_then(|()| set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref()));
-                    rusting_strata::CTX.store(r.map_or(ctx0, |r| if r.ctx_given { r.engine.ctx } else { 0 }), Relaxed);
+                    rustystrata::CTX.store(r.map_or(ctx0, |r| if r.ctx_given { r.engine.ctx } else { 0 }), Relaxed);
                 }
                 if prep.is_ok() && !o.is_null() {
                     prep = engine.with(&o).and_then(|next_e| {
                         engine = next_e;
                         if o["threads"] == 0 { engine.threads = threads0; }
                         // The models outside the main engine read their limit here (`ctx_limit`).
-                        if !o["ctx"].is_null() { rusting_strata::CTX.store(engine.ctx, Relaxed); }
+                        if !o["ctx"].is_null() { rustystrata::CTX.store(engine.ctx, Relaxed); }
                         if !o["device"].is_null() {
                             // SAFETY: between loads, before the next model opens its GPUs.
                             unsafe { std::env::set_var("STRATA_DS_DEVICES", engine.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")) }
@@ -4138,7 +4138,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     Err(e) if w.is_none() => return Err(e),
                     Err(e) => {
                         engine = old;
-                        rusting_strata::CTX.store(old_ctx, Relaxed);
+                        rustystrata::CTX.store(old_ctx, Relaxed);
                         // SAFETY: between loads, after the failed load attempt has dropped.
                         match old_ds_devices {
                             Some(v) => unsafe { std::env::set_var("STRATA_DS_DEVICES", v) },
@@ -4181,8 +4181,8 @@ fn prose(tok: &Tokenizer, n: usize) -> anyhow::Result<Vec<u32>> {
 
 /// Expert-cache counters for a DeepSeek/GLM bench run. `tensors_per_expert` is 3 (gate, up, down).
 fn big_expert_stats(layers: usize, n_expert: usize) -> Option<ExpertStats> {
-    let (_backend, resident, _bytes) = rusting_strata::deepseek::mat::dev_info()?;
-    let l = &rusting_strata::deepseek::mat::EX_LOOKUPS;
+    let (_backend, resident, _bytes) = rustystrata::deepseek::mat::dev_info()?;
+    let l = &rustystrata::deepseek::mat::EX_LOOKUPS;
     Some(ExpertStats {
         hits: l[0].swap(0, Relaxed) as usize,
         misses: l[1].swap(0, Relaxed) as usize,
@@ -4219,10 +4219,10 @@ fn decode_greedy_big(m: &mut dyn FnMut(u32) -> Vec<f32>, logits: Vec<f32>, eos: 
 
 /// `strata bench` for DeepSeek-V4.1 (token-at-a-time reference forward, GPU matvecs when enabled).
 fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out: Option<PathBuf>, engine: &mut Engine) -> anyhow::Result<()> {
-    rusting_strata::deepseek::chat::ds_defaults();
+    rustystrata::deepseek::chat::ds_defaults();
     engine.ds_threads();
     let tok = Tokenizer::from_gguf(g)?;
-    let mut m = rusting_strata::deepseek::forward::DsModel::new(g)?;
+    let mut m = rustystrata::deepseek::forward::DsModel::new(g)?;
     let eos = tok.eos_ids();
     let mut results = Vec::with_capacity(pp.len());
     // One untimed prefill first, as llama-bench does: the first run reads the experts off disk (page cache cold),
@@ -4245,7 +4245,7 @@ fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
         results.push(BenchResult { pp: n, prefill, decode: decode_stat, bytes_per_token: 0, decode_median: 0.0 });
     }
     let expert = big_expert_stats(m.cfg.n_layer, m.cfg.n_expert);
-    let backend = rusting_strata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
+    let backend = rustystrata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
     let meta = BenchMeta {
         backend,
         backend_arg: engine.backend.as_deref(),
@@ -4269,7 +4269,7 @@ macro_rules! bench_tokenwise {
     };
     ($name:ident, $model:ty, $decode:expr, $mtp:expr) => {
 fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out: Option<PathBuf>, engine: &mut Engine) -> anyhow::Result<()> {
-    rusting_strata::deepseek::chat::gpu_defaults();
+    rustystrata::deepseek::chat::gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = <$model>::new(g)?;
     let eos = tok.eos_ids();
@@ -4294,7 +4294,7 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
         results.push(BenchResult { pp: n, prefill, decode: decode_stat, bytes_per_token: 0, decode_median: 0.0 });
     }
     let expert = big_expert_stats(m.cfg.n_layer, m.cfg.n_expert);
-    let backend = rusting_strata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
+    let backend = rustystrata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
     let meta = BenchMeta {
         backend,
         backend_arg: engine.backend.as_deref(),
@@ -4311,25 +4311,25 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
 }
     };
 }
-bench_tokenwise!(bench_hy4, rusting_strata::hy4::forward::Hy4Model);
-bench_tokenwise!(bench_kolibri, rusting_strata::kolibri::forward::KolibriModel);
-bench_tokenwise!(bench_nemochonk, rusting_strata::nemochonk::forward::NemoModel);
-bench_tokenwise!(bench_gigachat4, rusting_strata::gigachat4::forward::GigaChat4Model, |m: &mut rusting_strata::gigachat4::forward::GigaChat4Model, logits: Vec<f32>, eos: &[u32], tg: usize| {
+bench_tokenwise!(bench_hy4, rustystrata::hy4::forward::Hy4Model);
+bench_tokenwise!(bench_kolibri, rustystrata::kolibri::forward::KolibriModel);
+bench_tokenwise!(bench_nemochonk, rustystrata::nemochonk::forward::NemoModel);
+bench_tokenwise!(bench_gigachat4, rustystrata::gigachat4::forward::GigaChat4Model, |m: &mut rustystrata::gigachat4::forward::GigaChat4Model, logits: Vec<f32>, eos: &[u32], tg: usize| {
     let mut k = 0;
     m.drafts = (0, 0);
-    rusting_strata::gigachat4::chat::greedy_run(m, &mut None, logits, eos, tg, |_| { k += 1; true });
+    rustystrata::gigachat4::chat::greedy_run(m, &mut None, logits, eos, tg, |_| { k += 1; true });
     if m.drafts.0 > 0 { say!("MTP drafts accepted {}/{}", m.drafts.1, m.drafts.0); }
     k
-}, rusting_strata::gigachat4::MTP.load(std::sync::atomic::Ordering::Relaxed) as usize);
-bench_tokenwise!(bench_raon, rusting_strata::raon::forward::RaonModel);
-bench_tokenwise!(bench_muse, rusting_strata::muse_glimmer::forward::MuseModel);
+}, rustystrata::gigachat4::MTP.load(std::sync::atomic::Ordering::Relaxed) as usize);
+bench_tokenwise!(bench_raon, rustystrata::raon::forward::RaonModel);
+bench_tokenwise!(bench_muse, rustystrata::muse_glimmer::forward::MuseModel);
 
 /// `strata bench` for Gemma 4, with the `gpu_defaults` of its generate and chat paths.
 fn bench_gemma4(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out: Option<PathBuf>, engine: &mut Engine) -> anyhow::Result<()> {
     // Use the engine's own defaults so the bench measures the same configuration as chat and generate.
-    rusting_strata::gemma4::gpu_defaults();
+    rustystrata::gemma4::gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
-    let mut m = rusting_strata::gemma4::forward::Gemma4Model::new(g)?;
+    let mut m = rustystrata::gemma4::forward::Gemma4Model::new(g)?;
     let eos = tok.eos_ids();
     let mut results = Vec::with_capacity(pp.len());
     // One untimed prefill first, as llama-bench does: the first run reads the experts off disk (page cache cold),
@@ -4352,7 +4352,7 @@ fn bench_gemma4(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, js
         results.push(BenchResult { pp: n, prefill, decode: decode_stat, bytes_per_token: 0, decode_median: 0.0 });
     }
     let expert = big_expert_stats(m.cfg.n_layer, m.cfg.n_expert);
-    let backend = rusting_strata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
+    let backend = rustystrata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
     let meta = BenchMeta {
         backend,
         backend_arg: engine.backend.as_deref(),
@@ -4378,10 +4378,10 @@ fn gemma_bench_chunk(v: Option<&str>) -> usize {
 fn bench_inkling2(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out: Option<PathBuf>, engine: &mut Engine) -> anyhow::Result<()> {
     // The same defaults `chat`, `generate` and `serve` set: without them the plain weights spread over both cards,
     // `Device::new` refuses the second one and the whole benchmark runs the host path (about a fifth of the speed).
-    rusting_strata::inkling2::chat::gpu_defaults();
+    rustystrata::inkling2::chat::gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let max_ctx = engine.ctx.max(pp.iter().copied().max().unwrap_or(0) + tg + 64);
-    let opts = rusting_strata::inkling2::chat::Inkling2Opts {
+    let opts = rustystrata::inkling2::chat::Inkling2Opts {
         max_ctx,
         draft_model: engine.draft_model.clone(),
         ngram_cfg: engine.ngram_config()?,
@@ -4435,7 +4435,7 @@ fn bench_inkling2(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
         e.resident = (e.resident + 3 * m.slab_layers() * m.cfg.n_expert).min(e.total);
         e
     });
-    let backend = rusting_strata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
+    let backend = rustystrata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
     let meta = BenchMeta {
         backend,
         backend_arg: engine.backend.as_deref(),
@@ -4453,9 +4453,9 @@ fn bench_inkling2(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
 
 /// `strata bench` for GLM-5.3-Flash (chunked reference forward, GPU matvecs when enabled).
 fn bench_glm(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out: Option<PathBuf>, engine: &mut Engine) -> anyhow::Result<()> {
-    rusting_strata::glm::gpu_defaults();
+    rustystrata::glm::gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
-    let mut m = rusting_strata::glm::forward::GlmModel::new(g)?;
+    let mut m = rustystrata::glm::forward::GlmModel::new(g)?;
     let eos = tok.eos_ids();
     let chunk = std::env::var("STRATA_GLM_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
     let mut results = Vec::with_capacity(pp.len());
@@ -4479,7 +4479,7 @@ fn bench_glm(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_
         results.push(BenchResult { pp: n, prefill, decode: decode_stat, bytes_per_token: 0, decode_median: 0.0 });
     }
     let expert = big_expert_stats(m.cfg.n_layer.saturating_sub(m.cfg.n_dense), m.cfg.n_expert);
-    let backend = rusting_strata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
+    let backend = rustystrata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
     let meta = BenchMeta {
         backend,
         backend_arg: engine.backend.as_deref(),
@@ -4545,7 +4545,7 @@ impl CalibSettings {
 }
 
 fn calib_work_dir() -> anyhow::Result<PathBuf> {
-    let d = rusting_strata::expert_cache::cache_dir().join("calibrate");
+    let d = rustystrata::expert_cache::cache_dir().join("calibrate");
     std::fs::create_dir_all(&d)?;
     Ok(d)
 }
@@ -4828,25 +4828,25 @@ fn own_chunk(arch: &str) -> usize {
 
 fn own_chunk_with(arch: &str, var: impl Fn(&str) -> Option<usize>) -> usize {
     let key = if arch == "glm5-next" { "STRATA_GLM_CHUNK" }
-        else if arch == rusting_strata::nemochonk::ARCH { "STRATA_NEMO_CHUNK" }
+        else if arch == rustystrata::nemochonk::ARCH { "STRATA_NEMO_CHUNK" }
         else if arch == "gemma4" { "STRATA_G4_CHUNK" }
         else { "STRATA_DS_CHUNK" };
     if let Some(n) = var(key) { return n; }
     // The default each own forward reads when the variable is unset (`forward.rs` of the architecture). Inkling 2's
     // GPU chunk is `device::pf_tokens()` (2048 on one device, 512 on two); its reserve is 0 here either way.
-    if arch == "gemma4" || arch == rusting_strata::raon::ARCH || arch == rusting_strata::nemochonk::ARCH || arch == rusting_strata::muse_glimmer::ARCH { 256 }
+    if arch == "gemma4" || arch == rustystrata::raon::ARCH || arch == rustystrata::nemochonk::ARCH || arch == rustystrata::muse_glimmer::ARCH { 256 }
     else if arch == "glm5-next" || arch == "deepseek41" { 512 }
-    else if rusting_strata::inkling2::is_arch(arch) { 2048 }
+    else if rustystrata::inkling2::is_arch(arch) { 2048 }
     else { 1024 }  // Hy4, Kolibri, GigaChat 4
 }
 
 /// The chunk a user gets without a calibration file. `None`: the engine prefills one token at a time and reads no
 /// chunk at all, so there is no chunk to search and none to write.
 fn arch_default_chunk(arch: &str) -> Option<usize> {
-    if arch == "gemma4" || arch == rusting_strata::nemochonk::ARCH || arch == rusting_strata::muse_glimmer::ARCH { Some(256) }
+    if arch == "gemma4" || arch == rustystrata::nemochonk::ARCH || arch == rustystrata::muse_glimmer::ARCH { Some(256) }
     else if arch == "glm5-next" { Some(512) }
-    else if arch == rusting_strata::hy4::ARCH || arch == rusting_strata::kolibri::ARCH || arch == rusting_strata::gigachat4::ARCH { Some(1024) }
-    else if rusting_strata::inkling2::is_arch(arch) { Some(256) }  // its GPU prefill clamps to 256
+    else if arch == rustystrata::hy4::ARCH || arch == rustystrata::kolibri::ARCH || arch == rustystrata::gigachat4::ARCH { Some(1024) }
+    else if rustystrata::inkling2::is_arch(arch) { Some(256) }  // its GPU prefill clamps to 256
     else if arch == "deepseek41" { None }
     else { Some(4096) }
 }
@@ -4871,7 +4871,7 @@ fn chunk_candidates(arch: &str, s: &CalibSettings) -> Option<(Vec<f64>, Vec<Stri
         if c > s.ctx {
             // A chunk larger than the context cannot be used: drop it instead of spending samples on guaranteed failures.
             drop(c, format!("larger than --ctx {}", s.ctx));
-        } else if rusting_strata::inkling2::is_arch(arch) && c > 256 {
+        } else if rustystrata::inkling2::is_arch(arch) && c > 256 {
             // Inkling 2 clamps its GPU chunk to 256: larger values measure the same point under another label.
             drop(c, "Inkling 2 clamps its GPU chunk to 256".to_string());
         } else {
@@ -4886,7 +4886,7 @@ fn chunk_candidates(arch: &str, s: &CalibSettings) -> Option<(Vec<f64>, Vec<Stri
     if d <= s.ctx {
         // A chunk splits only the prompts longer than it: below the default it is searched only when a workload is at
         // least the default long, above it only when one is longer. Otherwise it ties the default on every workload
-        // and wins on decode noise, then slows the long prompts nobody measured (#143: 1024 won on pp512 alone).
+        // and wins on decode noise, then slows the long prompts nobody measured (RustingStrata#143: 1024 won on pp512 alone).
         chunks.retain(|&c| {
             if c == d || c < d && s.small_chunks || p >= d && (c < d || p > d) { return true; }
             if c < d {
@@ -4983,7 +4983,7 @@ where F: FnMut(&Knobs, &[Workload]) -> anyhow::Result<Vec<Measurement>> {
 /// speed knobs to be silently changed by a calibration. An own-arch model only has its chunk (read from the
 /// environment at prefill time); main-engine models also have MTP drafts and the short-prompt threshold.
 fn build_space(arch: &str, s: &CalibSettings, has_mtp: bool) -> Vec<KnobSpec> {
-    let own = rusting_strata::config::OWN_ARCHS.contains(&arch);
+    let own = rustystrata::config::OWN_ARCHS.contains(&arch);
     let mut space = Vec::new();
     if let Some((chunks, _)) = chunk_candidates(arch, s) { space.push(KnobSpec::new("chunk", chunks, false)); }
     if !own {
@@ -4992,7 +4992,7 @@ fn build_space(arch: &str, s: &CalibSettings, has_mtp: bool) -> Vec<KnobSpec> {
         // never crossed a workload depth (128/512/2048), so every candidate measured the same timings. One
         // threshold just above each --pp depth flips exactly that depth into the short path; 32 is the default.
         // Depths past 4096 are left out: a 16K prompt on the short path runs token by token for minutes, and its
-        // samples used up the time budget without ever winning (issue #168).
+        // samples used up the time budget without ever winning (RustingStrata#168).
         let mut short: Vec<f64> = vec![32.0];
         short.extend(s.pp.iter().filter(|&&pp| pp <= 4096).map(|&pp| pp.saturating_add(1) as f64));
         short.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -5098,7 +5098,7 @@ fn write_knobless_calibration(s: &CalibSettings, baseline: &[Measurement], workl
     v["schema"] = json!(2);
     v["arch"] = json!(arch);
     v["gpu"] = json!(gpu);
-    if s.device.len() > 1 { v["devices"] = json!(s.device); }  // `gpu` names the first one only (#209)
+    if s.device.len() > 1 { v["devices"] = json!(s.device); }  // `gpu` names the first one only (RustingStrata#209)
     v["bytes"] = json!(std::fs::metadata(&s.model)?.len());
     v["measured"] = json!({
         "prefill_tok_s": round1(first.prefill_tok_s),
@@ -5125,7 +5125,7 @@ fn write_calibration(s: &CalibSettings, result: &calibrate::SearchResult, worklo
     set_calibrated_threads(&mut v, &best.knobs);  // read back by `serve`/`bench` as the default for --threads
     v["ctx"] = json!(s.ctx); // the context the measurement ran at; never a recommendation to apply later
     v["gpu"] = json!(gpu);
-    if s.device.len() > 1 { v["devices"] = json!(s.device); }  // `gpu` names the first one only (#209)
+    if s.device.len() > 1 { v["devices"] = json!(s.device); }  // `gpu` names the first one only (RustingStrata#209)
     v["bytes"] = json!(std::fs::metadata(&s.model)?.len());
     v["measured"] = json!({
         "prefill_tok_s": round1(first.prefill_tok_s),
@@ -5258,7 +5258,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     }
     say!("best {}: score {:.3} vs baseline ({:.1} samples, {}, {:.1}s)", result.best.knobs.label(), result.best.score,
         result.samples_used, result.stop_reason, result.elapsed_ms as f64 / 1000.0);
-    if !rusting_strata::config::OWN_ARCHS.contains(&arch.as_str()) {
+    if !rustystrata::config::OWN_ARCHS.contains(&arch.as_str()) {
         if let Some(t) = thread_pass(&s.threads_values, &result.best.knobs, &workloads, &result.baseline, &mut measure)? {
             result.best.knobs.set("threads", t as f64);
         }
@@ -5601,7 +5601,7 @@ fn interface_args(input: &mut impl BufRead, mut models: Vec<(String, PathBuf, u6
 
     head("Settings");
     let gpu = !ask("run on the GPU (y/n)", "y")?.to_lowercase().starts_with('n');
-    // Several GPUs split the layers (issue #153).
+    // Several GPUs split the layers (RustingStrata#153).
     let all = (0..gpus.max(1)).map(|d| d.to_string()).collect::<Vec<_>>().join(",");
     let devices = if !gpu { String::new() } else { loop {
         let a = ask("GPUs to use, by number (such as 0,1)", &all)?.replace(' ', "");
@@ -5639,7 +5639,7 @@ fn template(g: &Gguf, e: &Engine) -> anyhow::Result<(Template, Option<Jinja>)> {
         (None, false) => return Ok((t, None)),
     };
     let arch = g.meta.get("general.architecture").and_then(|v| v.as_str()).unwrap_or("");
-    anyhow::ensure!(!rusting_strata::config::OWN_ARCHS.contains(&arch), "--chat-template and --jinja work only with Qwen-family models");
+    anyhow::ensure!(!rustystrata::config::OWN_ARCHS.contains(&arch), "--chat-template and --jinja work only with Qwen-family models");
     let token = |k: &str| g.meta.get(k).and_then(|v| v.as_u64())
         .and_then(|id| g.meta.get("tokenizer.ggml.tokens")?.as_arr()?.get(id as usize)?.as_str().map(str::to_string)).unwrap_or_default();
     let add_bos = g.meta.get("tokenizer.ggml.add_bos_token").and_then(|v| v.as_u64()) == Some(1);
@@ -5657,14 +5657,14 @@ fn effort_levels(arch: &str, tpl: Template, names: Option<&[String]>) -> Vec<Str
     let lv = |v: &[&str]| v.iter().map(|&s| s.to_string()).collect::<Vec<_>>();
     match arch {
         kazet::ARCH => lv(&["none"]),
-        rusting_strata::raon::ARCH => match names {
+        rustystrata::raon::ARCH => match names {
             Some(n) => { let mut v = lv(&["none"]); for s in n { if !v.contains(s) { v.push(s.clone()); } } v }
             None => lv(&["none", "high"]),
         },
-        rusting_strata::inkling2::ARCH | rusting_strata::inkling2::ARCH_RUNS => lv(&["none", "minimal", "low", "medium", "high", "xhigh"]),
-        rusting_strata::kolibri::ARCH => lv(&["none", "low", "medium", "high"]),
-        rusting_strata::nemochonk::ARCH => lv(&["low", "high", "max"]),
-        rusting_strata::muse_glimmer::ARCH => lv(&["none", "low", "medium", "high", "xhigh"]),
+        rustystrata::inkling2::ARCH | rustystrata::inkling2::ARCH_RUNS => lv(&["none", "minimal", "low", "medium", "high", "xhigh"]),
+        rustystrata::kolibri::ARCH => lv(&["none", "low", "medium", "high"]),
+        rustystrata::nemochonk::ARCH => lv(&["low", "high", "max"]),
+        rustystrata::muse_glimmer::ARCH => lv(&["none", "low", "medium", "high", "xhigh"]),
         _ => match tpl { Template::Qwen4 { .. } => lv(&["off", "low", "high", "xhigh"]), _ => lv(&["none", "high"]) },
     }
 }
@@ -6053,7 +6053,7 @@ impl Sched {
         // (BF16), and from 5 rows step_rows needs two forwards.
         let min = std::env::var("STRATA_BATCH_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(if g.is_moe() { 16 } else { 4 });
         let big = g.batch_cap() > 0 && self.steps.len() >= min;
-        let cap = if big { g.batch_cap() } else { rusting_strata::gpu_model::step_rows_max() };
+        let cap = if big { g.batch_cap() } else { rustystrata::gpu_model::step_rows_max() };
         let batch: Vec<_> = self.steps.drain(..self.steps.len().min(cap)).collect();
         self.since = if self.steps.is_empty() { None } else { Some(Instant::now() - Self::GATHER) };
         // Shifted image slots and architectures without batched decode use the single-slot forward. The scheduler
@@ -6061,7 +6061,7 @@ impl Sched {
         let (lone, mut batch): (Vec<_>, Vec<_>) = batch.into_iter().partition(|b| g.serial_decode_only() || g.slot_shifted(b.0));
         for (sl, token, want, back) in lone {
             g.use_slot(sl);
-            let _ = back.send(g.step(token).map(|l| (rusting_strata::ops::argmax(&l) as u32, if want { l } else { vec![] })));
+            let _ = back.send(g.step(token).map(|l| (rustystrata::ops::argmax(&l) as u32, if want { l } else { vec![] })));
         }
         // A slot whose KV cannot grow for its token (no VRAM left) fails alone, not the whole forward.
         batch.retain(|b| match g.kv_step(b.0) { Ok(()) => true, Err(err) => { let _ = b.3.send(Err(err)); false } });
@@ -6070,8 +6070,8 @@ impl Sched {
         // The batched forwards read the current slot's RoPE offset: make an unshifted slot current.
         g.use_slot(batch[0].0);
         let big = big && batch.len() >= min;
-        if !big && batch.len() > rusting_strata::gpu_model::step_rows_max() {
-            self.steps.extend(batch.drain(rusting_strata::gpu_model::step_rows_max()..));
+        if !big && batch.len() > rustystrata::gpu_model::step_rows_max() {
+            self.steps.extend(batch.drain(rustystrata::gpu_model::step_rows_max()..));
             self.since = Some(Instant::now() - Self::GATHER);
         }
         let rows: Vec<_> = batch.iter().map(|b| (b.0, b.1, b.2)).collect();
@@ -6274,7 +6274,7 @@ fn open_mtp_gguf(path: Option<&Path>) -> anyhow::Result<Option<Gguf>> {
     } else {
         PathBuf::new()
     };
-    let is_dflash = cfg_probe.exists() && rusting_strata::gguf::is_dflash_config(&cfg_probe);
+    let is_dflash = cfg_probe.exists() && rustystrata::gguf::is_dflash_config(&cfg_probe);
     let use_q8 = std::env::var_os("STRATA_DFLASH_Q8").is_some_and(|v| v != "0");
     let gguf_name = if is_dflash {
         if use_q8 { "model-dflash-q8_0.gguf" } else { "model-dflash-q4_0.gguf" }
@@ -6315,10 +6315,10 @@ fn open_mtp_gguf(path: Option<&Path>) -> anyhow::Result<Option<Gguf>> {
     {
         if is_dflash {
             say!("note: native Rust DFlash conversion {} -> {}", st.display(), gguf.display());
-            rusting_strata::gguf::convert_safetensors_dflash_to_gguf(&st, &cfg, &gguf, 40)?;
+            rustystrata::gguf::convert_safetensors_dflash_to_gguf(&st, &cfg, &gguf, 40)?;
         } else {
             say!("note: native Rust EAGLE3 conversion {} -> {}", st.display(), gguf.display());
-            rusting_strata::gguf::convert_safetensors_eagle3_to_gguf(&st, &cfg, &gguf, 48)?;
+            rustystrata::gguf::convert_safetensors_eagle3_to_gguf(&st, &cfg, &gguf, 48)?;
         }
     }
     anyhow::ensure!(
@@ -6335,7 +6335,7 @@ fn open_mtp_gguf(path: Option<&Path>) -> anyhow::Result<Option<Gguf>> {
 fn stem(p: &Path) -> String { model_name(p.file_name().and_then(|n| n.to_str()).unwrap_or("strata.gguf")) }
 
 /// A model file's name as the server shows it: without `.gguf` and without the `-00001-of-0000N` of a split model's
-/// first shard (issue #210).
+/// first shard (RustingStrata#210).
 fn model_name(file: &str) -> String {
     serve::shard(file).map_or(file.strip_suffix(".gguf").unwrap_or(file), |(stem, _)| stem).to_string()
 }
@@ -6431,7 +6431,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
         st.ram_cap = engine.ram_cap();
     }
     engine.own_calib(model);
-    let g = engine.open_model_with_defer(model, rusting_strata::gguf::preload_defer_in_serve())?;
+    let g = engine.open_model_with_defer(model, rustystrata::gguf::preload_defer_in_serve())?;
     engine.take_sampling(&g);
     engine.own_warn(&g);
     let arch = g.get("general.architecture")?.as_str().context("general.architecture")?;
@@ -6443,21 +6443,21 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     engine.vision_gpu()?;
     engine.own_reserve(&g);
     // Declared before the model, so it is dropped after it.
-    let _own = rusting_strata::config::OWN_ARCHS.contains(&arch).then(OwnState::new);
+    let _own = rustystrata::config::OWN_ARCHS.contains(&arch).then(OwnState::new);
     let (aux_g, m);
     let mut r = if _own.is_some() {
         let mmproj = engine.mmproj_for(model);
         Runner::Own(match arch {
-            "gemma4" => rusting_strata::gemma4::serve(&g, &tok, &name, mmproj.as_deref())?,
-            "glm5-next" => rusting_strata::glm::serve(&g, &tok, &name)?,
-            "deepseek41" => { engine.ds_threads(); rusting_strata::deepseek::chat::serve_images(&g, &tok, &name, mmproj)? }
-            rusting_strata::hy4::ARCH => rusting_strata::hy4::chat::serve(&g, &tok, &name)?,
-            rusting_strata::kolibri::ARCH => rusting_strata::kolibri::chat::serve(&g, &tok, &name)?,
-            rusting_strata::gigachat4::ARCH => rusting_strata::gigachat4::chat::serve(&g, &tok, &name)?,
-            rusting_strata::raon::ARCH => rusting_strata::raon::chat::serve(&g, &tok, &name)?,
-            rusting_strata::nemochonk::ARCH => rusting_strata::nemochonk::chat::serve(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default)?,
-            rusting_strata::muse_glimmer::ARCH => rusting_strata::muse_glimmer::serve(&g, &tok, &name, mmproj, engine.draft_model.clone(), engine.think_default)?,
-            _ => rusting_strata::inkling2::chat::serve(&g, &tok, &name, rusting_strata::inkling2::chat::Inkling2Opts {
+            "gemma4" => rustystrata::gemma4::serve(&g, &tok, &name, mmproj.as_deref())?,
+            "glm5-next" => rustystrata::glm::serve(&g, &tok, &name)?,
+            "deepseek41" => { engine.ds_threads(); rustystrata::deepseek::chat::serve_images(&g, &tok, &name, mmproj)? }
+            rustystrata::hy4::ARCH => rustystrata::hy4::chat::serve(&g, &tok, &name)?,
+            rustystrata::kolibri::ARCH => rustystrata::kolibri::chat::serve(&g, &tok, &name)?,
+            rustystrata::gigachat4::ARCH => rustystrata::gigachat4::chat::serve(&g, &tok, &name)?,
+            rustystrata::raon::ARCH => rustystrata::raon::chat::serve(&g, &tok, &name)?,
+            rustystrata::nemochonk::ARCH => rustystrata::nemochonk::chat::serve(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default)?,
+            rustystrata::muse_glimmer::ARCH => rustystrata::muse_glimmer::serve(&g, &tok, &name, mmproj, engine.draft_model.clone(), engine.think_default)?,
+            _ => rustystrata::inkling2::chat::serve(&g, &tok, &name, rustystrata::inkling2::chat::Inkling2Opts {
                 max_ctx: 0, sampler: engine.sampler(), seed: engine.seed, thinking_budget: engine.thinking_budget, think_default: engine.think_default,
                 mmproj, draft_model: engine.draft_model.clone(), ngram_cfg: engine.ngram_config()? })?,
         })
@@ -6469,7 +6469,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     // Serving decodes one reply after a (usually cached) prompt: follow the reply's routing, not the prompt's.
     if let Runner::Gpu(g) = &mut r { g.set_decode_only(true); }
     if r.expert_bytes_per_token() > 0 {
-        rusting_strata::serve::warm_up(&tok, |ids| if let Err(e) = r.prefill(ids).and_then(|_| r.reset()) { say!("warm-up: {e:#}") })?;
+        rustystrata::serve::warm_up(&tok, |ids| if let Err(e) = r.prefill(ids).and_then(|_| r.reset()) { say!("warm-up: {e:#}") })?;
     }
     // Start deferred page-cache preload now that GPU upload (and warm-up, unless STRATA_WARMUP=0) finished.
     g.start_deferred_preload();
@@ -6479,7 +6479,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
         st.finish_request();
         (st.backend, st.device, st.ctx, st.slots) = match &r {
             Runner::Gpu(g) => (g.gpu.name().into(), g.parts().map(|p| p.gpu.device()).collect::<Vec<_>>().join(" + "), engine.ctx, g.slots()),
-            Runner::Own(_) => { let d = rusting_strata::deepseek::mat::dev_stats(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), rusting_strata::ctx_limit(st.ctx_train.unwrap_or(0) as usize), 1) }
+            Runner::Own(_) => { let d = rustystrata::deepseek::mat::dev_stats(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), rustystrata::ctx_limit(st.ctx_train.unwrap_or(0) as usize), 1) }
             _ => ("cpu".into(), String::new(), engine.ctx, 1),
         };
         st.own = matches!(r, Runner::Own(_));
@@ -6487,7 +6487,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     }
     let mut l = Loaded { r, tok: &tok, tpl: if _own.is_some() { Template::Xml } else { tpl }, jinja: jinja.as_ref(), name: name.clone(), target: target.clone() };
     // The Raon GGUF's steering levels, with the default RaonConfig uses when it names none (src/raon/mod.rs:115).
-    let raon_names: Option<Vec<String>> = (arch == rusting_strata::raon::ARCH && g.meta.contains_key("raon1.reasoning_effort.alpha")).then(|| {
+    let raon_names: Option<Vec<String>> = (arch == rustystrata::raon::ARCH && g.meta.contains_key("raon1.reasoning_effort.alpha")).then(|| {
         g.meta.get("raon1.reasoning_effort.names")
             .and_then(|v| v.as_arr())
             .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>())
@@ -6520,7 +6520,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
 fn gpu_stats(r: &Runner, s: &mut serve::Stats) {
     match r {
         Runner::Gpu(g) => { gpu_model_stats(g, s); publish_slots(g, s); }
-        Runner::Own(_) => s.vram = rusting_strata::deepseek::mat::dev_stats().and_then(|d| d.2),
+        Runner::Own(_) => s.vram = rustystrata::deepseek::mat::dev_stats().and_then(|d| d.2),
         _ => {}
     }
 }
@@ -6541,7 +6541,7 @@ impl OwnState {
 impl Drop for OwnState {
     fn drop(&mut self) {
         // `dev_free` clears the margin too.
-        rusting_strata::deepseek::mat::dev_free();
+        rustystrata::deepseek::mat::dev_free();
         for (k, v) in &self.0 {
             unsafe { match v { Some(v) => std::env::set_var(k, v), None => std::env::remove_var(k) } }
         }
@@ -6549,7 +6549,7 @@ impl Drop for OwnState {
 }
 
 fn gpu_model_stats(g: &GpuModel, s: &mut serve::Stats) {
-    // Over every device of a layer split (issue #205).
+    // Over every device of a layer split (RustingStrata#205).
     s.vram = g.parts().try_fold((0, 0), |a, p| p.gpu.mem_info().ok().map(|(f, t)| (a.0 + (t - f) as u64, a.1 + t as u64)));
     s.experts = g.parts().any(|p| p.cache.is_some()).then(|| g.parts().fold((0, 0), |a, p| (a.0 + p.hits as u64, a.1 + p.misses as u64)));
     s.drafts = (g.drafts.0 > 0).then_some((g.drafts.0 as u64, g.drafts.1 as u64));
@@ -6568,13 +6568,13 @@ fn publish_slots(g: &GpuModel, s: &mut serve::Stats) {
 }
 
 /// Default models folder: `$XDG_DATA_HOME`, `%LOCALAPPDATA%` on Windows, else `~/.local/share`.
-/// The totals behind `rustingstrata stats`, next to the default models folder.
+/// The totals behind `rustystrata stats`, next to the default models folder.
 fn usage_file() -> PathBuf { models_dir_default().with_file_name("usage.json") }
 
 fn models_dir_default() -> PathBuf {
     std::env::var_os("XDG_DATA_HOME").or_else(|| std::env::var_os("LOCALAPPDATA")).map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"))
-        .join("rusting_strata").join("models")
+        .join("rustystrata").join("models")
 }
 
 fn open_browser(url: &str) {
@@ -6673,7 +6673,7 @@ fn llama_timings(l: &serve::Last, drafts: Option<(usize, usize)>) -> serde_json:
 }
 
 /// The chat page, served by the connection threads of `strata serve`.
-use rusting_strata::serve::PAGE;
+use rustystrata::serve::PAGE;
 
 /// The Messages API needs the main engine: for another model the request gets a 400, and true is returned.
 fn anthropic_refused(w: &mut TcpStream, r: &Runner) -> bool {
@@ -6933,19 +6933,19 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         ("POST", "/v1/messages/count_tokens") => {
             let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
             // An image the server cannot use (no projector, a URL that is not an image) gets a 400 like a malformed body.
-            let muse = matches!(l.r, Runner::Own(_)) && rusting_strata::gguf::Gguf::arch(&l.target.path).as_deref() == Some(rusting_strata::muse_glimmer::ARCH);
+            let muse = matches!(l.r, Runner::Own(_)) && rustystrata::gguf::Gguf::arch(&l.target.path).as_deref() == Some(rustystrata::muse_glimmer::ARCH);
             if !muse && anthropic_refused(&mut w, &l.r) { return Ok(()); }
             let n = serve::messages_body(&body).and_then(|b| serve::chat_request(&b)).and_then(|mut req| {
                 req.default_effort(e.reasoning_effort.as_deref());
                 if muse {
-                    let effort = rusting_strata::muse_glimmer::effort_for(Some(req.think.unwrap_or(e.think_default)), req.reasoning_effort.as_deref());
-                    let prompt = rusting_strata::muse_glimmer::render(&req.messages, &req.tools, effort);
+                    let effort = rustystrata::muse_glimmer::effort_for(Some(req.think.unwrap_or(e.think_default)), req.reasoning_effort.as_deref());
+                    let prompt = rustystrata::muse_glimmer::render(&req.messages, &req.tools, effort);
                     let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
-                    if images.is_empty() { return rusting_strata::muse_glimmer::count_prompt_tokens(l.tok, &prompt, &[]); }
+                    if images.is_empty() { return rustystrata::muse_glimmer::count_prompt_tokens(l.tok, &prompt, &[]); }
                     let mmproj = e.mmproj_for(&l.target.path);
                     let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
                     let grids = media_grids(mmproj, &images, false)?.grids;
-                    return rusting_strata::muse_glimmer::count_prompt_tokens(l.tok, &prompt, &grids);
+                    return rustystrata::muse_glimmer::count_prompt_tokens(l.tok, &prompt, &grids);
                 }
                 let (tpl, think) = l.tpl.with_effort(req.reasoning_effort.as_deref(), req.think);
                 let (_, prompt) = tpl.generation_prompt(l.jinja, &req.messages, &req.tools, think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking))?;
@@ -7061,7 +7061,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 let media = media_grids(mmproj, &images, true)?;
                 let grid_only = ImageInput { grids: media.grids.clone(), embeddings: vec![], hashes: media.hashes.clone() };
                 let p = build_media_prompt(tok, &grid_only, &media.stamps, &prompt)?;
-                // The history's rows are kept for the next turn, as `chat` keeps its tokens (#143).
+                // The history's rows are kept for the next turn, as `chat` keeps its tokens (RustingStrata#143).
                 let history = tpl.prompt(jinja, &req.messages[..n_hist], &req.tools, think, preserve, false).unwrap_or_default();
                 let n_img: usize = req.messages[..n_hist].iter().map(|m| m.images.len()).sum();
                 let (first, first_stamps) = media.prefix(n_img);
@@ -7111,7 +7111,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             say!("sampling: temp={} think_temp={:?} answer_temp={:?} top_k={} top_p={} min_p={} presence={} frequency={} repeat={}/{} dry={}/{}/{}", smp.temp, smp.think_temp, smp.answer_temp, smp.top_k, smp.top_p, smp.min_p,
                 smp.presence, smp.frequency, smp.repeat, smp.last_n, smp.dry_mult, smp.dry_base, smp.dry_allowed);
             if req.seed.is_some() { smp.rng = seed(req.seed); }
-            smp.limit = match rusting_strata::grammar::Constraint::new(&req, tok) {
+            smp.limit = match rustystrata::grammar::Constraint::new(&req, tok) {
                 Ok(c) => c,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             };
@@ -7526,10 +7526,10 @@ mod preset_tests {
         let p = std::env::temp_dir().join(format!("strata-router-{}.toml", std::process::id()));
         std::fs::write(&p, "ctx = 4096\nkv = \"q8\"\naddr = \"127.0.0.1:9000\"\ngpu = true\nvram-margin = 1024\n\n[small]\nmodel = \"s.gguf\"\nctx = 16384\nkv = \"q4\"\ntemp = 0.3\nthink-temp = 0.9\nanswer-temp = 0.6\nple = \"t.gguf\"\n\n[big]\nmodel = \"b.gguf\"\ndevice = [0, 1]\n").unwrap();
         let f = p.to_str().unwrap();
-        let args = |extra: &[&str]| ["rustingstrata", "serve", "--router", f].iter().chain(extra).map(std::ffi::OsString::from).collect::<Vec<_>>();
+        let args = |extra: &[&str]| ["rustystrata", "serve", "--router", f].iter().chain(extra).map(std::ffi::OsString::from).collect::<Vec<_>>();
         let (out, r) = super::expand_router(args(&["--kv", "f16"])).unwrap();
         let out: Vec<_> = out.iter().map(|a| a.to_str().unwrap()).collect();
-        assert_eq!(out, ["rustingstrata", "serve", "--ctx=4096", "--addr=127.0.0.1:9000", "--gpu", "--vram-margin=1024", "--router", f, "--kv", "f16"]);
+        assert_eq!(out, ["rustystrata", "serve", "--ctx=4096", "--addr=127.0.0.1:9000", "--gpu", "--vram-margin=1024", "--router", f, "--kv", "f16"]);
         let rf = r.unwrap();
         assert_eq!(rf.path, p);
         let e = &rf.entries;
@@ -7546,11 +7546,11 @@ mod preset_tests {
         std::fs::write(&p, "default_model = \"small\"\nctx = 4096\n[small]\nmodel = \"s.gguf\"\n").unwrap();
         let (out, _) = super::expand_router(args(&[])).unwrap();
         let out: Vec<_> = out.iter().map(|a| a.to_str().unwrap()).collect();
-        assert_eq!(out, ["rustingstrata", "serve", "--default-model=small", "--ctx=4096", "--router", f], "`default-model` is a flag of serve, forwarded as one");
+        assert_eq!(out, ["rustystrata", "serve", "--default-model=small", "--ctx=4096", "--router", f], "`default-model` is a flag of serve, forwarded as one");
         let (out, _) = super::expand_router(args(&["--default-model", "other"])).unwrap();
         let out: Vec<_> = out.iter().map(|a| a.to_str().unwrap()).collect();
-        assert_eq!(out, ["rustingstrata", "serve", "--ctx=4096", "--router", f, "--default-model", "other"], "the command line's `--default-model` wins");
-        assert!(<super::Cli as clap::Parser>::try_parse_from(["rustingstrata", "serve", "--default-model", "small"]).is_err(), "`--default-model` needs `--router`");
+        assert_eq!(out, ["rustystrata", "serve", "--ctx=4096", "--router", f, "--default-model", "other"], "the command line's `--default-model` wins");
+        assert!(<super::Cli as clap::Parser>::try_parse_from(["rustystrata", "serve", "--default-model", "small"]).is_err(), "`--default-model` needs `--router`");
         for (text, msg) in [
             ("[a]\nmodel = \"a.gguf\"\naddr = \"x:1\"\n", "`addr` is a flag of the server"),
             ("[a]\nctx = 1\n", "needs `model"),
@@ -7578,7 +7578,7 @@ mod preset_tests {
             assert!(format!("{err:#}").contains("is a flag of the server: put it above the first [name]"), "{line}: {err:#}");
         }
         assert!(super::expand_router(args(&["--preset", "x.toml"])).is_err());
-        assert!(<super::Cli as clap::Parser>::try_parse_from(["rustingstrata", "serve", "--router", f, "--model", "m.gguf"]).is_err());
+        assert!(<super::Cli as clap::Parser>::try_parse_from(["rustystrata", "serve", "--router", f, "--model", "m.gguf"]).is_err());
         let _ = std::fs::remove_file(&p);
     }
     #[test]
@@ -7590,7 +7590,7 @@ mod preset_tests {
         assert_eq!(super::resolve_model("owner/repo/x-Q4_K_M.gguf", std::path::Path::new(""), &d).unwrap(), d.join("owner/x-Q4_K_M.gguf"));
         let err = super::resolve_model("missing.gguf", &d, &d).unwrap_err();
         assert!(format!("{err:#}").contains("not a Hugging Face model"), "{err:#}");
-        let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::Parser>::try_parse_from(["rustingstrata", "serve"]).unwrap().cmd else { panic!() };
+        let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::Parser>::try_parse_from(["rustystrata", "serve"]).unwrap().cmd else { panic!() };
         let routed = [super::Routed { alias: "fast".into(), path: d.join("a.gguf"), engine, ctx_given: false, device_given: false, forced: vec![] }];
         assert_eq!(super::default_target("fast", &routed, &d, &d).unwrap().path, d.join("a.gguf"));
         assert_eq!(super::default_target("b.gguf", &routed, &d, &d).unwrap().path, d.join("b.gguf"));
@@ -7601,7 +7601,7 @@ mod preset_tests {
         // A relative or dot-segment router path to the same file must still deduplicate against `--models-dir`.
         let sub = d.join("cfg");
         std::fs::create_dir_all(&sub).unwrap();
-        let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::Parser>::try_parse_from(["rustingstrata", "serve"]).unwrap().cmd else { panic!() };
+        let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::Parser>::try_parse_from(["rustystrata", "serve"]).unwrap().cmd else { panic!() };
         let routed_dot = [super::Routed { alias: "fast".into(), path: sub.join("../a.gguf"), engine, ctx_given: false, device_given: false, forced: vec![] }];
         let ids_dot: Vec<_> = super::offered(&d, None, &[], &routed_dot).into_iter().filter(|m| m.1.path.starts_with(&d)).map(|m| m.0).collect();
         assert_eq!(ids_dot, ["fast", "b.gguf", "owner/x-Q4_K_M.gguf"]);
@@ -7612,7 +7612,7 @@ mod preset_tests {
     fn router_switches_presets_on_the_same_file() {
         let p = std::env::temp_dir().join(format!("strata-router-presets-{}.toml", std::process::id()));
         std::fs::write(&p, "[precise]\nmodel = 'a.gguf'\ntemp = 0\n[creative]\nmodel = 'a.gguf'\ntemp = 0.9\ntop-p = 0.8\n").unwrap();
-        let (_, router) = super::expand_router(["rustingstrata", "serve", "--router", p.to_str().unwrap()].map(std::ffi::OsString::from).to_vec()).unwrap();
+        let (_, router) = super::expand_router(["rustystrata", "serve", "--router", p.to_str().unwrap()].map(std::ffi::OsString::from).to_vec()).unwrap();
         std::fs::remove_file(&p).unwrap();
         let routed: Vec<_> = router.unwrap().entries.into_iter().map(|r| super::Routed {
             alias: r.alias, path: r.model.into(), engine: r.engine, ctx_given: r.ctx_given, device_given: r.device_given, forced: r.forced,
@@ -7640,7 +7640,7 @@ mod preset_tests {
     }
     #[test]
     fn router_section_name_beats_even_the_loaded_filename() {
-        let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::Parser>::try_parse_from(["rustingstrata", "serve"]).unwrap().cmd else { panic!() };
+        let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::Parser>::try_parse_from(["rustystrata", "serve"]).unwrap().cmd else { panic!() };
         let route = |alias: &str, file: &str| super::Routed {
             alias: alias.into(), path: file.into(), engine: engine.clone(), ctx_given: false, device_given: false, forced: vec![],
         };
@@ -7670,7 +7670,7 @@ mod preset_tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("cfg")).unwrap();
         std::fs::write(d.join("a.gguf"), b"GGUF").unwrap();
-        let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::Parser>::try_parse_from(["rustingstrata", "serve"]).unwrap().cmd else { panic!() };
+        let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::Parser>::try_parse_from(["rustystrata", "serve"]).unwrap().cmd else { panic!() };
         let routed = [super::Routed { alias: "fast".into(), path: d.join("cfg/../a.gguf"), engine, ctx_given: false, device_given: false, forced: vec![] }];
         let other = super::ModelTarget::by_path(d.join("a.gguf"), &routed);
         assert!(super::Serving::other_model("fast", Some((&other, "fast".into())), &routed, Vec::new).is_none());
@@ -7680,13 +7680,13 @@ mod preset_tests {
     fn router_device_zero_marks_device_given_and_updates_ds_devices() {
         let p = std::env::temp_dir().join(format!("strata-router-dev0-{}.toml", std::process::id()));
         std::fs::write(&p, "device = [0, 1]\n[small]\nmodel = \"a.gguf\"\ndevice = 0\n[big]\nmodel = \"b.gguf\"\n").unwrap();
-        let (_, r) = super::expand_router(["rustingstrata", "serve", "--router", p.to_str().unwrap()].map(std::ffi::OsString::from).to_vec()).unwrap();
+        let (_, r) = super::expand_router(["rustystrata", "serve", "--router", p.to_str().unwrap()].map(std::ffi::OsString::from).to_vec()).unwrap();
         let e = &r.unwrap().entries;
         assert_eq!((&e[0].engine.device[..], e[0].device_given), (&[0][..], true));
         assert_eq!((&e[1].engine.device[..], e[1].device_given), (&[0, 1][..], true));
         // Without top-level `device`, only the section setting `device = 0` marks `device_given`.
         std::fs::write(&p, "[small]\nmodel = \"a.gguf\"\ndevice = 0\n[plain]\nmodel = \"b.gguf\"\n").unwrap();
-        let (_, r) = super::expand_router(["rustingstrata", "serve", "--router", p.to_str().unwrap()].map(std::ffi::OsString::from).to_vec()).unwrap();
+        let (_, r) = super::expand_router(["rustystrata", "serve", "--router", p.to_str().unwrap()].map(std::ffi::OsString::from).to_vec()).unwrap();
         let e = &r.unwrap().entries;
         assert_eq!((&e[0].engine.device[..], e[0].device_given), (&[0][..], true));
         assert_eq!((&e[1].engine.device[..], e[1].device_given), (&[0][..], false));
@@ -7708,24 +7708,24 @@ mod preset_tests {
         std::fs::write(&p, "k = \"q8\"\nv = \"q4\"\n[sym]\nmodel = \"a.gguf\"\nkv = \"f16\"\n[mix]\nmodel = \"b.gguf\"\nkv = \"f16\"\nv = \"q2\"\n[inherit]\nmodel = \"c.gguf\"\n").unwrap();
         let f = p.to_str().unwrap();
         let eff = |e: &super::Engine| super::effective_kv(&e.kv, e.k.as_deref(), e.v.as_deref()).unwrap();
-        let (_, r) = super::expand_router(["rustingstrata", "serve", "--router", f].map(std::ffi::OsString::from).to_vec()).unwrap();
+        let (_, r) = super::expand_router(["rustystrata", "serve", "--router", f].map(std::ffi::OsString::from).to_vec()).unwrap();
         let e = &r.unwrap().entries;
         assert_eq!(eff(&e[0].engine), ("f16".into(), "f16".into()), "section kv must override top-level k/v");
         assert_eq!(eff(&e[1].engine), ("f16".into(), "q2".into()), "section kv+v must override top-level k/v");
         assert_eq!(eff(&e[2].engine), ("q8".into(), "q4".into()), "section without kv keeps top-level k/v");
         // CLI `--kv` wins over both top-level and section `k`/`v`.
-        let (out, r) = super::expand_router(["rustingstrata", "serve", "--router", f, "--kv", "f16"].map(std::ffi::OsString::from).to_vec()).unwrap();
+        let (out, r) = super::expand_router(["rustystrata", "serve", "--router", f, "--kv", "f16"].map(std::ffi::OsString::from).to_vec()).unwrap();
         let m = super::cli_command().try_get_matches_from(&out).unwrap();
         let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::FromArgMatches>::from_arg_matches(&m).unwrap().cmd else { panic!() };
         assert_eq!(eff(&engine), ("f16".into(), "f16".into()), "CLI --kv must override router top-level k/v");
         assert_eq!(eff(&r.unwrap().entries[2].engine), ("f16".into(), "f16".into()), "CLI --kv must override router section k/v");
         // Top-level `kv` still combines with a section overriding only one half (`k`).
         std::fs::write(&p, "kv = \"q8\"\n[half]\nmodel = \"a.gguf\"\nk = \"f16\"\n").unwrap();
-        let (_, r) = super::expand_router(["rustingstrata", "serve", "--router", f].map(std::ffi::OsString::from).to_vec()).unwrap();
+        let (_, r) = super::expand_router(["rustystrata", "serve", "--router", f].map(std::ffi::OsString::from).to_vec()).unwrap();
         assert_eq!(eff(&r.unwrap().entries[0].engine), ("f16".into(), "q8".into()));
         // Same for `--preset`: CLI `--kv` replaces preset `k`/`v`.
         std::fs::write(&p, "k = \"q8\"\nv = \"q4\"\n").unwrap();
-        let out = super::expand_preset(["rustingstrata", "serve", "--preset", f, "--kv", "f16"].map(std::ffi::OsString::from).to_vec()).unwrap();
+        let out = super::expand_preset(["rustystrata", "serve", "--preset", f, "--kv", "f16"].map(std::ffi::OsString::from).to_vec()).unwrap();
         let m = super::cli_command().try_get_matches_from(&out).unwrap();
         let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::FromArgMatches>::from_arg_matches(&m).unwrap().cmd else { panic!() };
         assert_eq!(eff(&engine), ("f16".into(), "f16".into()), "CLI --kv must override preset k/v");
@@ -7744,20 +7744,20 @@ mod preset_tests {
     fn command_line_wins_and_other_commands_keys_are_skipped() {
         let p = std::env::temp_dir().join(format!("strata-preset-{}.toml", std::process::id()));
         std::fs::write(&p, "ctx = 4096\nkv = \"q8\"\nfixed_experts = true\nllama_numerics = false\napi_key = \"x\"\n").unwrap();
-        let args = ["rustingstrata", "chat", "--model", "m.gguf", "--preset", p.to_str().unwrap(), "--ctx", "8192"].map(std::ffi::OsString::from).to_vec();
+        let args = ["rustystrata", "chat", "--model", "m.gguf", "--preset", p.to_str().unwrap(), "--ctx", "8192"].map(std::ffi::OsString::from).to_vec();
         let out = super::expand_preset(args).unwrap();
         let out: Vec<_> = out.iter().map(|a| a.to_str().unwrap()).collect();
-        assert_eq!(out, ["rustingstrata", "chat", "--kv=q8", "--fixed-experts", "--model", "m.gguf", "--preset", p.to_str().unwrap(), "--ctx", "8192"]);
+        assert_eq!(out, ["rustystrata", "chat", "--kv=q8", "--fixed-experts", "--model", "m.gguf", "--preset", p.to_str().unwrap(), "--ctx", "8192"]);
         let m = super::cli_command().try_get_matches_from(&out).unwrap();
         let Some(super::Cmd::Chat { engine, .. }) = <super::Cli as clap::FromArgMatches>::from_arg_matches(&m).unwrap().cmd else { panic!() };
         assert_eq!((engine.ctx, engine.kv.as_str(), engine.fixed_experts), (8192, "q8", true));
         std::fs::write(&p, "ctxx = 1\n").unwrap();
-        let err = super::expand_preset(["rustingstrata", "chat", "--preset", p.to_str().unwrap()].map(std::ffi::OsString::from).to_vec()).unwrap_err();
+        let err = super::expand_preset(["rustystrata", "chat", "--preset", p.to_str().unwrap()].map(std::ffi::OsString::from).to_vec()).unwrap_err();
         assert!(format!("{err:#}").contains("`ctxx` is not a flag"), "{err:#}");
         // A preset does not name a router, for `serve` or for the commands that would skip the key.
         std::fs::write(&p, "router = \"r.toml\"\n").unwrap();
         for cmd in ["serve", "chat"] {
-            let err = super::expand_preset(["rustingstrata", cmd, "--preset", p.to_str().unwrap()].map(std::ffi::OsString::from).to_vec()).unwrap_err();
+            let err = super::expand_preset(["rustystrata", cmd, "--preset", p.to_str().unwrap()].map(std::ffi::OsString::from).to_vec()).unwrap_err();
             assert!(format!("{err:#}").contains("`router` cannot go in a preset"), "{cmd}: {err:#}");
         }
         let _ = std::fs::remove_file(&p);
@@ -7780,8 +7780,8 @@ mod flag_tests {
     fn reasoning_effort_flag_takes_levels_and_inkling_numbers() {
         for ok in ["none", "off", "low", "high", "xhigh", "max", "0", "0.5", "0.99"] { assert_eq!(super::parse_effort(ok).as_deref(), Ok(ok)); }
         for bad in ["hgih", "", "1", "-0.1", "medium-ish"] { assert!(super::parse_effort(bad).is_err(), "{bad}"); }
-        assert!(super::Cli::try_parse_from(["rustingstrata", "serve", "--reasoning-effort", "hgih"]).is_err());
-        assert!(super::Cli::try_parse_from(["rustingstrata", "serve", "--reasoning-effort", "xhigh"]).is_ok());
+        assert!(super::Cli::try_parse_from(["rustystrata", "serve", "--reasoning-effort", "hgih"]).is_err());
+        assert!(super::Cli::try_parse_from(["rustystrata", "serve", "--reasoning-effort", "xhigh"]).is_ok());
     }
 
     #[test]
@@ -7819,7 +7819,7 @@ mod flag_tests {
     #[test]
     fn serve_takes_an_mcp_file() {
         use clap::Parser;
-        let Some(super::Cmd::Serve { mcp, .. }) = super::Cli::try_parse_from(["rustingstrata", "serve", "--mcp", "/tmp/m.json"]).unwrap().cmd else { panic!() };
+        let Some(super::Cmd::Serve { mcp, .. }) = super::Cli::try_parse_from(["rustystrata", "serve", "--mcp", "/tmp/m.json"]).unwrap().cmd else { panic!() };
         assert_eq!(mcp, Some(std::path::PathBuf::from("/tmp/m.json")));
     }
 
@@ -8008,7 +8008,7 @@ mod flag_tests {
     /// An MTP depth wins only when its decode beats every lower depth measured; a prefill swing cannot carry it.
     #[test]
     fn calibrate_keeps_mtp_depths_the_decode_backs() {
-        use rusting_strata::calibrate::{Knobs, Measurement, SearchResult, Trial};
+        use rustystrata::calibrate::{Knobs, Measurement, SearchResult, Trial};
         let t = |mtp: f64, prefill: f64, decode: f64, score: f64| {
             let mut k = Knobs::default();
             k.set("chunk", 4096.0); k.set("mtp", mtp); k.set("short", 32.0);
@@ -8130,7 +8130,7 @@ mod bench_tests {
         let Some(path) = std::env::var_os("STRATA_CPU_PARITY_MODEL") else { return };
         let g = Gguf::open(Path::new(&path)).unwrap();
         let reference = Model::load(&g).unwrap();
-        let Some(Cmd::Bench { mut engine, .. }) = Cli::parse_from(["rustingstrata", "bench", "--model", "fixture"]).cmd else { unreachable!() };
+        let Some(Cmd::Bench { mut engine, .. }) = Cli::parse_from(["rustystrata", "bench", "--model", "fixture"]).cmd else { unreachable!() };
         let model = engine.load_inference_model(&g, None).unwrap();
         let mut a = State::new(&reference.cfg);
         let mut b = State::new(&model.cfg);
@@ -8264,9 +8264,9 @@ mod bench_tests {
 
     #[test]
     fn bench_record_rejects_json_out_dash() {
-        let e = Cli::try_parse_from(["rustingstrata", "bench", "--model", "m.gguf", "--json-out", "-"]).err().unwrap();
+        let e = Cli::try_parse_from(["rustystrata", "bench", "--model", "m.gguf", "--json-out", "-"]).err().unwrap();
         assert!(e.to_string().contains("stdout carries the text block"), "{e}");
-        assert!(Cli::try_parse_from(["rustingstrata", "bench", "--model", "m.gguf", "--json-out", "/tmp/x.json"]).is_ok());
+        assert!(Cli::try_parse_from(["rustystrata", "bench", "--model", "m.gguf", "--json-out", "/tmp/x.json"]).is_ok());
     }
 }
 
@@ -8387,7 +8387,7 @@ mod calibrate_cli_tests {
     #[test]
     fn cli_parses_the_v2_calibration_flags() {
         let cli = Cli::try_parse_from([
-            "rustingstrata", "calibrate", "--model", "m.gguf", "--samples", "7", "--reps", "2",
+            "rustystrata", "calibrate", "--model", "m.gguf", "--samples", "7", "--reps", "2",
             "--pp", "128,512", "--tg", "16", "--chunk-values", "1024,2048", "--task", "user:prompts.txt",
             "--seed", "9", "--dry-run",
         ]).unwrap();
@@ -8402,13 +8402,13 @@ mod calibrate_cli_tests {
             }
             _other => panic!("wrong command"),
         }
-        assert!(Cli::try_parse_from(["rustingstrata", "calibrate", "--model", "m.gguf", "--chunk-values", "1024,0"]).is_err(), "chunk 0 is the server's own chunk, not a size");
+        assert!(Cli::try_parse_from(["rustystrata", "calibrate", "--model", "m.gguf", "--chunk-values", "1024,0"]).is_err(), "chunk 0 is the server's own chunk, not a size");
     }
 
     #[test]
     fn calibrate_takes_the_setup_flags_of_the_runs_and_hands_them_to_bench() {
         let cli = Cli::try_parse_from([
-            "rustingstrata", "calibrate", "--model", "m.gguf", "--kv", "turbo4-3", "--k", "q8", "--v", "f16", "--ple", "t.gguf",
+            "rustystrata", "calibrate", "--model", "m.gguf", "--kv", "turbo4-3", "--k", "q8", "--v", "f16", "--ple", "t.gguf",
             "--threads", "6", "--cache-ram", "0", "--arena", "--host-share", "4",
         ]).unwrap();
         let Some(Cmd::Calibrate { kv, setup, .. }) = cli.cmd else { panic!("wrong command") };
@@ -8417,9 +8417,9 @@ mod calibrate_cli_tests {
         let args = setup.args();
         assert_eq!(args, ["--k", "q8", "--v", "f16", "--threads", "6", "--cache-ram", "0", "--host-share", "4", "--arena"]);
         // `bench` must take every one of them, with the flags calibrate always passes.
-        let bench = ["rustingstrata", "bench", "--model", "m.gguf", "--kv", "turbo4-3"].into_iter().chain(args.iter().map(String::as_str));
+        let bench = ["rustystrata", "bench", "--model", "m.gguf", "--kv", "turbo4-3"].into_iter().chain(args.iter().map(String::as_str));
         assert!(matches!(Cli::try_parse_from(bench).unwrap().cmd, Some(Cmd::Bench { .. })));
-        let spec = Cli::try_parse_from(["rustingstrata", "calibrate", "spec", "--model", "m.gguf", "--v", "q4", "--ple", "t.gguf"]).unwrap();
+        let spec = Cli::try_parse_from(["rustystrata", "calibrate", "spec", "--model", "m.gguf", "--v", "q4", "--ple", "t.gguf"]).unwrap();
         let Some(Cmd::Calibrate { sub: Some(CalibrateSub::Spec { setup, .. }), .. }) = spec.cmd else { panic!("wrong command") };
         assert_eq!(setup.args(), ["--v", "q4"]);
     }
@@ -8427,7 +8427,7 @@ mod calibrate_cli_tests {
     #[test]
     fn serve_calibrate_forwards_kv_setup_and_aux_flag() {
         let cli = Cli::try_parse_from([
-            "rustingstrata", "serve", "--model", "m.gguf", "--gpu",
+            "rustystrata", "serve", "--model", "m.gguf", "--gpu",
             "--ctx", "32768", "--kv", "turbo4-3", "--k", "q8", "--v", "f16", "--kv-host", "3",
             "--threads", "6", "--cache-ram", "0", "--ram-margin", "1024", "--max-ram", "8192",
             "--cpu-frac", "0.5", "--host-share", "4", "--arena", "--pin", "--prefill-cpu",
@@ -8450,7 +8450,7 @@ mod calibrate_cli_tests {
         ]);
 
         // Every forwarded flag must round-trip cleanly through `bench_sample_args` into `Cmd::Bench`.
-        let mut bench_args = vec![std::ffi::OsString::from("rustingstrata")];
+        let mut bench_args = vec![std::ffi::OsString::from("rustystrata")];
         bench_args.extend(bench_sample_args(&s, &Knobs::default(), &s.pp, s.reps, Path::new("out.json"), None));
         let Some(Cmd::Bench { engine: bench, .. }) = Cli::try_parse_from(&bench_args).unwrap().cmd else { panic!("wrong command") };
         assert_eq!(bench.ctx, 32768);
@@ -8482,7 +8482,7 @@ mod calibrate_cli_tests {
 
         // `--draft-model` maps to `--draft-model` (and takes precedence over `--mtp-model`), while defaults emit no extra flags.
         let cli_draft = Cli::try_parse_from([
-            "rustingstrata", "serve", "--model", "m.gguf", "--gpu",
+            "rustystrata", "serve", "--model", "m.gguf", "--gpu",
             "--mtp-model", "head.gguf", "--draft-model", "draft.gguf",
         ]).unwrap();
         let Some(Cmd::Serve { engine: e_draft, .. }) = cli_draft.cmd else { panic!("wrong command") };
@@ -8495,7 +8495,7 @@ mod calibrate_cli_tests {
     #[test]
     fn bench_sample_args_maps_direct_and_indexed_knobs() {
         let parse = |args: Vec<std::ffi::OsString>| {
-            let mut argv = vec![std::ffi::OsString::from("rustingstrata")];
+            let mut argv = vec![std::ffi::OsString::from("rustystrata")];
             argv.extend(args);
             let Some(Cmd::Bench { engine, .. }) = Cli::try_parse_from(&argv).unwrap().cmd else { panic!("wrong command") };
             engine
@@ -8553,7 +8553,7 @@ mod calibrate_cli_tests {
     #[test]
     fn cli_parses_the_spec_subcommand() {
         let cli = Cli::try_parse_from([
-            "rustingstrata", "calibrate", "spec", "--model", "m.gguf", "--tasks", "prose,coding",
+            "rustystrata", "calibrate", "spec", "--model", "m.gguf", "--tasks", "prose,coding",
             "--spec-types", "none,ngram-simple,ngram-mod", "--draft-max", "4,8", "--ngram-n", "3,6",
             "--samples", "5", "--dry-run",
         ]).unwrap();
@@ -8635,12 +8635,12 @@ mod calibrate_cli_tests {
     #[test]
     fn a_pinned_threads_flag_is_not_searched_in_either_spelling() {
         for flags in [vec!["--threads", "4"], vec!["--threads=4"]] {
-            let argv = ["rustingstrata", "calibrate", "--model", "m.gguf"].into_iter().chain(flags);
+            let argv = ["rustystrata", "calibrate", "--model", "m.gguf"].into_iter().chain(flags);
             let Some(Cmd::Calibrate { setup, .. }) = Cli::try_parse_from(argv).unwrap().cmd else { panic!("wrong command") };
             assert_eq!(setup.args(), ["--threads", "4"]);
             assert!(threads_to_search(setup.threads, Some(6)).is_empty());
         }
-        let Some(Cmd::Calibrate { setup, .. }) = Cli::try_parse_from(["rustingstrata", "calibrate", "--model", "m.gguf"]).unwrap().cmd
+        let Some(Cmd::Calibrate { setup, .. }) = Cli::try_parse_from(["rustystrata", "calibrate", "--model", "m.gguf"]).unwrap().cmd
             else { panic!("wrong command") };
         assert_eq!(threads_to_search(setup.threads, Some(6)), vec![3, 4, 5, 6]);
     }
@@ -8931,39 +8931,39 @@ mod pretty_cli_tests {
 
     #[test]
     fn serve_defaults_to_timestamped_logs_and_pretty_is_opt_in() {
-        let cli = Cli::try_parse_from(["rustingstrata", "serve"]).unwrap();
+        let cli = Cli::try_parse_from(["rustystrata", "serve"]).unwrap();
         let Some(Cmd::Serve { engine, .. }) = cli.cmd else { panic!("expected serve") };
         assert!(!engine.pretty);
         assert!(!engine.graph);
 
-        assert!(Cli::try_parse_from(["rustingstrata", "serve", "--graph"]).is_err());
-        assert!(Cli::try_parse_from(["rustingstrata", "serve", "--status-graph"]).is_err());
-        assert!(Cli::try_parse_from(["rustingstrata", "serve", "--ugly"]).is_err());
+        assert!(Cli::try_parse_from(["rustystrata", "serve", "--graph"]).is_err());
+        assert!(Cli::try_parse_from(["rustystrata", "serve", "--status-graph"]).is_err());
+        assert!(Cli::try_parse_from(["rustystrata", "serve", "--ugly"]).is_err());
 
-        let cli = Cli::try_parse_from(["rustingstrata", "serve", "--pretty", "--graph"]).unwrap();
+        let cli = Cli::try_parse_from(["rustystrata", "serve", "--pretty", "--graph"]).unwrap();
         let Some(Cmd::Serve { engine, host, .. }) = cli.cmd else { panic!("expected serve") };
         assert!(engine.pretty);
         assert!(engine.graph);
         assert_eq!(host.max_body, 8);
 
-        let cli = Cli::try_parse_from(["rustingstrata", "serve", "--max-body", "64"]).unwrap();
+        let cli = Cli::try_parse_from(["rustystrata", "serve", "--max-body", "64"]).unwrap();
         let Some(Cmd::Serve { host, .. }) = cli.cmd else { panic!("expected serve") };
         assert_eq!(host.max_body, 64);
     }
 
     #[test]
     fn calibrate_defaults_to_timestamped_logs_and_pretty_is_opt_in() {
-        let cli = Cli::try_parse_from(["rustingstrata", "calibrate", "--model", "m.gguf"]).unwrap();
+        let cli = Cli::try_parse_from(["rustystrata", "calibrate", "--model", "m.gguf"]).unwrap();
         let Some(Cmd::Calibrate { pretty, graph, .. }) = cli.cmd else { panic!("expected calibrate") };
         assert!(!pretty);
         assert!(!graph);
 
-        assert!(Cli::try_parse_from(["rustingstrata", "calibrate", "--model", "m.gguf", "--graph"]).is_err());
-        assert!(Cli::try_parse_from(["rustingstrata", "calibrate", "--model", "m.gguf", "--status-graph"]).is_err());
-        assert!(Cli::try_parse_from(["rustingstrata", "calibrate", "--model", "m.gguf", "--ugly"]).is_err());
+        assert!(Cli::try_parse_from(["rustystrata", "calibrate", "--model", "m.gguf", "--graph"]).is_err());
+        assert!(Cli::try_parse_from(["rustystrata", "calibrate", "--model", "m.gguf", "--status-graph"]).is_err());
+        assert!(Cli::try_parse_from(["rustystrata", "calibrate", "--model", "m.gguf", "--ugly"]).is_err());
 
         let cli = Cli::try_parse_from([
-            "rustingstrata", "calibrate", "--model", "m.gguf", "--pretty", "--graph",
+            "rustystrata", "calibrate", "--model", "m.gguf", "--pretty", "--graph",
         ]).unwrap();
         let Some(Cmd::Calibrate { pretty, graph, .. }) = cli.cmd else { panic!("expected calibrate") };
         assert!(pretty);
@@ -8999,10 +8999,10 @@ mod effort_levels_tests {
     #[test]
     fn media_prompt_lays_a_video_out_like_video_prompt() {
         let Ok(path) = std::env::var("STRATA_QWEN4") else { eprintln!("skip: STRATA_QWEN4 unset"); return; };
-        let g = rusting_strata::gguf::Gguf::open(Path::new(&path)).unwrap();
+        let g = rustystrata::gguf::Gguf::open(Path::new(&path)).unwrap();
         let tok = Tokenizer::from_gguf(&g).unwrap();
         let stamps: Vec<String> = ["<0.3 seconds>", "<1.4 seconds>", "<2.6 seconds>"].map(String::from).into();
-        let mark = rusting_strata::chat::IMAGE_MARK;
+        let mark = rustystrata::chat::IMAGE_MARK;
         for (before, after) in [("<|im_start|>user\n", "\nWhat happens?<|im_end|>\n<|im_start|>assistant\n"), ("Describe it. ", " Thanks."), ("", "")] {
             let want = vision::video::video_prompt(&tok, before, &stamps, after, &[(10, 8); 3]).unwrap();
             let input = ImageInput { grids: vec![(10, 8); 3], embeddings: vec![], hashes: vec![] };
@@ -9108,7 +9108,7 @@ mod prompt_cache_path_tests {
 
     #[test]
     fn serve_cli_accepts_prompt_cache_directory() {
-        let cli = Cli::try_parse_from(["rustingstrata", "serve", "--prompt-cache", "/var/cache/strata/"]).unwrap();
+        let cli = Cli::try_parse_from(["rustystrata", "serve", "--prompt-cache", "/var/cache/strata/"]).unwrap();
         let Some(Cmd::Serve { engine, .. }) = cli.cmd else { panic!("expected serve") };
         assert_eq!(engine.prompt_cache.as_deref(), Some(Path::new("/var/cache/strata/")));
     }
@@ -9375,7 +9375,7 @@ mod dockerignore_tests {
         assert!(is_dockerignored(&rules, "docs/HOSTING.md"));
         assert!(is_dockerignored(&rules, "docs/BENCHMARKS.md"));
         assert!(is_dockerignored(&rules, "docs/parity/cross-backend.json"));
-        assert!(is_dockerignored(&rules, "target/release/rustingstrata"));
+        assert!(is_dockerignored(&rules, "target/release/rustystrata"));
         assert!(is_dockerignored(&rules, ".git/HEAD"));
         assert!(is_dockerignored(&rules, ".github/workflows/ci.yml"));
         assert!(is_dockerignored(&rules, "examples/ds_run.rs"));
@@ -9385,7 +9385,7 @@ mod dockerignore_tests {
 #[cfg(test)]
 mod reply_cache_tests {
     use super::{reply_keep_len, think_close_str};
-    use rusting_strata::chat::Template;
+    use rustystrata::chat::Template;
 
     #[test]
     fn only_keep_eos_when_it_ended_the_reply() {

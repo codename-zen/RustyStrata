@@ -1679,7 +1679,7 @@ impl Backend for Gpu {
     fn int8_gemm(&self, ty: GgmlType) -> bool { self.wmma_gemm() && crate::cuda::Gpu::mmq(ty) }
 
     /// The same question as `int8_gemm`, and they must not disagree: the tests build their reference from this, and
-    /// a `true` here with `int8_gemm` false made them read a Q2_0 GEMM 0.0043 off the f16 result (#228). The trait
+    /// a `true` here with `int8_gemm` false made them read a Q2_0 GEMM 0.0043 off the f16 result (RustingStrata#228). The trait
     /// default is CUDA's type policy alone, with no device in it.
     fn mmq(&self, ty: GgmlType) -> bool { self.int8_gemm(ty) }
 

@@ -1,12 +1,12 @@
 //! Gated by STRATA_GIGACHAT4_MODEL (path to a GigaChat 4 GGUF with its MTP block) and a GPU. Skips when unset.
-use rusting_strata::{gguf::Gguf, gigachat4, tokenizer::Tokenizer};
+use rustystrata::{gguf::Gguf, gigachat4, tokenizer::Tokenizer};
 
 /// Greedy tokens with MTP drafts (accepted ones and rolled-back ones) match plain steps on the same model.
 #[test]
 fn mtp_decode_matches_plain_steps() {
     let Ok(p) = std::env::var("STRATA_GIGACHAT4_MODEL") else { eprintln!("STRATA_GIGACHAT4_MODEL unset, skipping"); return };
     unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") };
-    rusting_strata::deepseek::chat::gpu_defaults();
+    rustystrata::deepseek::chat::gpu_defaults();
     gigachat4::MTP.store(true, std::sync::atomic::Ordering::Relaxed);
     let g = Gguf::open(std::path::Path::new(&p)).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
@@ -22,7 +22,7 @@ fn mtp_decode_matches_plain_steps() {
     let mut l = m.prefill(&ids);
     let mut plain = vec![];
     for i in 0..n {
-        let t = rusting_strata::grammar::greedy(&mut None, &mut l);
+        let t = rustystrata::grammar::greedy(&mut None, &mut l);
         plain.push(t);
         if i + 1 < n { l = m.step(t); }
     }

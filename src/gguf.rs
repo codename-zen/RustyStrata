@@ -316,7 +316,7 @@ impl Gguf {
 
     /// A Qwen3.8 Flash-Next file without its n-gram table (`-noPLE`) takes the table from another GGUF: `--ple`
     /// (`STRATA_PLE`), else the one file next to the model whose name has "PLE" in it and that holds the table, as
-    /// llama.cpp's `--ple` and Strata load it (issue #127).
+    /// llama.cpp's `--ple` and Strata load it (RustingStrata#127).
     fn add_ple(&mut self, path: &Path, ple: Option<PathBuf>) -> anyhow::Result<()> {
         let Some(arch) = self.meta.get("general.architecture").and_then(Value::as_str) else { return Ok(()) };
         // Not a file that was already taken as a shard.
@@ -426,7 +426,7 @@ impl Gguf {
     }
 
     /// The first shard of a model, opened for its metadata and tensor list only: the file is not read into the page
-    /// cache and the other shards are not opened. For a caller that asks what a file is (the model list, issue #211).
+    /// cache and the other shards are not opened. For a caller that asks what a file is (the model list, RustingStrata#211).
     pub fn head(path: &Path) -> anyhow::Result<Gguf> { Self::open_one(path, 0, false, MoeOptions::default()) }
 
     /// A standalone MTP draft head (`--mtp-model`): the nextn block of a model and none of its layers.

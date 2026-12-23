@@ -1009,33 +1009,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rusting_strata"
-version = "1.8.8"
-dependencies = [
- "anyhow",
- "ash",
- "base64 0.22.1",
- "clap",
- "console",
- "crossterm",
- "cudarc",
- "half",
- "image",
- "indexmap",
- "indicatif",
- "libloading 0.9.0",
- "memmap2",
- "minijinja",
- "minijinja-contrib",
- "rayon",
- "serde",
- "serde_json",
- "socket2",
- "tokenizers",
- "ureq",
-]
-
-[[package]]
 name = "rustix"
 version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1081,6 +1054,33 @@ dependencies = [
  "ring",
  "rustls-pki-types",
  "untrusted",
+]
+
+[[package]]
+name = "rustystrata"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "ash",
+ "base64 0.22.1",
+ "clap",
+ "console",
+ "crossterm",
+ "cudarc",
+ "half",
+ "image",
+ "indexmap",
+ "indicatif",
+ "libloading 0.9.0",
+ "memmap2",
+ "minijinja",
+ "minijinja-contrib",
+ "rayon",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tokenizers",
+ "ureq",
 ]
 
 [[package]]

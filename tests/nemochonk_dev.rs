@@ -3,7 +3,7 @@
 //! `src/nemochonk/forward.rs`. The CUDA IQ expert projections are checked against the CPU integer dots.
 mod common;
 use half::f16;
-use rusting_strata::backend::Backend;
+use rustystrata::backend::Backend;
 
 fn rand(n: usize, seed: &mut u64, scale: f32) -> Vec<f32> {
     (0..n).map(|_| { *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (((*seed >> 33) as f32 / (1u64 << 31) as f32) - 0.5) * 2.0 * scale }).collect()
@@ -330,7 +330,7 @@ fn nemo_gdp_narrow_value_width_matches_host() {
 #[test]
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
 fn cuda_nemo_iq_matches_host_expert_rows() {
-    use rusting_strata::{deepseek::mat::{Mat, matvec_rows}, quant::GgmlType};
+    use rustystrata::{deepseek::mat::{Mat, matvec_rows}, quant::GgmlType};
     let _guard = common::gpu_lock();
     if ["STRATA_CPU_REF", "STRATA_AVX512", "STRATA_SCALAR"].iter().any(|k| std::env::var_os(k).is_some()) {
         return eprintln!("SKIP: non-default CPU dot products");

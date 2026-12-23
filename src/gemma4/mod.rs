@@ -128,7 +128,7 @@ pub fn gpu_defaults() {
     }
 }
 
-/// `rustingstrata generate` for gemma4: raw prompt (BOS prepended, no template), greedy.
+/// `rustystrata generate` for gemma4: raw prompt (BOS prepended, no template), greedy.
 /// STRATA_G4_FORCE=<file of comma-separated ids> teacher-forces those tokens, STRATA_G4_TOP5 prints top-5 log-probs per step.
 pub fn generate(g: &Gguf, prompt: &str, n: usize) -> anyhow::Result<()> {
     gpu_defaults();
@@ -276,7 +276,7 @@ fn reusable_prefix(cached: &[u32], visual: Option<&VisualRows>, ids: &[u32], seq
     rows.next().is_none()
 }
 
-/// `rustingstrata chat` for gemma4: greedy, KV kept across turns while the history extends it.
+/// `rustystrata chat` for gemma4: greedy, KV kept across turns while the history extends it.
 /// `images` are encoded once by the caller and placed at the first `<image>` marker (or before the first user
 /// turn when the marker is absent).
 pub fn chat(
@@ -330,7 +330,7 @@ pub fn chat(
     Ok(())
 }
 
-/// The chat of `rustingstrata serve` for gemma4 (see `serve::Own`): one request at a time, JSON or SSE.
+/// The chat of `rustystrata serve` for gemma4 (see `serve::Own`): one request at a time, JSON or SSE.
 /// Greedy only (sampling is not applied); prompt + reply limited
 /// to the trained context; KV reused when the prompt extends it. Images in messages are encoded with
 /// `mmproj` when given.

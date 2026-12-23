@@ -551,9 +551,9 @@ impl Vk {
             else { 0 };
         // Without int8 cooperative matrices the int8 GEMM (gemmi_dp) sums with dotPacked4x8EXT. A device without a
         // 4 x int8 dot instruction (Vega 10 / gfx900: it came with gfx906) has the driver emulate it. The AMD
-        // proprietary driver does that so slowly that its float GEMM is 11x faster there (issue #133: prefill 30 vs
+        // proprietary driver does that so slowly that its float GEMM is 11x faster there (RustingStrata#133: prefill 30 vs
         // 340 tok/s on a Vega 56), so gemm_raw takes gemm_f_dp, as llama.cpp does. RADV keeps gemmi_dp there, as before
-        // 1.4.2: since gemm_f_dp became the default, a Vega 64 hangs in long agentic runs (issue #148). STRATA_VK_DP4=0
+        // 1.4.2: since gemm_f_dp became the default, a Vega 64 hangs in long agentic runs (RustingStrata#148). STRATA_VK_DP4=0
         // or 1 overrides the choice.
         let mut idp = vk::PhysicalDeviceShaderIntegerDotProductProperties::default();
         let mut drv = vk::PhysicalDeviceDriverProperties::default();
@@ -657,7 +657,7 @@ impl Vk {
         // the refusal without a doctored shader.
         let mut smem_limit = unsafe { instance.get_physical_device_properties(pd) }.limits.max_compute_shared_memory_size;
         // The AMD proprietary driver on Windows reports 32768 on RDNA3/4 cards (cooperative matrices) and on GCN (Vega,
-        // issue #133), which really have 64 KB (issue #20; vulkaninfo agrees with the driver, Linux RADV reports 65536).
+        // RustingStrata#133), which really have 64 KB (RustingStrata#20; vulkaninfo agrees with the driver, Linux RADV reports 65536).
         // No kernel needs more than 49152.
         let mut drv = vk::PhysicalDeviceDriverProperties::default();
         unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut drv)) };
@@ -750,7 +750,7 @@ impl Vk {
     }
 }
 
-// Adapted from Andrey Svininykh's #472 (6354065e).
+// Adapted from Andrey Svininykh's RustingStrata#472 (6354065e).
 // Only submitted signals are safe to wait on during recovery.
 fn submit_signal(value: &mut u64, submit: impl FnOnce(u64) -> Result<(), vk::Result>) -> Result<(), vk::Result> {
     let next = value.checked_add(1).ok_or(vk::Result::ERROR_TOO_MANY_OBJECTS)?;
@@ -2053,7 +2053,7 @@ impl Backend for Vk {
     ) -> anyhow::Result<()> {
         ensure!(hd > 0 && hd <= 128 && hd % 32 == 0, "ink_attn_prefill: unsupported hd={hd}");
         // A full layer (no kc_new) costs nt * (pos + nt) query-key pairs and grows past amdgpu's job timeout at a deep
-        // context (#338). Cut it into query slices, each its own submit, the way attn_prefill_m does; every query is
+        // context (RustingStrata#338). Cut it into query slices, each its own submit, the way attn_prefill_m does; every query is
         // independent, so the output is the same. kc_new reads rows relative to pos, so SWA chunks stay whole (their
         // window bounds them anyway). STRATA_VK_ATTN_BUDGET overrides the pairs per slice, 0 turns slicing off.
         let budget = std::env::var("STRATA_VK_ATTN_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1 << 25);
@@ -2150,7 +2150,7 @@ impl Backend for Vk {
         // 3.5 s at the 8x slower AMD pace the report implies. That is the cooperative-matrix kernel. Without
         // cooperative matrices (tiled, dp, llama numerics) a pair costs about 8x more: measured 13 ns on the 3060
         // (attn_prefill_tile, Flash-Next, q8 KV), so 2^28 did not split chunk 4096 below position 61440 while one
-        // job there already ran 2.5 s on the 3060 and past 10 s on RDNA2 (#42). Their default is 2^25, 0.44 s on
+        // job there already ran 2.5 s on the 3060 and past 10 s on RDNA2 (RustingStrata#42). Their default is 2^25, 0.44 s on
         // the 3060.
         // ponytail: fixed budgets from one card; time the first slice and adapt if a slower device still resets.
         let pos = self.step_pos(step)?;

@@ -16,9 +16,9 @@ function Get-Settings {
 
 function Get-Exe([string]$Given) {
   if (-not $Given) { $Given = (Get-Settings).exe }
-  if (-not $Given) { $Given = Join-Path $Repo 'target\release\rustingstrata.exe' }
+  if (-not $Given) { $Given = Join-Path $Repo 'target\release\rustystrata.exe' }
   if (-not (Test-Path $Given -PathType Leaf)) {
-    throw "rustingstrata.exe was not found at $Given. Run 'cargo build --release --locked' in the repo, or pass -Exe PATH."
+    throw "rustystrata.exe was not found at $Given. Run 'cargo build --release --locked' in the repo, or pass -Exe PATH."
   }
   (Resolve-Path $Given).ProviderPath
 }

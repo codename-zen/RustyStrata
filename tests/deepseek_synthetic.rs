@@ -4,8 +4,8 @@
 //! too small for the experts (eviction and staging), and with no expert budget at all.
 //! The tests serialize environment changes and device state with the same process-local mutex.
 mod common;
-use rusting_strata::deepseek::{DsConfig, forward::DsModel, mat};
-use rusting_strata::gguf::Gguf;
+use rustystrata::deepseek::{DsConfig, forward::DsModel, mat};
+use rustystrata::gguf::Gguf;
 use std::io::Write;
 
 fn write_str(buf: &mut Vec<u8>, s: &str) {
@@ -203,7 +203,7 @@ fn sizes(g: &Gguf) -> (usize, usize) {
 #[test]
 fn grouped_prefill_matches_single_chunks_bitwise_on_cpu() {
     use common::EnvVar;
-    use rusting_strata::deepseek::forward::IMAGE;
+    use rustystrata::deepseek::forward::IMAGE;
     let lock = common::gpu_lock();
     let _cpu = EnvVar::set(&lock, "STRATA_DS_GPU", "0");
     let _chunk = EnvVar::set(&lock, "STRATA_DS_CHUNK", "3");
@@ -267,7 +267,7 @@ fn synthetic_gpu_offload_matches_cpu_reference() {
         eprintln!("q8={q8} CPU chunked prefill: max |chunked - stepped| = {w:.2e}");
         assert!(w < 1e-4, "q8={q8}: CPU chunked prefill differs from token-by-token by {w}");
         // The block crosses two chunk boundaries, with a final image row handled as a single step.
-        use rusting_strata::deepseek::forward::IMAGE;
+        use rustystrata::deepseek::forward::IMAGE;
         let ids = [3, IMAGE, IMAGE, IMAGE, IMAGE, 5, IMAGE];
         let features: Vec<_> = (1..=5).map(|i| vec![i as f32 * 0.03; N_EMBD]).collect();
         let mut m = DsModel::new(&g).unwrap();

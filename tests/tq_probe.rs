@@ -2,9 +2,9 @@
 //! kernel builds) and timings. Run with --ignored --nocapture.
 mod common;
 use common::{down, up};
-use rusting_strata::backend::Backend;
-use rusting_strata::backend::GpuTensor;
-use rusting_strata::quant::GgmlType;
+use rustystrata::backend::Backend;
+use rustystrata::backend::GpuTensor;
+use rustystrata::quant::GgmlType;
 
 fn data(ty: GgmlType, rows: usize, cols: usize, seed: u32) -> Vec<u8> {
     let mut s = seed.wrapping_mul(2654435761) | 1;

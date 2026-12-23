@@ -1152,11 +1152,11 @@ impl Gpu {
     /// Type policy only: the CUDA launcher additionally requires the arch to have int8 tensor cores (`gemm_raw`), so
     /// a consumer of the decision must use `Backend::mmq`, which the CUDA backend overrides with `int8_gemm_arch`.
     pub fn mmq(ty: GgmlType) -> bool {
-        // IQ2_XS (and IQ2_S) has a scale per 16: its int8 path spends as long scaling mma results as in the mma, and loses to f16 (#31).
+        // IQ2_XS (and IQ2_S) has a scale per 16: its int8 path spends as long scaling mma results as in the mma, and loses to f16 (loop log #31).
         !Self::float_ty(ty) && std::env::var("STRATA_MMQ").map(|v| v.split(',').any(|t| t == ty.name())).unwrap_or(!matches!(ty, GgmlType::IQ2XS | GgmlType::IQ2S) || llama_numerics())
     }
 
-    /// `mmq` on this device. The dp4a path (TU11x, no int8 tensor cores) takes IQ2_XS and IQ2_S too: #31's cost, scaling
+    /// `mmq` on this device. The dp4a path (TU11x, no int8 tensor cores) takes IQ2_XS and IQ2_S too: loop log #31's cost, scaling
     /// the per-16 tensor-core results, does not apply to `__dp4a`, and the alternative there is the FMA-emulated f16 GEMM
     /// (GTX 1660 SUPER, IQ2_XS `ffn_gate_exps`: 1.47 -> 4.30 TFLOP/s). `STRATA_MMQ` still decides when it is set.
     fn mmq_on(&self, ty: GgmlType) -> bool {

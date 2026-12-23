@@ -1287,7 +1287,7 @@ impl GpuModel<'_> {
                     probe(&mut tr, "router", &pf.slab, at(l.rl), c.n_expert, t)?;
                     probe(&mut tr, "weights", &pf.slab, at(l.wts), k, t)?;
                     let ids = g.get::<i32>(&pf.ints, 0, t * k)?;
-                    // Ids outside 0..n_expert mean the router ran on corrupt logits (issue #25: one prefill past ~128k
+                    // Ids outside 0..n_expert mean the router ran on corrupt logits (RustingStrata#25: one prefill past ~128k
                     // tokens). Fail here with the place, not in the index math below. ponytail: the root cause is still open.
                     if let Some(&bad) = ids.iter().find(|&&e| e < 0 || e as usize >= c.n_expert) {
                         anyhow::bail!("prefill: router gave expert id {bad} at layer {il}, chunk of {t} tokens from position {}; \
@@ -2139,7 +2139,7 @@ mod tests {
         let gg = Gguf::open(&path.0).unwrap();
         let m = Model::load(&gg).unwrap();
 
-        // Trailing 1-token chunk (5 = 4 + 1 with chunk=4, pos > 0) reproduces issue #282:
+        // Trailing 1-token chunk (5 = 4 + 1 with chunk=4, pos > 0) reproduces RustingStrata#282:
         // `t - 1 == 0` must not launch `rms_norm` with zero rows.
         let mut gm = GpuModel::load(&m, StubBackend::new(), 32, 4, 0, 2).unwrap();
         gm.short = 1;

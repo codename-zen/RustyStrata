@@ -56,14 +56,19 @@ fn the_server_goes_and_comes_back() {
 
 #[test]
 fn queued_requests_are_asked_for_only_while_the_server_works() {
+    // The second is the original project's server, which the monitor reads too.
+    for service in ["rustystrata", "rustingstrata"] { queued_requests(service); }
+}
+
+fn queued_requests(service: &'static str) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let server = Server::new(&format!("http://{}", l.local_addr().unwrap()), None).unwrap();
     let busy = r#"{"model": "tiny", "state": "generating", "busy": 1, "live_tokens": 5, "requests": 0, "recent": []}"#;
-    let t = fake(l, 7, move |path, _| ("200 OK", if path == "/health" { r#"{"waiting": 3}"# } else { busy }.into()));
+    let t = fake(l, 7, move |path, _| ("200 OK", if path == "/health" { format!(r#"{{"status": "ok", "service": "{service}", "waiting": 3}}"#) } else { busy.into() }));
     let ((tx, rx), (_run, stop)) = (mpsc::channel(), mpsc::channel());
     let p = std::thread::spawn(move || poll(&server, &tx, &stop));
     let seen: Vec<usize> = (0..5).map(|_| match rx.recv_timeout(Duration::from_secs(10)).unwrap() { Message::Server(_, Ok(_), n) => n, _ => panic!() }).collect();
-    assert_eq!(seen, [0, 0, 0, 0, 2]);
+    assert_eq!(seen, [0, 0, 0, 0, 2], "{service}");
     drop((_run, rx));
     p.join().unwrap();
     t.join().unwrap();

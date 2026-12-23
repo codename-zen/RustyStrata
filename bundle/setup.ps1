@@ -27,7 +27,7 @@ $files = @(
 
 $settings = Get-Settings
 if (-not $Exe) { $Exe = $settings.exe }
-$built = Join-Path $Repo 'target\release\rustingstrata.exe'
+$built = Join-Path $Repo 'target\release\rustystrata.exe'
 if (-not $Exe -and -not (Test-Path $built)) {
   if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { throw 'Rust is not installed. Get it from https://rustup.rs, then run setup.ps1 again.' }
   if ((Read-Host 'The program is not built yet. Build it now? This takes several minutes (y/n)') -ne 'y') { throw 'Stopped. Nothing was changed.' }

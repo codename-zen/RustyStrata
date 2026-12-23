@@ -2,8 +2,8 @@
 //! fp32 gather and an fp32 CPU reference computed from the same q8 cache words. Its own process, since the kernel
 //! module is compiled per KV format and the switch is read at device creation.
 mod common;
-use rusting_strata::backend::Backend;
-use rusting_strata::hip::Gpu;
+use rustystrata::backend::Backend;
+use rustystrata::hip::Gpu;
 
 #[test]
 fn qsa_gather_wmma_q8_matches_the_reference() {

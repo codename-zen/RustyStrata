@@ -1,11 +1,11 @@
 //! Vision projector tests against the local Qwen3.5-2B mmproj. Skipped when the file is absent.
 
 mod common;
-use rusting_strata::gguf::Gguf;
-use rusting_strata::model::{Model, State};
-use rusting_strata::ops;
-use rusting_strata::tokenizer::Tokenizer;
-use rusting_strata::vision::{PreprocessedImage, VisionProjector, expand_images};
+use rustystrata::gguf::Gguf;
+use rustystrata::model::{Model, State};
+use rustystrata::ops;
+use rustystrata::tokenizer::Tokenizer;
+use rustystrata::vision::{PreprocessedImage, VisionProjector, expand_images};
 use std::path::{Path, PathBuf};
 
 const MMPROJ: &str = "/mnt/ollama/models/.studio_links/9a9ae26c56/qwen3.5-2b-mmproj.gguf";
@@ -107,7 +107,7 @@ fn qwen35_2b_red_image_predicts_red() {
 }
 
 
-/// A follow-up turn reuses the image prompt's cached prefix when it has the same image (#143), and gets the logits a
+/// A follow-up turn reuses the image prompt's cached prefix when it has the same image (RustingStrata#143), and gets the logits a
 /// fresh prefill gets; another image there reuses nothing.
 #[test]
 fn qwen35_2b_gpu_image_prompt_reuses_its_prefix() {
@@ -128,7 +128,7 @@ fn qwen35_2b_gpu_image_prompt_reuses_its_prefix() {
     let (a, b) = (prompt(&format!("{hist}<|im_start|>assistant\n")), prompt(&format!("{turn2}<|im_start|>assistant\n")));
     let (keep_a, keep_b) = (prompt(hist).ids.len(), prompt(&turn2).ids.len());
     for (name, gpu) in common::backends() {
-        let mut gm = rusting_strata::gpu_model::GpuModel::load(&m, gpu, 512, 0, 512 << 20, 0).unwrap();
+        let mut gm = rustystrata::gpu_model::GpuModel::load(&m, gpu, 512, 0, 512 << 20, 0).unwrap();
         let want = gm.prefill_image(&b, &embs).unwrap();
         assert_eq!(gm.prefill_image_with(&a, &embs, &[7], keep_a, &mut |_| Ok(())).unwrap().1, 0, "{name}");
         let (got, reused) = gm.prefill_image_with(&b, &embs, &[7], keep_b, &mut |_| Ok(())).unwrap();
@@ -168,7 +168,7 @@ fn qwen35_2b_gpu_image_prompt_reuses_the_system_prompt() {
     assert!(a.ids.starts_with(&sys_ids) && a.images[0].start >= sys_ids.len());
     let keep = prompt(&format!("{sys}{user}"), n1).ids.len();
     for (name, gpu) in common::backends() {
-        let mut gm = rusting_strata::gpu_model::GpuModel::load(&m, gpu, 512, 0, 512 << 20, 0).unwrap();
+        let mut gm = rustystrata::gpu_model::GpuModel::load(&m, gpu, 512, 0, 512 << 20, 0).unwrap();
         let want = gm.prefill_image(&b, std::slice::from_ref(&e2)).unwrap();
         assert_eq!(gm.prefill_image_cached_with(&a, std::slice::from_ref(&e1), &[7], sys_ids.len(), keep, &mut |_| Ok(())).unwrap().1, 0, "{name}");
         let (got, reused) = gm.prefill_image_cached_with(&b, std::slice::from_ref(&e2), &[8], sys_ids.len(), keep, &mut |_| Ok(())).unwrap();
@@ -205,11 +205,11 @@ fn qwen35_2b_gpu_image_prefill_matches_cpu() {
     let pr = expand_images(&ids, id("<|vision_start|>"), id("<|vision_end|>"), id("<|image_pad|>"), &[(nx, ny)]).unwrap();
     let embs = [feats];
     let mut st = State::new(&m.cfg);
-    let want = rusting_strata::vision::feed_prompt(&m, &mut st, &pr, &embs).unwrap();
+    let want = rustystrata::vision::feed_prompt(&m, &mut st, &pr, &embs).unwrap();
     let next = ops::argmax(&want) as u32;
     let want2 = m.step(&mut st, next);
     for (name, gpu) in common::backends() {
-        let mut gm = rusting_strata::gpu_model::GpuModel::load(&m, gpu, 256, 0, 512 << 20, 0).unwrap();
+        let mut gm = rustystrata::gpu_model::GpuModel::load(&m, gpu, 256, 0, 512 << 20, 0).unwrap();
         for (w, got) in [(&want, gm.prefill_image(&pr, &embs).unwrap()), (&want2, gm.step(next).unwrap())] {
             let d = w.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
             let range = w.iter().fold(f32::MIN, |a, &b| a.max(b)) - w.iter().fold(f32::MAX, |a, &b| a.min(b));
@@ -351,7 +351,7 @@ fn gemma4uv_image_forward() {
     if !Path::new(&path).exists() { eprintln!("skip: {path} missing"); return; }
     let g = Gguf::open(Path::new(&path)).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
-    let mut m = rusting_strata::gemma4::forward::Gemma4Model::new(&g).unwrap();
+    let mut m = rustystrata::gemma4::forward::Gemma4Model::new(&g).unwrap();
     let img = image::RgbImage::from_pixel(64, 64, image::Rgb([200, 0, 0]));
     let pre = p.preprocess(&img).unwrap();
     let (nx, ny) = p.count_tokens(pre.width, pre.height).unwrap();
@@ -403,7 +403,7 @@ fn gemma4v_red_image_predicts_red() {
     };
     let g = Gguf::open(&model_path).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
-    let mut m = rusting_strata::gemma4::forward::Gemma4Model::new(&g).unwrap();
+    let mut m = rustystrata::gemma4::forward::Gemma4Model::new(&g).unwrap();
     let img = image::RgbImage::from_pixel(128, 128, image::Rgb([200, 0, 0]));
     let pre = p.preprocess(&img).unwrap();
     let (nx, ny) = p.count_tokens(pre.width, pre.height).unwrap();
@@ -488,21 +488,21 @@ fn inkling2v_red_image_predicts_red() {
     let path = std::env::var("STRATA_INKLING2_MODEL").unwrap_or_else(|_| INKLING2_MODEL.into());
     if !Path::new(&path).exists() { eprintln!("skip: {path} missing"); return; }
     let _l = common::gpu_lock();
-    rusting_strata::inkling2::chat::gpu_defaults();
+    rustystrata::inkling2::chat::gpu_defaults();
     let g = Gguf::open(Path::new(&path)).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
-    let mut m = rusting_strata::inkling2::forward::Inkling2Model::new_with_ctx(&g, 2048).unwrap();
+    let mut m = rustystrata::inkling2::forward::Inkling2Model::new_with_ctx(&g, 2048).unwrap();
     let img = image::RgbImage::from_pixel(160, 160, image::Rgb([220, 0, 0]));
     let pre = p.preprocess(&img).unwrap();
     let (nx, ny) = p.count_tokens(pre.width, pre.height).unwrap();
     let feats = p.encode(&pre).unwrap();
     assert_eq!(feats.len(), nx * ny);
-    let mut msg = rusting_strata::chat::Msg::new("user", "What is the main color of this image? Answer with one word.");
+    let mut msg = rustystrata::chat::Msg::new("user", "What is the main color of this image? Answer with one word.");
     msg.images = vec!["red.png".into()];
-    let rendered = rusting_strata::inkling2::chat::render_with_effort(&[msg], &[], "0");
+    let rendered = rustystrata::inkling2::chat::render_with_effort(&[msg], &[], "0");
     let grids = [(nx, ny)];
     let embs = [feats];
-    let seq = rusting_strata::inkling2::chat::prompt_seq(&tok, &rendered, Some((&grids, &embs))).unwrap();
+    let seq = rustystrata::inkling2::chat::prompt_seq(&tok, &rendered, Some((&grids, &embs))).unwrap();
     let logits = m.prefill_embds(&seq);
     assert_eq!(logits.len(), m.cfg.n_vocab);
     let mut text = String::new();
@@ -535,7 +535,7 @@ fn find_sibling_skips_unknown_projector() {
         s(&mut b, v);
     }
     std::fs::write(dir.join("mmproj-F16.gguf"), &b).unwrap();
-    let found = rusting_strata::vision::find_sibling(&dir.join("model.gguf"));
+    let found = rustystrata::vision::find_sibling(&dir.join("model.gguf"));
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(found, None);
 }
@@ -573,11 +573,11 @@ fn find_sibling_looks_one_folder_up() {
     std::fs::create_dir_all(&sub).unwrap();
     let model = sub.join("model-00001-of-00002.gguf");
     std::fs::write(dir.join("mmproj-F16.gguf"), projector()).unwrap();
-    let one = rusting_strata::vision::find_sibling(&model);
+    let one = rustystrata::vision::find_sibling(&model);
     std::fs::write(dir.join("mmproj-BF16.gguf"), projector()).unwrap();
-    let two = rusting_strata::vision::find_sibling(&model);
+    let two = rustystrata::vision::find_sibling(&model);
     std::fs::write(sub.join("mmproj-F32.gguf"), projector()).unwrap();
-    let near = rusting_strata::vision::find_sibling(&model);
+    let near = rustystrata::vision::find_sibling(&model);
     // The model's width must match the projector's output one folder up: another model's projector is not taken.
     std::fs::remove_file(dir.join("mmproj-BF16.gguf")).unwrap();
     std::fs::remove_file(sub.join("mmproj-F32.gguf")).unwrap();
@@ -591,9 +591,9 @@ fn find_sibling_looks_one_folder_up() {
         b
     };
     std::fs::write(&model, text_model(32)).unwrap();
-    let other = rusting_strata::vision::find_sibling(&model);
+    let other = rustystrata::vision::find_sibling(&model);
     std::fs::write(&model, text_model(64)).unwrap();
-    let same = rusting_strata::vision::find_sibling(&model);
+    let same = rustystrata::vision::find_sibling(&model);
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(one, Some(dir.join("mmproj-F16.gguf")));
     assert_eq!(two, None);
@@ -627,7 +627,7 @@ fn embedded_vision_tower() {
         p
     };
     let (with, without) = (file("vl.gguf", true), file("text.gguf", false));
-    let (a, b) = (rusting_strata::vision::embedded(&with), rusting_strata::vision::embedded(&without));
+    let (a, b) = (rustystrata::vision::embedded(&with), rustystrata::vision::embedded(&without));
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(a, Some(with));
     assert_eq!(b, None);
@@ -640,7 +640,7 @@ fn deepseek41v_projector() {
     let Some(path) = std::env::var_os("STRATA_DS_MMPROJ") else { return };
     let p = VisionProjector::open(Path::new(&path)).unwrap();
     if std::env::var_os("STRATA_IMAGE_MIN_TOKENS").is_none() && std::env::var_os("STRATA_IMAGE_MAX_TOKENS").is_none() {
-        let small = p.preprocess(&rusting_strata::vision::Rgb::new(192, 192)).unwrap();
+        let small = p.preprocess(&rustystrata::vision::Rgb::new(192, 192)).unwrap();
         assert_eq!((small.width, small.height), (546, 546));
         assert_eq!(p.count_tokens(192, 192).unwrap(), (184, 1));
         for (w, h) in [(4000, 3000), (1, 20000), (20000, 1)] {

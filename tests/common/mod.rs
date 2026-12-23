@@ -26,7 +26,7 @@ pub fn is_default_model(p: &std::path::Path) -> bool {
 /// A sibling `mmproj` next to the model (`find_sibling`), or `None` when the directory has none.
 pub fn mmproj_path() -> Option<std::path::PathBuf> {
     let p = model_path()?;
-    let s = rusting_strata::vision::find_sibling(&p);
+    let s = rustystrata::vision::find_sibling(&p);
     if s.is_none() { eprintln!("SKIP: no sibling mmproj next to {}", p.display()); }
     s
 }
@@ -58,7 +58,7 @@ impl Drop for EnvVar<'_> {
     }
 }
 
-use rusting_strata::backend::{Backend, Buf, Plain};
+use rustystrata::backend::{Backend, Buf, Plain};
 
 /// The backend names in `STRATA_TEST_BACKENDS` (comma-separated, case-insensitive), or `None` when it is absent or
 /// empty. A selection lets GPU tests run on one backend while another cannot open (the CUDA sm_70 NVRTC panic).
@@ -76,7 +76,7 @@ pub fn backends() -> Vec<(&'static str, Box<dyn Backend>)> {
     let wanted = |name: &str| sel.as_ref().is_none_or(|s| s.iter().any(|n| n == name));
     let mut v: Vec<(&'static str, Box<dyn Backend>)> = vec![];
     if wanted("cuda") {
-        match rusting_strata::cuda::Gpu::new(0) {
+        match rustystrata::cuda::Gpu::new(0) {
             Ok(g) => v.push(("cuda", Box::new(g))),
             Err(e) if format!("{e}") == "CUDA init" => eprintln!("SKIP: cuda: {e:#}"),
             Err(e) => panic!("{e:#}"),
@@ -94,7 +94,7 @@ pub fn backends() -> Vec<(&'static str, Box<dyn Backend>)> {
         eprintln!("SKIP: vulkan (filtered)");
     }
     if wanted("hip") {
-        match rusting_strata::hip::Gpu::new(0) {
+        match rustystrata::hip::Gpu::new(0) {
             Ok(g) => v.push(("hip", Box::new(g))),
             // A missing runtime and a missing hiprtc both carry "HIP init" in the chain, the second under more context.
             Err(e) if e.chain().any(|c| c.to_string() == "HIP init") => eprintln!("SKIP: hip: {e:#}"),
@@ -113,10 +113,10 @@ pub fn backends() -> Vec<(&'static str, Box<dyn Backend>)> {
 
 /// `Vk::new(0)`, one at a time: with every test thread creating a Vulkan device at once, the NVIDIA driver failed some
 /// of them with "Initialization of an object has failed".
-pub fn vk_new() -> anyhow::Result<rusting_strata::vulkan::Vk> {
+pub fn vk_new() -> anyhow::Result<rustystrata::vulkan::Vk> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    rusting_strata::vulkan::Vk::new(0)
+    rustystrata::vulkan::Vk::new(0)
 }
 
 /// `backends()` less the named ones, for tests of ops a backend does not have yet.

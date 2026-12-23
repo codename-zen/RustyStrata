@@ -2927,7 +2927,7 @@ impl<'a> Mat<'a> {
         let start = a & !4095;
         unsafe { madvise(start as *mut std::ffi::c_void, a + sz - start, 3) };
     }
-    /// No madvise outside Linux (the MSVC linker has no such symbol, issue #21): the pages are read when touched.
+    /// No madvise outside Linux (the MSVC linker has no such symbol, RustingStrata#21): the pages are read when touched.
     #[cfg(not(target_os = "linux"))]
     fn prefetch(&self, _e: usize, _n_expert: usize, _whole: bool) {}
 

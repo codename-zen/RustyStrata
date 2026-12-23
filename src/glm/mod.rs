@@ -227,7 +227,7 @@ impl GlmConfig {
     }
 }
 
-/// `rustingstrata generate` for glm5-next: raw prompt (no template), greedy, prints the continuation. GPU matvecs unless STRATA_GLM_CPU is set.
+/// `rustystrata generate` for glm5-next: raw prompt (no template), greedy, prints the continuation. GPU matvecs unless STRATA_GLM_CPU is set.
 pub fn generate(g: &Gguf, prompt: &str, n: usize) -> anyhow::Result<()> {
     use std::io::Write;
     gpu_defaults();
@@ -385,7 +385,7 @@ pub fn gpu_defaults() {
 /// Context limit per request: `--ctx`, else `STRATA_GLM_CTX`, else the model's trained context.
 fn ctx_limit(m: &forward::GlmModel) -> usize { forward::max_ctx(&m.cfg) }
 
-/// `rustingstrata chat` for GLM: greedy, thinking on, KV kept across turns while the history extends it.
+/// `rustystrata chat` for GLM: greedy, thinking on, KV kept across turns while the history extends it.
 pub fn chat(g: &Gguf, system: Option<String>, n: usize) -> anyhow::Result<()> {
     use std::io::{BufRead, Write};
     gpu_defaults();
@@ -413,7 +413,7 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The chat of `rustingstrata serve` for GLM (see `serve::Own`): one request at a time, JSON or SSE.
+/// The chat of `rustystrata serve` for GLM (see `serve::Own`): one request at a time, JSON or SSE.
 /// ponytail: greedy only; prompt + reply limited to the model's context (STRATA_GLM_CTX overrides); KV reused when the prompt extends it.
 pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a str) -> anyhow::Result<crate::serve::Own<'a>> {
     use anyhow::Context;

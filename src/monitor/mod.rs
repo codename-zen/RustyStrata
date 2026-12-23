@@ -1,4 +1,4 @@
-//! `rustingstrata monitor`: one screen about a server that already runs. It only sends GET requests, one at a time.
+//! `rustystrata monitor`: one screen about a server that already runs. It only sends GET requests, one at a time.
 mod pc;
 mod screen;
 mod source;

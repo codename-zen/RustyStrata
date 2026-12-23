@@ -1,5 +1,5 @@
 //! Gated by STRATA_DS_MODEL (path to shard 1 of DeepSeek-V4.1-Flash). Skips when unset. About 30 s on 12 cores.
-use rusting_strata::{deepseek::forward::DsModel, gguf::Gguf, tokenizer::Tokenizer};
+use rustystrata::{deepseek::forward::DsModel, gguf::Gguf, tokenizer::Tokenizer};
 
 #[test]
 fn first_token_after_france_prompt_is_paris() {

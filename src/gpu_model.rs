@@ -593,7 +593,7 @@ struct DFlashGpu {
     use_short: std::cell::Cell<bool>,
     cur_block: std::cell::Cell<usize>,
     low_streak: std::cell::Cell<u8>,
-    /// Draft length that follows acceptance under `STRATA_DFLASH_GATE` (the #154 controller); unused otherwise.
+    /// Draft length that follows acceptance under `STRATA_DFLASH_GATE` (the RustingStrata#154 controller); unused otherwise.
     gate: std::cell::Cell<DraftGate>,
 }
 
@@ -763,7 +763,7 @@ fn dflash_gate_max(k: usize, block_size: usize) -> usize {
     k.min(block_size.saturating_sub(1))
 }
 
-/// A DSpark draft length that follows acceptance (#154): one longer after a draft taken whole, one shorter after a
+/// A DSpark draft length that follows acceptance (RustingStrata#154): one longer after a draft taken whole, one shorter after a
 /// draft with nothing taken; a single rejected draft pauses drafting for `PAUSE` steps, then it tries one again.
 /// Shared by the Inkling 2 DSpark path and the DFlash block path (`STRATA_DFLASH_GATE`).
 /// ponytail: steps on the last verify only; weigh a moving acceptance against measured verify cost if this flaps.
@@ -1616,7 +1616,7 @@ impl<'a> GpuModel<'a> {
                     hnorm: lt(il, "nextn.hnorm.weight")?,
                     head_norm: if c.hc_n > 0 { None } else { Some(lt(il, "nextn.shared_head_norm.weight")?) },
                     hc_head: if c.hc_n > 0 { Some(hc_read(&format!("blk.{il}.nextn.hc_head_"))?) } else { None },
-                    // A dense head never raises the worker's mailbox: a worker there would wait on it forever (#141).
+                    // A dense head never raises the worker's mailbox: a worker there would wait on it forever (RustingStrata#141).
                     worker: if c.is_moe_layer(c.n_layer) { Some(CpuWorker::new(m, &*gpu, vec![c.n_layer])?) } else { None },
                     step_buf: gpu.zeros::<i32>(2 * TMAX)?,
                     emb: gpu.zeros::<f32>(TMAX * c.n_embd)?,
@@ -2488,7 +2488,7 @@ impl<'a> GpuModel<'a> {
     }
 
     /// Give slot `s` attention KV caches of `new` positions (zeroed; `keep`: with the old caches' rows), the MTP
-    /// head's too: it is allocated at the same start size (#150). Either all of them change or, out of VRAM, none.
+    /// head's too: it is allocated at the same start size (RustingStrata#150). Either all of them change or, out of VRAM, none.
     /// The recorded graphs, which hold the old caches' addresses, go.
     fn kv_resize(&mut self, s: usize, new: usize, keep: bool) -> anyhow::Result<()> {
         #[cfg(test)]
@@ -4304,7 +4304,7 @@ impl<'a> GpuModel<'a> {
     pub fn dflash_spec_step(&mut self, t: u32, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
         let cap_delta = if self.has_delta() { self.nsnap } else { self.tmax() - 1 };
         let ov = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|s| s.parse::<usize>().ok());
-        // Acceptance-following draft length (the #154 controller): `STRATA_DFLASH_GATE` replaces the fixed
+        // Acceptance-following draft length (the RustingStrata#154 controller): `STRATA_DFLASH_GATE` replaces the fixed
         // `--mtp` depth (and the block ladder) with a length that ramps on acceptance within the
         // `--mtp` / block-size cap, and pauses drafting after a wholly rejected draft.
         let gate_on = ov.is_none()
@@ -4995,7 +4995,7 @@ impl<'a> GpuModel<'a> {
     fn mtp_run_inner(&mut self, tokens: &[u32], hid: u64, head: bool, allow_short: bool) -> anyhow::Result<u32> {
         if self.next.is_some() { return self.tail_mut().mtp_run_inner(tokens, hid, head, allow_short); }
         let nt = tokens.len();
-        // The head's KV grows with the slot's (#150).
+        // The head's KV grows with the slot's (RustingStrata#150).
         let upto = self.mtp.as_ref().map_or(0, |h| h.pos) + nt;
         self.kv_need(self.cur, upto)?;
         let c = &self.m.cfg;
@@ -5695,7 +5695,7 @@ impl<'a> GpuModel<'a> {
     }
 
     /// Whether this part's experts are all in VRAM and the backend takes `mb = 0`: no worker request, no mailbox
-    /// write or read, no `record`, no `adapt` (issue #34 R2). Recomputed on every call (after the load and after every
+    /// write or read, no `record`, no `adapt` (V100 port issue 34 R2). Recomputed on every call (after the load and after every
     /// `adapt`), so the flag can never disagree with the placement tables.
     pub fn expert_fast_path(&self) -> bool {
         self.cache.as_ref().is_some_and(|c| c.fully_resident()) && self.gpu.moe_mailbox_optional()

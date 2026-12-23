@@ -1,6 +1,6 @@
 //! Needs a Qwen4 GGUF (`common::qwen4_path`, `STRATA_QWEN4`) and STRATA_QWEN4_TOKENIZER (the reference
 //! `tokenizer-compat/tokenizer.json` from the Qwen/Qwen4-35B-A3B repo). Skips when either is missing.
-use rusting_strata::{gguf::Gguf, tokenizer::Tokenizer};
+use rustystrata::{gguf::Gguf, tokenizer::Tokenizer};
 mod common;
 
 #[test]

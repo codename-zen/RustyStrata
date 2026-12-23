@@ -4,7 +4,7 @@
 //!    reasoning effort steering, and `reset()` determinism.
 //! 2. Serve and unload the synthetic model, checking its reported context limit.
 //! 3. Optional real-model test gated by `STRATA_RAON_MODEL`.
-use rusting_strata::{gguf::Gguf, raon::forward::RaonModel, tokenizer::Tokenizer};
+use rustystrata::{gguf::Gguf, raon::forward::RaonModel, tokenizer::Tokenizer};
 use std::io::Write;
 
 fn write_str(buf: &mut Vec<u8>, s: &str) {
@@ -228,7 +228,7 @@ fn unloaded_raon_keeps_its_effective_context() {
         }
     }
     let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    let mut server = Server(Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+    let mut server = Server(Command::new(env!("CARGO_BIN_EXE_rustystrata"))
         .args(["serve", "--model", "tiny.gguf", "--models-dir", ".", "--addr", &addr.to_string(), "--threads", "2"])
         .current_dir(&dir).spawn().unwrap(), dir);
     let http: ureq::Agent = ureq::Agent::config_builder().proxy(None).timeout_global(Some(Duration::from_secs(5))).build().into();

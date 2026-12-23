@@ -2,7 +2,7 @@
 //! Select Q8 flags before process startup and set Q8_ATTENTION_DUMP to an output file.
 mod common;
 use common::{down, up};
-use rusting_strata::{backend::Backend, cuda::Gpu};
+use rustystrata::{backend::Backend, cuda::Gpu};
 use std::io::Write;
 
 const GUARD: usize = 16;
@@ -60,13 +60,13 @@ fn cpu_cache(words: &[u16], mode: &str, rows: usize, hd: usize) -> Vec<f32> {
                     // per 128-value group at 3*hd/8. Matches kv_turbo::dequantize3 byte-for-byte.
                     let mag = (b[base + col / 4] >> (2 * (col % 4))) & 3;
                     let sign = (b[base + hd / 4 + col / 8] >> (col % 8)) & 1;
-                    let c = rusting_strata::kv_turbo::bits_centroids(3)[(mag | (sign << 2)) as usize];
+                    let c = rustystrata::kv_turbo::bits_centroids(3)[(mag | (sign << 2)) as usize];
                     c * half(base + 3 * hd / 8 + 2 * (col / 128))
                 }
                 _ => {
                     let q = ((b[base + col / 2] >> (4 * (col % 2))) & 15) as usize;
                     let bits = match mode { "turbo4" => 4, _ => 2 };
-                    let c = rusting_strata::kv_turbo::bits_centroids(bits)[q];
+                    let c = rustystrata::kv_turbo::bits_centroids(bits)[q];
                     c * half(base + hd / 2)
                 }
             };
@@ -79,7 +79,7 @@ fn cpu_cache(words: &[u16], mode: &str, rows: usize, hd: usize) -> Vec<f32> {
         if mode.starts_with("turbo") {
             let values: &mut [f32; 128] = (&mut out[row * hd..(row + 1) * hd])
                 .try_into().expect("Turbo fixture has 128 dimensions");
-            rusting_strata::kv_turbo::rotate_inverse(values);
+            rustystrata::kv_turbo::rotate_inverse(values);
         }
     }
     out
@@ -123,13 +123,13 @@ fn cpu_attention(
                 }
                 logits.push(x - sink[t * nh + h]);
             }
-            rusting_strata::ops::softmax_sink(&mut logits, Some(0.0));
+            rustystrata::ops::softmax_sink(&mut logits, Some(0.0));
             for c in 0..hd {
                 let mut x = 0.;
                 for row in 0..=pos {
                     x += logits[row] * v[(row * nkv + kv) * hd + c];
                 }
-                out[qi + c] = x * rusting_strata::ops::sigmoid(gate[qi + c]);
+                out[qi + c] = x * rustystrata::ops::sigmoid(gate[qi + c]);
             }
         }
     }
@@ -145,11 +145,11 @@ fn assert_oracle(name: &str, expected: &[f32], actual: &[f32]) {
     }
 }
 
-fn guarded(gpu: &dyn Backend, n: usize) -> rusting_strata::backend::Buf {
+fn guarded(gpu: &dyn Backend, n: usize) -> rustystrata::backend::Buf {
     up(gpu, &vec![f32::from_bits(SENTINEL); n + 2 * GUARD])
 }
 
-fn read_guarded(gpu: &dyn Backend, buf: &rusting_strata::backend::Buf, case: &str) -> Vec<f32> {
+fn read_guarded(gpu: &dyn Backend, buf: &rustystrata::backend::Buf, case: &str) -> Vec<f32> {
     let all = down::<f32>(gpu, buf);
     assert!(all[..GUARD].iter().chain(&all[all.len()-GUARD..]).all(|x| x.to_bits() == SENTINEL), "{case}: guard overwritten");
     let data = &all[GUARD..all.len()-GUARD];

@@ -62,7 +62,7 @@ fn status(app: &App, frozen: bool, width: usize) -> Line {
         Phase::Failed(Failure::Unreachable) => (Bad, "Not reachable", format!("no answer from {}, trying again", app.address)),
         Phase::Failed(Failure::KeyMissing) => (Bad, "Key needed", "use --api-key-file PATH or set STRATA_API_KEY".into()),
         Phase::Failed(Failure::KeyRefused) => (Bad, "Wrong key", "the server needs its admin key".into()),
-        Phase::Failed(Failure::NotStrata) => (Bad, "Unknown answer", format!("{} is not a RustingStrata server with statistics", app.address)),
+        Phase::Failed(Failure::NotStrata) => (Bad, "Unknown answer", format!("{} is not a RustyStrata server with statistics", app.address)),
         Phase::Loading => (Reading, "Loading", "the model".into()),
         Phase::Unloaded => (Dim, "Unloaded", "the next request loads the model".into()),
         Phase::NoModel => (Dim, "No model", String::new()),
@@ -79,7 +79,7 @@ fn status(app: &App, frozen: bool, width: usize) -> Line {
 
 fn header(app: &App, width: usize) -> Line {
     let s = app.stats.as_ref();
-    let model = s.and_then(|s| s.model.as_deref()).unwrap_or("RustingStrata");
+    let model = s.and_then(|s| s.model.as_deref()).unwrap_or("RustyStrata");
     let up = s.and_then(|s| s.uptime_s).map_or(String::new(), |up| match (up / 3600, up / 60 % 60) {
         (0, m) => format!("  up {m} min"),
         (h, m) => format!("  up {h} h {m} min"),

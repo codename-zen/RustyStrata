@@ -151,7 +151,7 @@ pub struct ExpertCache {
     long: Vec<f32>,
     /// Routing of the prompt being prefilled, until `settle` folds it into `counts`. Not part of `long`: a prompt has
     /// thousands of tokens for a reply's hundreds, and a profile made of prompts placed the prompt's experts while
-    /// decode, the only phase that pays for a miss, routed elsewhere (issue #44).
+    /// decode, the only phase that pays for a miss, routed elsewhere (RustingStrata#44).
     prompt: Vec<f32>,
     /// Sum of one layer's `counts` in steady state (k experts per token, an adapt every 8 tokens).
     steady: f32,
@@ -172,7 +172,7 @@ pub fn cache_dir() -> PathBuf {
     let env = |k| std::env::var_os(k).filter(|v| !v.is_empty());
     env("XDG_CACHE_HOME").or_else(|| env("LOCALAPPDATA")).map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env("HOME").unwrap_or_default()).join(".cache"))
-        .join("rusting_strata")
+        .join("rustystrata")
 }
 
 fn profile_path(m: &Model) -> PathBuf {
@@ -658,7 +658,7 @@ impl ExpertCache {
     pub fn total_experts(&self) -> usize { self.layers.iter().flatten().count() * self.n_expert }
 
     /// Every expert of every layer of this cache is in VRAM: no routing can miss, so the CPU worker, the mailbox and
-    /// `adapt` can all be skipped (the fast path of issue #34 R2).
+    /// `adapt` can all be skipped (the fast path of V100 port issue 34 R2).
     pub fn fully_resident(&self) -> bool { self.total_experts() > 0 && self.resident_count() == self.total_experts() }
 
     /// Layers this cache holds (the model's, up to the MTP layer with a draft head).
@@ -698,7 +698,7 @@ impl ExpertCache {
     ///
     /// `keep_decode` (serve): the prompt blends in gently (25% of steady state) and swaps at most 10% of each pool's
     /// slots, then `counts` go back to what decode had learned, so a turn's tool output neither flushes the last
-    /// reply's hot set nor erases its counts (#139). `STRATA_PREFILL_PROTECT=1` turns the gentle blend on elsewhere,
+    /// reply's hot set nor erases its counts (RustingStrata#139). `STRATA_PREFILL_PROTECT=1` turns the gentle blend on elsewhere,
     /// `=0` off, `strict` swaps nothing. Not the default outside serve: on Qwen3.6-35B-A3B (8k prompt, 128-token
     /// reply, cold start) it lowered the reply's expert hit rate from 83% to 76%.
     pub fn settle(&mut self, m: &Model, gpu: &dyn Backend, keep_decode: bool) -> anyhow::Result<()> {

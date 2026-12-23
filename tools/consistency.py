@@ -1,4 +1,4 @@
-# Cross-backend numerical consistency report (M2-T7, issue #36).
+# Cross-backend numerical consistency report (M2-T7, V100 port issue 36).
 # Turns two `target/parity-result-<tag>.json` files (CUDA sm_70 and Vulkan sm_70) into the
 # committed summary `docs/parity/cross-backend.json` plus the markdown rows of the report in
 # `docs/V100-results.md`, with every divergent position attributed to a named, legitimate

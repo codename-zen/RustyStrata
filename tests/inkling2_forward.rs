@@ -2,7 +2,7 @@
 //! `STRATA_DS_GPU=1` (with `STRATA_DS_BACKEND=cuda` or `vulkan`) runs the same tests through the GPU matvecs.
 //! The reference tokens are llama.cpp's greedy continuations (commit c622f62, CPU, `/completion` at temperature 0).
 mod common;
-use rusting_strata::{gguf::Gguf, inkling2::forward::Inkling2Model, tokenizer::Tokenizer};
+use rustystrata::{gguf::Gguf, inkling2::forward::Inkling2Model, tokenizer::Tokenizer};
 
 const HEAD: &str = "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>";
 const SHORT: [u32; 24] = [200001, 200008, 371, 150409, 171960, 149878, 150744, 151231, 1355, 150377, 25, 151451, 149879, 151194, 13, 170289, 150893, 169411, 13, 151194, 6, 82, 151451, 149884];
@@ -80,7 +80,7 @@ fn same_up_to_tie(what: &str, got: &[u32], want: &[u32], logits: &[Vec<f32>]) {
 
 /// Greedy decode of `n_gen` tokens through `spec_step_argmax`.
 fn spec_run(m: &mut Inkling2Model, ids: &[u32], n_gen: usize, eos: &[u32]) -> Vec<u32> {
-    let mut next = rusting_strata::ops::argmax(&m.prefill(ids)) as u32;
+    let mut next = rustystrata::ops::argmax(&m.prefill(ids)) as u32;
     let (mut got, mut pending) = (vec![], std::collections::VecDeque::<u32>::new());
     for i in 0..n_gen {
         if eos.contains(&next) { break; }
@@ -108,7 +108,7 @@ fn speculative_ngram_and_dspark_match_greedy() {
     let mut base = Inkling2Model::new_with_ctx(&g, 2048).unwrap();
     let (mut want, mut logits) = (vec![], vec![base.prefill(&ids)]);
     for i in 0..n_gen {
-        let next = rusting_strata::ops::argmax(&logits[i]) as u32;
+        let next = rustystrata::ops::argmax(&logits[i]) as u32;
         if eos.contains(&next) { break; }
         want.push(next);
         if i + 1 < n_gen { logits.push(base.step(next)); }
@@ -116,13 +116,13 @@ fn speculative_ngram_and_dspark_match_greedy() {
     drop(base);
 
     // n-grams of 3 tokens: the repeated sentence gives drafts, and most are rejected, so the rollback runs.
-    let mut ng_cfg = rusting_strata::ngram::NgramConfig::default();
-    ng_cfg.types = vec![rusting_strata::ngram::SpecType::NgramSimple];
+    let mut ng_cfg = rustystrata::ngram::NgramConfig::default();
+    ng_cfg.types = vec![rustystrata::ngram::SpecType::NgramSimple];
     ng_cfg.size_n = 3;
     ng_cfg.draft_max = 8;
     ng_cfg.n_vocab = 200058;
     let mut m = Inkling2Model::new_with_ctx(&g, 2048).unwrap();
-    m.ngram = Some(rusting_strata::ngram::NgramDrafter::new(ng_cfg, Some(&tok)).unwrap());
+    m.ngram = Some(rustystrata::ngram::NgramDrafter::new(ng_cfg, Some(&tok)).unwrap());
     let got = spec_run(&mut m, &ids, n_gen, &eos);
     eprintln!("ngram-simple drafts: accepted {}/{}", m.drafts.1, m.drafts.0);
     assert!(m.drafts.0 > 0, "ngram-simple proposed no drafts on a repeated sentence");
@@ -130,7 +130,7 @@ fn speculative_ngram_and_dspark_match_greedy() {
     drop(m);
 
     let Ok(dspark) = std::env::var("STRATA_INKLING2_DSPARK") else { return };
-    let opts = rusting_strata::inkling2::chat::Inkling2Opts { max_ctx: 2048, draft_model: Some(dspark.into()), ..Default::default() };
+    let opts = rustystrata::inkling2::chat::Inkling2Opts { max_ctx: 2048, draft_model: Some(dspark.into()), ..Default::default() };
     let mut m = opts.build_model(&g, &tok).unwrap();
     let got = spec_run(&mut m, &ids, n_gen, &eos);
     eprintln!("DSpark drafts: accepted {}/{}", m.drafts.1, m.drafts.0);

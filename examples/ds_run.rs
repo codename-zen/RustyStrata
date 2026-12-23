@@ -1,5 +1,5 @@
 //! Greedy CPU reference run of DeepSeek-V4.1: ds_run GGUF "prompt" [n_new]. Set STRATA_DS_TRACE=1 for per-tensor traces.
-use rusting_strata::{deepseek::forward::DsModel, gguf::Gguf, tokenizer::Tokenizer};
+use rustystrata::{deepseek::forward::DsModel, gguf::Gguf, tokenizer::Tokenizer};
 
 fn main() -> anyhow::Result<()> {
     let a: Vec<String> = std::env::args().collect();

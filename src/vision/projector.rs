@@ -1149,7 +1149,7 @@ fn upload_weight(b: &dyn Backend, w: &Tensor) -> anyhow::Result<(GpuTensor, usiz
 }
 
 /// Qwen3-VL transformer blocks on the GPU, as the CPU loop in `encode_qwen3vl` does them. x goes up once and comes
-/// back once: with each matmul and the attention on their own, the host copies took most of the time (#149).
+/// back once: with each matmul and the attention on their own, the host copies took most of the time (RustingStrata#149).
 fn qwen3vl_blocks_gpu(b: &dyn Backend, p: &VisionProjector, x: &mut [f32], n: usize, mx: usize) -> anyhow::Result<()> {
     let c = &p.model.cfg;
     let e = c.n_embd;

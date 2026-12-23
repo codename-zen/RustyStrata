@@ -85,7 +85,7 @@ fn failures_say_what_to_do() {
     let mut a = app("idle");
     for (f, text) in [(Failure::Unreachable, "Not reachable  no answer from 127.0.0.1:8080, trying again"),
         (Failure::KeyMissing, "Key needed  use --api-key-file PATH or set STRATA_API_KEY"), (Failure::KeyRefused, "Wrong key  the server needs its admin key"),
-        (Failure::NotStrata, "Unknown answer  127.0.0.1:8080 is not a RustingStrata server")] {
+        (Failure::NotStrata, "Unknown answer  127.0.0.1:8080 is not a RustyStrata server")] {
         a.server(Instant::now(), Err(f), 0);
         assert!(plain(&a, 80, 24).contains(text), "{text}");
     }

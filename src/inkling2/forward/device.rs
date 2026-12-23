@@ -506,7 +506,7 @@ impl Device {
                     let d = g.lock().unwrap();
                     // The K/V rows to `KV_RESERVE` (or the rows it holds at load, `full`) and the full prefill chunk:
                     // a 16k prompt's growth finds its room. Past that `prepare` rebuilds the pool smaller, so a large
-                    // `--ctx` does not take its whole K/V from the experts up front (#173).
+                    // `--ctx` does not take its whole K/V from the experts up front (RustingStrata#173).
                     state_bytes(&*d.parts[0].be, c, kw, m.max_ctx.min(full.max(KV_RESERVE)), pf_tokens(), m.output.rows, rank)
                 };
                 super::pool::Pool::new(m, &mut dev::get().unwrap().lock().unwrap(), &need, runs, state)

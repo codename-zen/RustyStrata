@@ -1,7 +1,7 @@
 //! Single-thread ns per row of int_dot / int_dot4 / int_dot8 on a real expert row (gate of a layer of each type).
-use rusting_strata::gguf::Gguf;
-use rusting_strata::model::Model;
-use rusting_strata::cpu_moe::{int_dot, int_dot4, int_dot8, quantize_q8k};
+use rustystrata::gguf::Gguf;
+use rustystrata::model::Model;
+use rustystrata::cpu_moe::{int_dot, int_dot4, int_dot8, quantize_q8k};
 use std::time::Instant;
 fn main() -> anyhow::Result<()> {
     let a: Vec<String> = std::env::args().collect();

@@ -3,18 +3,18 @@
 
 mod common;
 
-use rusting_strata::backend::Backend;
-use rusting_strata::gguf::Gguf;
-use rusting_strata::gpu_model::{rpc, split_ends, GpuModel};
-use rusting_strata::model::Model;
-use rusting_strata::{ops, tokenizer::Tokenizer};
+use rustystrata::backend::Backend;
+use rustystrata::gguf::Gguf;
+use rustystrata::gpu_model::{rpc, split_ends, GpuModel};
+use rustystrata::model::Model;
+use rustystrata::{ops, tokenizer::Tokenizer};
 
 const BONSAI: &str = "/mnt/ollama/models/bonsai/Ternary-Bonsai-2-2B-Q2_0.gguf";
 const KV: &str = "f16/f16";
 const MARGIN: usize = 512 << 20;
 
 fn open(bk: &str) -> Option<Box<dyn Backend>> {
-    Some(match bk { "cuda" => Box::new(rusting_strata::cuda::Gpu::new(0).ok()?), _ => Box::new(rusting_strata::vulkan::Vk::new(0).ok()?) })
+    Some(match bk { "cuda" => Box::new(rustystrata::cuda::Gpu::new(0).ok()?), _ => Box::new(rustystrata::vulkan::Vk::new(0).ok()?) })
 }
 
 /// A worker thread for `path` on backend `bk`, listening on a free local port; it runs until the test ends.
@@ -112,7 +112,7 @@ fn rpc_matches_local_split() {
         assert!(e.contains("out of step"), "{e}");
         assert_eq!(greedy(&mut gm), want_tokens, "{bk}: greedy tokens after worker errors");
         // Main's own layers failed after the worker ran a step: main runs the step again at its position.
-        if !m.cfg.layers.contains(&rusting_strata::config::LayerKind::Delta) {
+        if !m.cfg.layers.contains(&rustystrata::config::LayerKind::Delta) {
             gm.reset().unwrap();
             let mut l = gm.prefill(&ids).unwrap();
             let toks: Vec<u32> = (0..32).map(|i| {

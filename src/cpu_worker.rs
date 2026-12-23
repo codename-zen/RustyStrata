@@ -441,7 +441,7 @@ fn wait_timeout() -> Duration {
 
 /// Wait for the GPU to raise `seq` in a layer's request word: returns the word then, or as soon as it or the skip
 /// word holds a newer seq (the GPU moved on without asking); None on `stop`. Spins for 2 ms, then naps 50 us a
-/// check, so a request the GPU never sends costs no core (#141).
+/// check, so a request the GPU never sends costs no core (RustingStrata#141).
 fn n_cores() -> usize { pin_cores(1).map_or(0, |_| (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists()).filter(|&c| first_sibling(c) == Some(c)).count()) }
 
 fn first_sibling(cpu: usize) -> Option<usize> {
@@ -542,7 +542,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, AtomicUsize};
 
-    /// A request that never comes (#141): after 2 ms of spinning the wait naps, so it checks the word a few
+    /// A request that never comes (RustingStrata#141): after 2 ms of spinning the wait naps, so it checks the word a few
     /// thousand times a second instead of millions.
     #[test]
     fn a_wait_for_a_request_that_never_comes_naps() {

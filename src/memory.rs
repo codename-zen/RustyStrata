@@ -4,7 +4,7 @@
 //! mmapped GGUF is page cache the OS can evict, so a model larger than RAM still loads and streams.
 
 /// Total physical RAM in bytes, or `None` if undetectable. On Linux the memory limit of the process's cgroup when it
-/// is lower: a container sees the host's MemTotal (issue #132), and its page cache counts toward the limit.
+/// is lower: a container sees the host's MemTotal (RustingStrata#132), and its page cache counts toward the limit.
 pub fn total_ram() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {

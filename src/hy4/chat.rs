@@ -1,4 +1,4 @@
-//! `rustingstrata generate|chat|serve` for Hy4-flash: greedy, CUDA for the matvecs and expert staging, KV kept across turns.
+//! `rustystrata generate|chat|serve` for Hy4-flash: greedy, CUDA for the matvecs and expert staging, KV kept across turns.
 use super::forward::Hy4Model;
 use crate::{chat::{Json, Msg}, gguf::Gguf, tokenizer::Tokenizer};
 use std::io::{BufRead, Write};
@@ -135,7 +135,7 @@ fn show(s: &str) -> bool {
     std::io::stdout().flush().is_ok()
 }
 
-/// `rustingstrata generate`: raw prompt (no template), greedy, prints the continuation.
+/// `rustystrata generate`: raw prompt (no template), greedy, prints the continuation.
 pub fn generate(g: &Gguf, prompt: &str, n: usize) -> anyhow::Result<()> {
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
@@ -186,7 +186,7 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool) -> anyhow::
     Ok(())
 }
 
-/// The chat of `rustingstrata serve` for Hy4-flash (see `serve::Own`): one request at a time, JSON or SSE.
+/// The chat of `rustystrata serve` for Hy4-flash (see `serve::Own`): one request at a time, JSON or SSE.
 /// ponytail: greedy only; thinking (`"think": true`) arrives inside `content` up to `</think:opensource>`;
 /// the KV cache is reused only when the new prompt extends the last sequence.
 pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Result<crate::serve::Own<'a>> {

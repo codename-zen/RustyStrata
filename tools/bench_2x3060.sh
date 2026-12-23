@@ -23,7 +23,7 @@ while [ $# -gt 0 ]; do
     *) echo "unknown option: $1" >&2; exit 1 ;;
   esac
 done
-bin=${BIN:-target/release/rustingstrata}
+bin=${BIN:-target/release/rustystrata}
 [ -n "$model" ] || { echo "set STRATA_INKLING2_MODEL or pass --model PATH" >&2; exit 1; }
 # `bench` turns the plain-weights path on itself (`gpu_defaults` sets STRATA_DS_PLAIN_FIRST=1 when it is unset), so
 # the environment is passed through: set STRATA_DS_PLAIN_FIRST=0 here to measure the other path (mat.rs reads "0" as off).

@@ -1,5 +1,5 @@
 mod common;
-use rusting_strata::{gguf::Gguf, gpu_model::GpuModel, model::{Model, State}, ops, tokenizer::Tokenizer};
+use rustystrata::{gguf::Gguf, gpu_model::GpuModel, model::{Model, State}, ops, tokenizer::Tokenizer};
 
 /// GPU forward matches the CPU reference per position, with all routed experts on the CPU and with the default placement.
 #[test]
@@ -75,7 +75,7 @@ fn prefill_matches_reference() {
         // TU11x's dp4a path also takes IQ2_XS to the int8 GEMM, which int8 tensor cores keep on f16: on a GTX 1660 SUPER
         // the next step's prefill error is 1.64x its decode error (2.20 against 1.34), 1.45x with IQ2_XS on f16 and 1.12x
         // with no int8 GEMM, with the experts in layer order.
-        let slack = if gpu.mmq(rusting_strata::quant::GgmlType::IQ2XS) { f32::max(slack, 2.0) } else { slack };
+        let slack = if gpu.mmq(rustystrata::quant::GgmlType::IQ2XS) { f32::max(slack, 2.0) } else { slack };
         let mut gm = GpuModel::load(&m, gpu, 512, chunk, 512 << 20, 0).unwrap();
         // Fixed expert placement: adaptive moves change the decode yardstick from run to run (it differed inside the
         // full suite and failed once).
@@ -124,7 +124,7 @@ fn mtp_draft_matches_reference() {
 }
 
 fn draft_matches_reference(m: &Model, tok: &Tokenizer) {
-    use rusting_strata::model::Mtp;
+    use rustystrata::model::Mtp;
     for (bk, gpu) in common::backends() {
         eprintln!("backend {bk}");
         let mut gm = GpuModel::load(m, gpu, 256, 0, usize::MAX / 2, 1).unwrap();
@@ -151,7 +151,7 @@ fn draft_matches_reference(m: &Model, tok: &Tokenizer) {
 /// token with its own hidden state before it, and the final draft gets the GPU's last hidden state.
 #[test]
 fn mtp_draft_after_prefill_matches_reference() {
-    use rusting_strata::model::Mtp;
+    use rustystrata::model::Mtp;
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
@@ -318,7 +318,7 @@ fn qwen4_image_prompt_after_cached_system_prompts() {
     let (a, b) = (enc("<|im_start|>system\nYou are a tutor.<|im_end|>\n"), enc("<|im_start|>system\nYou are a pirate.<|im_end|>\n"));
     let user = enc("<|im_start|>user\nSay hi.<|im_end|>\n<|im_start|>assistant\n");
     let qa = [&a[..], &user].concat();
-    let prompt = rusting_strata::vision::Prompt { ids: qa.clone(), positions: (0..qa.len() as i32).map(|i| [i; 4]).collect(),
+    let prompt = rustystrata::vision::Prompt { ids: qa.clone(), positions: (0..qa.len() as i32).map(|i| [i; 4]).collect(),
         images: vec![], next_position: qa.len() as i32 };
     for (bk, gpu) in common::backends() {
         let mut gm = GpuModel::load(&m, gpu, 256, 16, 512 << 20, 1).unwrap();
@@ -366,7 +366,7 @@ fn qwen4_an_image_prompt_keeps_another_conversations_parked_state() {
         gm.prefill_cached(&a_tokens, sys.len(), a_keep.len()).unwrap();
         gm.prefill_cached(&b_tokens, sys.len(), b_keep.len()).unwrap();
         // Another conversation sends an image: the head goes aside for its rows.
-        let prompt = rusting_strata::vision::Prompt { ids: b_tokens.clone(), positions: (0..b_tokens.len() as i32).map(|i| [i; 4]).collect(),
+        let prompt = rustystrata::vision::Prompt { ids: b_tokens.clone(), positions: (0..b_tokens.len() as i32).map(|i| [i; 4]).collect(),
             images: vec![], next_position: b_tokens.len() as i32 };
         gm.prefill_image_with(&prompt, &[], &[], b_keep.len(), &mut |_| Ok(())).unwrap();
         // A's next turn takes the head back and reuses A's prefix: the image dropped nothing of A's.
@@ -394,8 +394,8 @@ fn qwen4_turns_across_an_image_match_the_chat_in_place() {
     let with_rows = |n: usize| {
         let ids = [&chat[..], &vec![ask[0]; n], &ask].concat();
         let positions = (0..ids.len() as i32).map(|i| [i; 4]).collect();
-        let images = (n > 0).then_some(rusting_strata::vision::ImageSpan { start: h, width: 4, height: n / 4 }).into_iter().collect();
-        rusting_strata::vision::Prompt { next_position: ids.len() as i32, ids, positions, images }
+        let images = (n > 0).then_some(rustystrata::vision::ImageSpan { start: h, width: 4, height: n / 4 }).into_iter().collect();
+        rustystrata::vision::Prompt { next_position: ids.len() as i32, ids, positions, images }
     };
     let (image, plain) = (with_rows(rows), with_rows(0));
     let embs = vec![chat[..rows].iter().map(|&t| m.embed(t)).collect::<Vec<_>>()];
@@ -503,7 +503,7 @@ fn qwen4_max_rows_match_single() {
     let g = Gguf::open(&p).unwrap();
     let m = Model::load(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
-    let n = rusting_strata::gpu_model::step_rows_max();
+    let n = rustystrata::gpu_model::step_rows_max();
     let prompts: Vec<Vec<u32>> = ["The capital of France is", "def fib(n):\n    return", "Once upon a time, in a small village", "2 + 2 =",
                                   "The quick brown fox", "import numpy as np\n", "Water boils at", "My favourite colour is"]
         .iter().cycle().take(n).enumerate().map(|(i, s)| tok.encode(&format!("{i}. {s}")).unwrap()).collect();
@@ -595,7 +595,7 @@ fn spec_matches_greedy(m: &Model, tok: &Tokenizer) {
 /// matches plain greedy token sequences bit-for-bit across both N-gram hits and MTP fallbacks.
 #[test]
 fn hybrid_spec_matches_greedy() {
-    use rusting_strata::ngram::{NgramConfig, NgramDrafter, SpecType};
+    use rustystrata::ngram::{NgramConfig, NgramDrafter, SpecType};
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
@@ -762,7 +762,7 @@ fn prefill_cached_reuses_history() {
         let (got, r) = gm.prefill_cached(&p2, 0, h2.len()).unwrap();
         assert_eq!((r, &got), (h2.len(), &want_h2), "owner 0 parked");
 
-        // Two system prompts in turn (issue #213): a new conversation restarts after its own system prompt, though the
+        // Two system prompts in turn (RustingStrata#213): a new conversation restarts after its own system prompt, though the
         // slot's stash holds the other one.
         let (c, d) = (enc("<|im_start|>system\nYou are a history tutor. Answer in one sentence.<|im_end|>\n"),
                       enc("<|im_start|>system\nYou are a chemistry tutor. Answer in three sentences.<|im_end|>\n"));
@@ -888,7 +888,7 @@ fn reply_kept_for_next_turn() {
     }
 }
 
-/// `--prompt-cache FILE` (issue #98): the conversations one model cached come back in a new model that reads the
+/// `--prompt-cache FILE` (RustingStrata#98): the conversations one model cached come back in a new model that reads the
 /// file, the parked one and the last one, with the logits of a run without the file.
 #[test]
 fn prompt_cache_file_survives_a_reload() {
@@ -987,8 +987,8 @@ fn split_matches_single() {
         let tok = Tokenizer::from_gguf(&g).unwrap();
         let ids = tok.encode("The capital of France is Paris, and the capital of Spain is").unwrap();
         for bk in ["cuda", "vulkan"] {
-            let open = || -> Option<Box<dyn rusting_strata::backend::Backend>> {
-                Some(match bk { "cuda" => Box::new(rusting_strata::cuda::Gpu::new(0).ok()?), _ => Box::new(rusting_strata::vulkan::Vk::new(0).ok()?) })
+            let open = || -> Option<Box<dyn rustystrata::backend::Backend>> {
+                Some(match bk { "cuda" => Box::new(rustystrata::cuda::Gpu::new(0).ok()?), _ => Box::new(rustystrata::vulkan::Vk::new(0).ok()?) })
             };
             let Some(one) = open() else { continue };
             let run = |gm: &mut GpuModel| -> Vec<Vec<f32>> {
@@ -1095,10 +1095,10 @@ fn slots_match_single() {
         .iter().map(|s| tok.encode(s).unwrap()).collect();
     // Which slots decode at each step; the last one decodes slot 1 alone through `step`.
     let plan: [&[usize]; 6] = [&[0, 1, 2], &[0, 1, 2], &[0, 2], &[1, 2], &[0, 1, 2], &[1]];
-    let open = |bk: &str| -> Option<Box<dyn rusting_strata::backend::Backend>> {
+    let open = |bk: &str| -> Option<Box<dyn rustystrata::backend::Backend>> {
         match bk {
-            "cuda" => rusting_strata::cuda::Gpu::new(0).ok().map(|g| Box::new(g) as _),
-            _ => rusting_strata::vulkan::Vk::new(0).ok().map(|g| Box::new(g) as _),
+            "cuda" => rustystrata::cuda::Gpu::new(0).ok().map(|g| Box::new(g) as _),
+            _ => rustystrata::vulkan::Vk::new(0).ok().map(|g| Box::new(g) as _),
         }
     };
     // All experts on the CPU, then the default placement, then the layers split in two parts (on the same GPU).
@@ -1163,7 +1163,7 @@ fn slots_match_single() {
             gm.reset().unwrap();
             let mut l0 = vec![];
             let mut dec = |g: &mut GpuModel| -> anyhow::Result<()> {
-                // As `serve` does before a batched step: the decoding slot becomes current (issue #195).
+                // As `serve` does before a batched step: the decoding slot becomes current (RustingStrata#195).
                 g.use_slot(0);
                 let l = g.step_rows(&[(0, t, true)])?.pop().unwrap().1;
                 t = ops::argmax(&l) as u32;
@@ -1222,7 +1222,7 @@ fn gpu_image_prefill_matches_cpu() {
     let g = Gguf::open(&p).unwrap();
     let m = Model::load(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
-    let proj = rusting_strata::vision::VisionProjector::open(&mm).unwrap();
+    let proj = rustystrata::vision::VisionProjector::open(&mm).unwrap();
     let img = image::RgbImage::from_pixel(128, 128, image::Rgb([200, 0, 0]));
     let pre = proj.preprocess(&img).unwrap();
     let (nx, ny) = proj.count_tokens(pre.width, pre.height).unwrap();
@@ -1234,9 +1234,9 @@ fn gpu_image_prefill_matches_cpu() {
         tok.token_id("<|vision_end|>").unwrap(),
         tok.token_id("<|image_pad|>").unwrap(),
     );
-    let p = rusting_strata::vision::expand_images(&ids, start, end, pad, &[(nx, ny)]).unwrap();
+    let p = rustystrata::vision::expand_images(&ids, start, end, pad, &[(nx, ny)]).unwrap();
     let mut st = State::new(&m.cfg);
-    let want = rusting_strata::vision::feed_prompt(&m, &mut st, &p, &[feats.clone()]).unwrap();
+    let want = rustystrata::vision::feed_prompt(&m, &mut st, &p, &[feats.clone()]).unwrap();
     assert_eq!(st.pos, p.ids.len());
     assert_eq!(st.rope_pos, [p.next_position; 4]);
 
@@ -1375,7 +1375,7 @@ fn batch_speed() {
             for _ in 0..20 { gm.step_batch(&rows).unwrap(); }
             let ms = t.elapsed().as_secs_f64() * 1e3 / 20.0;
             eprintln!("batch_speed {bk}: {n} rows {ms:.2} ms a step, {:.0} tok/s", n as f64 * 1e3 / ms);
-            if n <= rusting_strata::gpu_model::STEP_ROWS {
+            if n <= rustystrata::gpu_model::STEP_ROWS {
                 gm.step_rows(&rows).unwrap();
                 let t = std::time::Instant::now();
                 for _ in 0..20 { gm.step_rows(&rows).unwrap(); }
@@ -1433,7 +1433,7 @@ fn slot_kv_grows() {
 fn split_batch_matches_one_part() {
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
-    let g = Gguf::open_with_moe_options(&p, rusting_strata::gguf::MoeOptions { cpu_frac: Some(0.5), ..Default::default() }).unwrap();
+    let g = Gguf::open_with_moe_options(&p, rustystrata::gguf::MoeOptions { cpu_frac: Some(0.5), ..Default::default() }).unwrap();
     let m = Model::load(&g).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let prompts: Vec<Vec<u32>> = ["The capital of France is", "def fib(n):\n    return", "Once upon a time, in a small village by the sea, there",
@@ -1441,8 +1441,8 @@ fn split_batch_matches_one_part() {
     // SAFETY: the GPU lock serializes every test that loads a model, the only readers of these variables.
     unsafe { std::env::set_var("STRATA_EXPERT_MB", "0") };
     for bk in ["cuda", "vulkan"] {
-        let open = || -> Option<Box<dyn rusting_strata::backend::Backend>> {
-            Some(match bk { "cuda" => Box::new(rusting_strata::cuda::Gpu::new(0).ok()?), _ => Box::new(rusting_strata::vulkan::Vk::new(0).ok()?) })
+        let open = || -> Option<Box<dyn rustystrata::backend::Backend>> {
+            Some(match bk { "cuda" => Box::new(rustystrata::cuda::Gpu::new(0).ok()?), _ => Box::new(rustystrata::vulkan::Vk::new(0).ok()?) })
         };
         let Some(one) = open() else { continue };
         let run = |gm: &mut GpuModel| -> Vec<(u32, Vec<f32>)> {

@@ -1,4 +1,4 @@
-//! `rustingstrata generate|chat|serve` for GigaChat 4: greedy, CUDA for the matvecs and expert staging, the cache kept
+//! `rustystrata generate|chat|serve` for GigaChat 4: greedy, CUDA for the matvecs and expert staging, the cache kept
 //! across turns. Tools go in a `function descriptions` turn as a TypeScript namespace, calls come back as a
 //! `<｜GCML｜tool_calls>` block, results go in a `function result` turn.
 use super::forward::GigaChat4Model;
@@ -263,7 +263,7 @@ fn show(s: &str) -> bool {
     std::io::stdout().flush().is_ok()
 }
 
-/// `rustingstrata generate`: raw prompt (BOS, no template), greedy, prints the continuation.
+/// `rustystrata generate`: raw prompt (BOS, no template), greedy, prints the continuation.
 pub fn generate(g: &Gguf, prompt: &str, n: usize) -> anyhow::Result<()> {
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
@@ -318,7 +318,7 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool) -> anyhow::
     Ok(())
 }
 
-/// The chat of `rustingstrata serve` for GigaChat 4 (see `serve::Own`): one request at a time, JSON or SSE.
+/// The chat of `rustystrata serve` for GigaChat 4 (see `serve::Own`): one request at a time, JSON or SSE.
 /// ponytail: greedy only; thinking arrives as `reasoning_content`; the
 /// cache is reused only when the new prompt extends the last sequence.
 pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Result<crate::serve::Own<'a>> {

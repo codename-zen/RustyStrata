@@ -14,7 +14,7 @@ const MAX_FILES: usize = 1000;
 const DEFAULT_TIMEOUT: u64 = 20;
 const MAX_TIMEOUT: u64 = 60;
 /// Built from the embedded Dockerfile by `setup`. Change the tag when the Dockerfile changes.
-pub const DEFAULT_IMAGE: &str = "rustingstrata-sandbox:1";
+pub const DEFAULT_IMAGE: &str = "rustystrata-sandbox:1";
 const DOCKERFILE: &str = include_str!("sandbox.Dockerfile");
 
 /// A refusal: HTTP status and a plain message.

@@ -2,8 +2,8 @@
 //! kernels, so setting it here cannot leak into the other GPU tests.
 mod common;
 use common::{down, up};
-use rusting_strata::backend::Backend;
-use rusting_strata::cuda::{ATT_GQA_MIN, ATT_SPLITS, Gpu};
+use rustystrata::backend::Backend;
+use rustystrata::cuda::{ATT_GQA_MIN, ATT_SPLITS, Gpu};
 
 fn xs(n: usize) -> Vec<f32> {
     (0..n).map(|i| ((i as f32 * 0.7548777).fract() - 0.5) * 2.0).collect()
@@ -62,7 +62,7 @@ fn llama_mode_attention() {
     unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") }
     let llama = Gpu::new(0).unwrap();
     // Vulkan in llama mode must give CUDA's llama-mode bits.
-    let vk = match rusting_strata::vulkan::Vk::new(0) {
+    let vk = match rustystrata::vulkan::Vk::new(0) {
         Ok(v) => Some(v),
         Err(e) if format!("{e}") == "Vulkan init" => { eprintln!("SKIP: vulkan: {e:#}"); None }
         Err(e) => panic!("{e:#}"),

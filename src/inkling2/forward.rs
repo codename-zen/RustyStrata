@@ -1550,7 +1550,7 @@ impl<'a> Inkling2Model<'a> {
 
 #[cfg(test)]
 mod tests {
-    /// #154: low acceptance shortens DSpark's drafts and then pauses them; full acceptance lengthens them to the cap.
+    /// RustingStrata#154: low acceptance shortens DSpark's drafts and then pauses them; full acceptance lengthens them to the cap.
     #[test]
     fn draft_gate_follows_acceptance() {
         let mut g = DraftGate::default();

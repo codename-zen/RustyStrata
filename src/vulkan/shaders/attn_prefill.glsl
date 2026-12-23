@@ -148,7 +148,7 @@ void main() {
             for (uint i = 0u; i < gl_NumSubgroups; i++) a |= qsk[it & 1u][i];
             if (a == 0u) continue;
         }
-        // All of a thread's loads, then its stores, so the loads overlap (#279) for HD <= 128; at HD > 128 load/store per
+        // All of a thread's loads, then its stores, so the loads overlap (RustingStrata#279) for HD <= 128; at HD > 128 load/store per
         // iteration to avoid holding 64 VGPRs for kl[N]/vl[N].
         const uint N = BK * HD / 8 / 128;
         if (HD > 128) {

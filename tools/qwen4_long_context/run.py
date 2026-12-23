@@ -155,7 +155,7 @@ def trial(args, depth, rep, env, cache_dir):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--exe", type=Path, required=True, help="RustingStrata executable")
+    parser.add_argument("--exe", type=Path, required=True, help="RustyStrata executable")
     parser.add_argument("--model", type=Path, required=True, help="UD-Q4_K_M shard 1")
     parser.add_argument("--out", type=Path, required=True, help="New output directory")
     parser.add_argument("--sizes", nargs="+", choices=FIXTURES, type=int, default=list(FIXTURES))
@@ -174,7 +174,7 @@ def main():
         parser.error("Use distinct sizes and positive repetition and chunk counts")
     args.exe, args.model = args.exe.resolve(strict=True), args.model.resolve(strict=True)
     if not args.exe.is_file() or args.exe.suffix.lower() != ".exe":
-        parser.error("Pass the Windows RustingStrata executable")
+        parser.error("Pass the Windows RustyStrata executable")
     if "00001-of-00002" not in args.model.name:
         parser.error("Pass the first of the two published GGUF shards")
     second_shard = args.model.with_name(args.model.name.replace("00001-of-00002", "00002-of-00002")).resolve(strict=True)
@@ -182,7 +182,7 @@ def main():
         parser.error("The expert routing seed does not match the measured seed")
     args.out = args.out.resolve()
     args.out.mkdir(parents=True, exist_ok=False)
-    cache_dir = args.out / "localappdata" / "rusting_strata"
+    cache_dir = args.out / "localappdata" / "rustystrata"
     cache_dir.mkdir(parents=True)
     env = os.environ.copy()
     # Keep CUDA discovery, but avoid unrecorded inference overrides from the calling shell.

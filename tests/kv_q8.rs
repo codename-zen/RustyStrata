@@ -1,8 +1,8 @@
 //! `--kv q8`: the KV cache stores q8_0 blocks. Its own process, since the kernel module is compiled per KV format.
 mod common;
 use common::{down, up};
-use rusting_strata::backend::Backend;
-use rusting_strata::cuda::{ATT_GQA_MIN, ATT_SPLITS, Gpu};
+use rustystrata::backend::Backend;
+use rustystrata::cuda::{ATT_GQA_MIN, ATT_SPLITS, Gpu};
 
 fn xs(n: usize) -> Vec<f32> {
     (0..n).map(|i| ((i as f32 * 0.7548777).fract() - 0.5) * 2.0).collect()
@@ -46,7 +46,7 @@ fn q8_kv_attention_matches_f16() {
         }
     };
     let Some(g8) = mk(true) else { set_kv_mode(None); return };
-    let vk8 = match rusting_strata::vulkan::Vk::new(0) {
+    let vk8 = match rustystrata::vulkan::Vk::new(0) {
         Ok(v) => Some(v),
         Err(e) if format!("{e}") == "Vulkan init" => { eprintln!("SKIP: vulkan: {e:#}"); None }
         Err(e) => panic!("{e:#}"),
@@ -114,7 +114,7 @@ fn assert_quant_kv(kv: &str, max_rel_l2: f32, want_words_64: (usize, usize)) {
     let _gpu = common::gpu_lock();
     let open_vk = |mode: Option<&str>| {
         set_kv_mode(mode);
-        match rusting_strata::vulkan::Vk::new(0) {
+        match rustystrata::vulkan::Vk::new(0) {
             Ok(v) => Some(v),
             // A mode Vulkan refuses on purpose (the turbo modes) skips the Vulkan pair like no device does.
             Err(e) if format!("{e}") == "Vulkan init" || format!("{e}").contains("not ready on Vulkan") => { eprintln!("SKIP: vulkan: {e:#}"); None }
@@ -219,7 +219,7 @@ fn mixed_q5_kv_attention_matches_f16() {
 /// allocated with `Backend::kv_words`, so a slot wrongly sized for f16 would fail or corrupt the rows here.
 #[test]
 fn q8_multi_slot_matches_single() {
-    use rusting_strata::{gguf::Gguf, gpu_model::GpuModel, model::Model, ops, tokenizer::Tokenizer};
+    use rustystrata::{gguf::Gguf, gpu_model::GpuModel, model::Model, ops, tokenizer::Tokenizer};
     let _gpu = common::gpu_lock();
     let Some(p) = common::model_path() else { return };
     set_kv_mode(Some("q8"));

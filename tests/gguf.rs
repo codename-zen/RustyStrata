@@ -1,5 +1,5 @@
 mod common;
-use rusting_strata::{config::{LayerKind, ModelConfig}, gguf::Gguf, weights::{Tensor, Weights}};
+use rustystrata::{config::{LayerKind, ModelConfig}, gguf::Gguf, weights::{Tensor, Weights}};
 
 fn w_str(b: &mut Vec<u8>, s: &str) {
     b.extend((s.len() as u64).to_le_bytes());
@@ -304,7 +304,7 @@ fn ple_from_another_split_set_gives_only_its_table() {
 }
 
 /// When a split model's PLE-only sibling shard still exists next to shard 1 (e.g. copied to SSD while the original
-/// stays on HDD), `--ple` replaces it directly without loading the sibling copy (#220).
+/// stays on HDD), `--ple` replaces it directly without loading the sibling copy (RustingStrata#220).
 #[test]
 fn ple_replaces_existing_ple_only_sibling_shard() {
     let d = std::env::temp_dir().join(format!("strata-{}-split-ple-sibling", std::process::id()));
@@ -489,7 +489,7 @@ fn malformed_metadata_must_not_panic() {
 
     let mut failures = Vec::new();
     for (label, bytes) in fixtures {
-        let path = std::env::temp_dir().join(format!("rustingstrata-{}-{label}.gguf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("rustystrata-{}-{label}.gguf", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
         let outcome = std::panic::catch_unwind(|| Gguf::open(&path));
         std::fs::remove_file(&path).ok();
