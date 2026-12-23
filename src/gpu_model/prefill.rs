@@ -314,6 +314,7 @@ impl GpuModel<'_> {
             self.tail_mut().ext_draft_pend.extend_from_slice(tokens);
         }
         if let Some(ng) = self.ngram.as_mut() { ng.begin(tokens); }
+        if let Some(c) = self.copy.as_mut() { c.begin(tokens); }
         Ok(r)
     }
 
@@ -613,6 +614,7 @@ impl GpuModel<'_> {
         if resting { if let Err(e) = self.adapt_experts() { crate::say!("prefill buffer: {e:#}; the experts stay where they are"); } }
         self.ext_draft_sync_prompt(tokens)?;
         if let Some(ng) = self.ngram.as_mut() { ng.begin(tokens); }
+        if let Some(c) = self.copy.as_mut() { c.begin(tokens); }
         self.reply_base = tokens.to_vec();
         Ok((logits, reused))
     }

@@ -115,6 +115,9 @@ struct Engine {
     /// ngram-map-k4v, ngram-mod, ngram-cache (combines with --mtp/--mtp-model/--draft-model in hybrid cascade).
     #[arg(long, default_value = "none")]
     spec_type: String,
+    /// Besides the --mtp drafts, copy text that already appears in the context when the measured speed says it pays.
+    #[arg(long, conflicts_with_all = ["draft_model", "lookup_cache_static", "lookup_cache_dynamic"])]
+    copy_drafts: bool,
     /// Maximum number of speculative draft tokens verified per step (1..=16).
     #[arg(long, default_value_t = 16)]
     spec_draft_n_max: usize,
@@ -1086,7 +1089,13 @@ impl Engine {
         for b in &bk { b.preflight(&types, false)?; }
         rustystrata::backend::set_margin_floor(self.margin_given());
         let margins = vram_margins(&self.margin_spec(), &self.device)?.into_iter().map(|mb| mb << 20).collect::<Vec<_>>();
-        if (ngram_cfg.is_enabled() || m.cfg.dflash.is_some() || m.draft_model.is_some()) && self.parallel <= 1 {
+        let copy = self.copy_drafts && match self.copy_drafts_blocked(mtp, ngram_cfg.is_enabled()) {
+            Some(why) => { say!("--copy-drafts: {why}: only the other drafts run"); false }
+            None => true,
+        };
+        if copy {
+            unsafe { std::env::set_var("STRATA_SPEC_SNAP", "copy") };
+        } else if (ngram_cfg.is_enabled() || m.cfg.dflash.is_some() || m.draft_model.is_some()) && self.parallel <= 1 {
             unsafe { std::env::set_var("STRATA_SPEC_SNAP", "1") };
         } else {
             unsafe { std::env::remove_var("STRATA_SPEC_SNAP") };
@@ -1158,6 +1167,9 @@ impl Engine {
             let tok = Tokenizer::from_gguf(&m.w.g).ok();
             g.ngram = Some(rustystrata::ngram::NgramDrafter::new(ngram_cfg, tok.as_ref())?);
         }
+        if copy {
+            g.copy = Some(rustystrata::draft_policy::CopyDrafts::new(Tokenizer::from_gguf(&m.w.g)?.eos_ids()));
+        }
         // ponytail: no host copies of saved states with --rpc, the workers cannot take them back.
         if !self.rpc.is_empty() { self.cache_ram = 0; }
         settings(self, self.chunk(), mtp);
@@ -1207,6 +1219,15 @@ impl Engine {
             out.push((r, nsnap, rk));
         }
         Ok((out, start, (bk.len() > 1).then(|| share[self.rpc.len()..].to_vec())))
+    }
+
+    /// Why `--copy-drafts` cannot run with the other flags.
+    fn copy_drafts_blocked(&self, mtp: usize, ngram: bool) -> Option<&'static str> {
+        if mtp == 0 { Some("needs --mtp") }
+        else if ngram { Some("not together with --spec-type") }
+        else if std::env::var_os("STRATA_FIXED_EXPERTS").is_some() { Some("it goes by measured times, which --fixed-experts runs must not depend on") }
+        else if !self.rpc.is_empty() { Some("not together with --rpc") }
+        else { None }
     }
 
     fn ngram_config(&self) -> anyhow::Result<rustystrata::ngram::NgramConfig> {
@@ -5462,6 +5483,11 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         let toks = match r {
             Runner::Gpu(g) if free && mtp && g.ngram.is_some() && n - out.len() > g.k + 1 => {
                 let (toks, nx, rw) = g.hybrid_spec_step(next, row, smp)?;
+                (ahead, row) = (Some(nx), rw);
+                toks
+            }
+            Runner::Gpu(g) if free && mtp && g.copy.is_some() && n - out.len() > g.k + 1 => {
+                let (toks, nx, rw) = g.copy_spec_step(next, row, n - out.len(), smp)?;
                 (ahead, row) = (Some(nx), rw);
                 toks
             }

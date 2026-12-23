@@ -732,6 +732,8 @@ fn parse_mtp_adapt_thresh(s: &str) -> Option<(u32, u32)> {
     Some((it.next()?, it.next()?))
 }
 
+fn mtp_adapts() -> bool { std::env::var_os("STRATA_MTP_ADAPT").is_none_or(|v| v != "0") }
+
 fn graded_draft_len(k: usize, hits12: u32, hi: u32, mid: u32) -> usize {
     if hits12 >= hi { k } else if hits12 >= mid { k.min(2) } else { 1 }
 }
@@ -740,7 +742,7 @@ fn graded_draft_len(k: usize, hits12: u32, hi: u32, mid: u32) -> usize {
 /// spill experts to the CPU; fully resident runs only give up depth when acceptance has really collapsed.
 /// Optional `STRATA_MTP_ADAPT_THRESH=hi,mid` (e.g. `7,5`) enables a graded curve on partially-resident MTP runs:
 /// `hits12 >= hi` -> `k`, `hits12 >= mid` -> `k.min(2)`, else `1` (default `(11, 11)` matches prior behavior).
-fn adaptive_draft_len(k: usize, hits12: u32, hits6: u32, partially_resident: bool, is_eagle: bool) -> usize {
+pub(crate) fn adaptive_draft_len(k: usize, hits12: u32, hits6: u32, partially_resident: bool, is_eagle: bool) -> usize {
     if k <= 1 { return k; }
     if partially_resident && !is_eagle {
         static THRESH: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
@@ -792,7 +794,7 @@ impl DraftGate {
 /// Whether a rejected speculative step should be followed by plain/one-token bypass steps. An MTP head pauses only once
 /// its acceptance has collapsed, with experts partly on the CPU too: a head that drafts 3 tokens in 4 right often has 8
 /// or fewer hits in a 12-step window, and pausing on that undrafted steps whose drafts paid. EAGLE3 keeps its threshold.
-fn adaptive_pause_after_miss(hits12: u32, hits6: u32, partially_resident: bool, is_eagle: bool) -> bool {
+pub(crate) fn adaptive_pause_after_miss(hits12: u32, hits6: u32, partially_resident: bool, is_eagle: bool) -> bool {
     if partially_resident && is_eagle {
         hits12 <= 3 && hits6 <= 1
     } else {
@@ -966,6 +968,8 @@ pub struct GpuModel<'a> {
     graph_tag: u64,
     /// Speculative N-gram / lookup cache drafter (standalone or combined with `mtp`/`dflash` via `hybrid_spec_step`).
     pub ngram: Option<crate::ngram::NgramDrafter>,
+    /// Copy drafts next to the MTP ones, when they pay (`--copy-drafts`).
+    pub copy: Option<crate::draft_policy::CopyDrafts>,
     /// The layers of this part are `first..first + layers.len()`.
     first: usize,
     /// The part on the next device of a model split by layers (`load_split`): this part's hidden state goes to it
@@ -1303,7 +1307,9 @@ impl<'a> GpuModel<'a> {
         let k = k.min(gpu.verify_rows() - 1);
         // The draft head goes with the last layers (a split model's last part): it reads their hidden rows.
         let mtp = k > 0 && c.n_nextn > 0 && range.end == c.n_layer;
-        let nsnap = if k > 0 {
+        // `--copy-drafts` verifies more tokens than the MTP drafts, so it needs the snapshots to roll back that far.
+        let deep = std::env::var("STRATA_SPEC_SNAP").is_ok_and(|v| v == "copy");
+        let nsnap = if k > 0 && !(snap && deep) {
             k.min(SNAP_MAX)
         } else if snap {
             SNAP_MAX.min(gpu.verify_rows() - 1)
@@ -2025,7 +2031,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, copy: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -4725,6 +4731,19 @@ impl<'a> GpuModel<'a> {
         Ok((toks, next, n))
     }
 
+    fn partially_resident(&self) -> bool {
+        self.parts().any(|p| p.cache.as_ref().is_some_and(|c| !c.fully_resident()))
+    }
+
+    /// The drafts the next `spec_step` makes with the MTP head, 0 for a plain step.
+    fn mtp_depth(&self) -> usize {
+        let Some(h) = self.tail().mtp.as_ref() else { return 0 };
+        if !mtp_adapts() { return self.k; }
+        if h.adapt_skip > 0 { return 0; }
+        let (hits12, hits6) = ((h.adapt_window & 0x0FFF).count_ones(), (h.adapt_window & 0x3F).count_ones());
+        adaptive_draft_len(self.k, hits12, hits6, self.partially_resident(), h.eagle.is_some())
+    }
+
     /// Speculative decode with MTP or DFlash. `t` is the next token (picked from the last logits), predicted by hidden row `row`.
     /// Drafts `k` tokens after `t`, verifies [t, drafts..] in one forward and keeps the drafts up to the first one the
     /// main model rejects (`rollback`). Greedy picks the target's argmax of the verify forward, which can differ from plain
@@ -4742,8 +4761,9 @@ impl<'a> GpuModel<'a> {
             let next = if smp.temp <= 0.0 { self.step_greedy(t)? } else { self.step_sampled(t, smp)? };
             return Ok((vec![t], next, 0));
         }
-        let partially_resident = self.parts().any(|p| p.cache.as_ref().is_some_and(|c| !c.fully_resident()));
-        let adaptive = std::env::var_os("STRATA_MTP_ADAPT").is_none_or(|v| v != "0");
+        let partially_resident = self.partially_resident();
+        let adaptive = mtp_adapts();
+        let k_eff = self.mtp_depth();
         let h = self.tail_mut().mtp.as_mut().unwrap();
         let mut first = std::mem::take(&mut h.pend);
         if first.len() != row { first.clear(); }
@@ -4766,11 +4786,6 @@ impl<'a> GpuModel<'a> {
             return Ok((vec![t], next, 0));
         }
         let is_eagle = h.eagle.is_some();
-        let k_eff = if adaptive {
-            adaptive_draft_len(k, hits12, hits6, partially_resident, is_eagle)
-        } else {
-            k
-        };
         let mut toks = vec![t];
         let mut hid = self.row_ptr(row + 1 - nf);
         for i in 0..k_eff {
@@ -4870,6 +4885,32 @@ impl<'a> GpuModel<'a> {
             return Ok((toks, next, n));
         }
         if self.tail().mtp.is_none() { let (toks, next) = self.ngram_spec_step(t, smp)?; return Ok((toks, next, 0)); }
+        let (toks, next, n) = self.verify_copied(t, row, &draft, smp)?;
+        if let Some(ng) = self.ngram.as_mut() { ng.accept(&toks); }
+        Ok((toks, next, n))
+    }
+
+    /// `spec_step` with a choice in front (`--copy-drafts`): the MTP step, or a verify of tokens copied from the
+    /// context when they are expected to be faster. `left`: tokens the reply may still take.
+    pub fn copy_spec_step(&mut self, t: u32, row: usize, left: usize, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
+        // An image prompt sets the draft head aside: plain steps, as without copies.
+        if self.tail().mtp.is_none() { return self.spec_step(t, row, smp); }
+        let Some(mut copy) = self.copy.take() else { return self.spec_step(t, row, smp) };
+        let t0 = std::time::Instant::now();
+        let room = self.ctx.saturating_sub(self.pos + 1).min(left.saturating_sub(1)).min(self.nsnap).min(self.tmax() - 1);
+        let offer = copy.offer(t, room, self.mtp_depth());
+        let drafted = self.drafts.0;
+        let r = if offer.draft().is_empty() { self.spec_step(t, row, smp) } else { self.verify_copied(t, row, offer.draft(), smp) };
+        if let Ok((toks, next, _)) = &r {
+            // Accepted copies leave their rows to the draft head, which reads them in the next MTP step.
+            copy.observe(&offer, toks, *next, self.drafts.0 - drafted, t0.elapsed().as_secs_f32() * 1e3, row > self.k);
+        }
+        self.copy = Some(copy);
+        r
+    }
+
+    /// Verify `draft` after `t` in one forward, with the MTP head kept in step.
+    fn verify_copied(&mut self, t: u32, row: usize, draft: &[u32], smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
         // Advance the draft head over [pend.., t] using previous main hidden states before `verify` overwrites them.
         let h = self.tail_mut().mtp.as_mut().unwrap();
         let mut first = std::mem::take(&mut h.pend);
@@ -4883,7 +4924,7 @@ impl<'a> GpuModel<'a> {
         let m = draft.len();
         let mut toks = Vec::with_capacity(1 + m);
         toks.push(t);
-        toks.extend_from_slice(&draft);
+        toks.extend_from_slice(draft);
         let start = self.pos;
         let (n, next) = if smp.temp <= 0.0 {
             self.verify_greedy(&toks, |am| (0..m).take_while(|&i| am[i] == toks[i + 1]).count())?
@@ -4901,7 +4942,6 @@ impl<'a> GpuModel<'a> {
             h.adapt_skip = 0;
         }
         toks.truncate(n + 1);
-        if let Some(ng) = self.ngram.as_mut() { ng.accept(&toks); }
         Ok((toks, next, n))
     }
 
@@ -4973,6 +5013,7 @@ impl<'a> GpuModel<'a> {
             logits = self.step(t)?;
         }
         if let Some(ng) = self.ngram.as_mut() { ng.accept(tokens); }
+        if let Some(c) = self.copy.as_mut() { c.push(tokens); }
         Ok(logits)
     }
 

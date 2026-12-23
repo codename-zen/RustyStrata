@@ -1,0 +1,247 @@
+//! Copy drafts that run only when they pay (`--copy-drafts`): before each decode step this picks between the step the
+//! MTP rule would do and a continuation copied from the context, by expected tokens per measured millisecond.
+//!
+//! The idea of weighing draft options by their measured cost comes from `adaptive_k.zig` of NeuralSplice
+//! (<https://github.com/joshuaswarren/neuralsplice>, Apache-2.0). This is our own code, not a port.
+
+const MIN_MATCH: usize = 4;
+const MAX_MATCH: usize = 64;
+/// Earlier places with the same last four tokens that one search compares.
+const WALK: usize = 16;
+const HEADS: usize = 1 << 16;
+const NONE: u32 = u32::MAX;
+
+/// A copy must promise this much more than the MTP step.
+const MARGIN: f32 = 1.2;
+/// Memory of the acceptance averages, per observation.
+const COPY_DECAY: f32 = 0.9;
+const HEAD_DECAY: f32 = 0.95;
+/// Weight of a new time in a cost average. One round counts at most three times the average.
+const COST_RATE: f32 = 0.1;
+/// Rounds at the start of a reply whose times are not learned: the experts of the last reply are still on the card.
+const COLD: u32 = 4;
+const MAX_K: usize = crate::gpu_model::SNAP_MAX;
+/// Tokens one step may copy. Few sizes, because a GPU driver compiles for each new one, which took about a second.
+const SIZES: [usize; 3] = [4, 8, MAX_K];
+/// A copy refused only for its learned cost runs anyway once in this many times, so a slow moment is not remembered
+/// forever.
+const RETRY: u32 = 64;
+
+/// The context and where each run of four tokens occurs in it.
+struct Index { tokens: Vec<u32>, heads: Vec<u32>, prev: Vec<u32> }
+
+fn slot(run: &[u32]) -> usize {
+    let h = run.iter().fold(0u32, |h, &t| (h ^ t).wrapping_mul(0x9E37_79B1).rotate_left(15));
+    h as usize & (HEADS - 1)
+}
+
+impl Index {
+    fn new() -> Self { Self { tokens: vec![], heads: vec![NONE; HEADS], prev: vec![] } }
+
+    fn push(&mut self, t: u32) {
+        self.tokens.push(t);
+        let Some(at) = self.tokens.len().checked_sub(MIN_MATCH) else { return };
+        let s = slot(&self.tokens[at..]);
+        self.prev.push(std::mem::replace(&mut self.heads[s], at as u32));
+    }
+
+    fn truncate(&mut self, n: usize) {
+        while self.tokens.len() > n {
+            if let Some(before) = self.prev.pop() {
+                let s = slot(&self.tokens[self.prev.len()..][..MIN_MATCH]);
+                self.heads[s] = before;
+            }
+            self.tokens.pop();
+        }
+    }
+
+    fn set(&mut self, tokens: &[u32]) {
+        let same = self.tokens.iter().zip(tokens).take_while(|(a, b)| a == b).count();
+        self.truncate(same);
+        for &t in &tokens[same..] { self.push(t); }
+    }
+
+    /// The longest earlier match of the context's end plus `next`: where its continuation starts, and its length.
+    fn find(&self, next: u32) -> Option<(usize, usize)> {
+        let h = &self.tokens;
+        let end = h.len();
+        if end < MIN_MATCH { return None; }
+        let key = [h[end - 3], h[end - 2], h[end - 1], next];
+        let (mut at, mut best) = (self.heads[slot(&key)], None);
+        for _ in 0..WALK {
+            if at == NONE { break; }
+            let last = at as usize + MIN_MATCH - 1;
+            if h[last] == next {
+                let n = 1 + (1..MAX_MATCH.min(last + 1)).take_while(|&i| h[last - i] == h[end - i]).count();
+                if n >= MIN_MATCH && best.is_none_or(|(_, b)| n > b) { best = Some((last + 1, n)); }
+                if n == MAX_MATCH { break; }
+            }
+            at = self.prev[at as usize];
+        }
+        best
+    }
+}
+
+/// A decaying share of hits.
+#[derive(Clone, Copy)]
+struct Share { hits: f32, tries: f32 }
+
+impl Share {
+    const fn new(share: f32, weight: f32) -> Self { Self { hits: share * weight, tries: weight } }
+    fn get(self) -> f32 { (self.hits / self.tries).min(0.99) }
+    fn add(&mut self, decay: f32, hits: usize, tries: usize) {
+        self.hits = self.hits * decay + hits as f32;
+        self.tries = self.tries * decay + tries as f32;
+    }
+}
+
+/// How often the first copied token is right, and each one after it, by the length of the match (4, 8, 16, 32 up).
+const COPY_START: [[Share; 2]; 4] = [
+    [Share::new(0.25, 3.0), Share::new(0.6, 3.0)],
+    [Share::new(0.3, 3.0), Share::new(0.75, 3.0)],
+    [Share::new(0.5, 3.0), Share::new(0.85, 3.0)],
+    [Share::new(0.9, 3.0), Share::new(0.97, 3.0)],
+];
+
+fn by_match(matched: usize) -> usize {
+    match matched { 0..8 => 0, 8..16 => 1, 16..32 => 2, _ => 3 }
+}
+
+/// Milliseconds per option, learned. Until an option has run, the shape measured on one card scales a known one.
+#[derive(Default)]
+struct Costs { head: [Option<f32>; MAX_K + 1], copy: [Option<f32>; SIZES.len()], ran: [[bool; MAX_K + 1]; 2] }
+
+fn head_shape(k: usize) -> f32 { 1.0 + 0.27 * k as f32 }
+fn copy_shape(k: usize) -> f32 { 1.18 + 0.32 * k as f32 }
+
+fn learn(avg: &mut Option<f32>, ms: f32) {
+    // Other programs only ever make a round slower, so a much faster one means the average is out of date.
+    *avg = Some(avg.map_or(ms, |a| if ms < 0.7 * a { ms } else { a + COST_RATE * (ms.min(3.0 * a) - a) }));
+}
+
+impl Costs {
+    fn head(&self, k: usize) -> f32 {
+        if let Some(ms) = self.head[k] { return ms; }
+        let near = (0..=MAX_K).filter(|&i| self.head[i].is_some()).min_by_key(|&i| i.abs_diff(k));
+        near.map_or(1.0, |i| self.head[i].unwrap() / head_shape(i)) * head_shape(k)
+    }
+
+    /// `SIZES[i]` tokens copied, before any was measured.
+    fn copy_guess(&self, i: usize, depth: usize) -> f32 { self.head(depth) / head_shape(depth) * copy_shape(SIZES[i]) }
+
+    fn copy(&self, i: usize, depth: usize) -> f32 {
+        let near = (0..SIZES.len()).filter(|&j| self.copy[j].is_some()).min_by_key(|&j| j.abs_diff(i));
+        near.map_or_else(|| self.copy_guess(i, depth), |j| self.copy[j].unwrap() / copy_shape(SIZES[j]) * copy_shape(SIZES[i]))
+    }
+
+    fn learn(&mut self, r: &Round) {
+        // The first round of a size includes compiling for it.
+        if !std::mem::replace(&mut self.ran[usize::from(r.copied)][r.drafted.min(MAX_K)], true) { return; }
+        if !r.copied { learn(&mut self.head[r.drafted.min(MAX_K)], r.ms); }
+        else if let Some(i) = SIZES.iter().position(|&k| k == r.drafted) { learn(&mut self.copy[i], r.ms); }
+    }
+}
+
+/// What a decode step did, for [`Policy::observe`].
+struct Round { copied: bool, drafted: usize, accepted: usize, ms: f32 }
+
+/// The choice, without tokens or a GPU, so recorded rounds can be replayed through it.
+struct Policy {
+    costs: Costs,
+    copy: [[Share; 2]; 4],
+    /// Acceptance of MTP draft `i`, given that the ones before it were accepted.
+    head: [Share; MAX_K],
+    cold: u32,
+    refused: u32,
+}
+
+impl Policy {
+    fn new() -> Self {
+        Self { costs: Costs::default(), copy: COPY_START, head: [Share::new(0.8, 2.0); MAX_K], cold: COLD, refused: 0 }
+    }
+
+    /// Acceptance depends on the text, so each reply starts over. The costs belong to the machine and stay.
+    fn begin(&mut self) { (self.copy, self.head, self.cold) = (COPY_START, [Share::new(0.8, 2.0); MAX_K], COLD); }
+
+    /// Tokens to copy of `offered` whose context matched `matched` tokens, or 0 for the MTP step of `depth` drafts.
+    fn choose(&mut self, offered: usize, matched: usize, depth: usize) -> usize {
+        let depth = depth.min(MAX_K);
+        let (mut tokens, mut all) = (1.0, 1.0);
+        for s in &self.head[..depth] { all *= s.get(); tokens += all; }
+        let least = MARGIN * tokens / self.costs.head(depth);
+        let [first, rest] = self.copy[by_match(matched)].map(Share::get);
+        let best = |cost: &dyn Fn(usize) -> f32| {
+            SIZES.iter().enumerate().filter(|&(_, &k)| k <= offered)
+                .map(|(i, &k)| (k, (1.0 + first * (1.0 - rest.powi(k as i32)) / (1.0 - rest)) / cost(i)))
+                .filter(|&(_, rate)| rate > least).max_by(|a, b| a.1.total_cmp(&b.1)).map_or(0, |(k, _)| k)
+        };
+        let k = best(&|i| self.costs.copy(i, depth));
+        if k > 0 { self.refused = 0; return k; }
+        let guess = best(&|i| self.costs.copy_guess(i, depth));
+        if guess == 0 { return 0; }
+        self.refused += 1;
+        if self.refused < RETRY { return 0; }
+        self.refused = 0;
+        guess
+    }
+
+    /// `seen`: of the copy on offer, whether or not it was used, the tokens that can be checked against the reply now
+    /// and how many of them are right. `catch_up`: the step also did work a round before it left behind.
+    fn observe(&mut self, r: &Round, matched: usize, seen: (usize, usize), catch_up: bool) {
+        let k = r.drafted.min(MAX_K);
+        if self.cold > 0 { self.cold -= 1; }
+        else if r.copied || !catch_up { self.costs.learn(r); }
+        if !r.copied {
+            for i in 0..k.min(r.accepted + 1) { self.head[i].add(HEAD_DECAY, usize::from(i < r.accepted), 1); }
+        }
+        let (checked, right) = seen;
+        if checked > 0 {
+            let [first, rest] = &mut self.copy[by_match(matched)];
+            first.add(COPY_DECAY, usize::from(right > 0), 1);
+            if right > 0 { rest.add(COPY_DECAY, right - 1, right - 1 + usize::from(right < checked)); }
+        }
+    }
+}
+
+/// The copy on offer for one step.
+pub(crate) struct Offer { tokens: Vec<u32>, matched: usize, take: usize }
+
+impl Offer {
+    /// The tokens to verify, empty for the MTP step.
+    pub(crate) fn draft(&self) -> &[u32] { &self.tokens[..self.take] }
+}
+
+/// Copy drafts of one model: its context, and the choice.
+pub struct CopyDrafts { index: Index, policy: Policy, eos: Vec<u32> }
+
+impl CopyDrafts {
+    pub fn new(eos: Vec<u32>) -> Self { Self { index: Index::new(), policy: Policy::new(), eos } }
+
+    /// A reply to `prompt` starts.
+    pub(crate) fn begin(&mut self, prompt: &[u32]) { self.index.set(prompt); self.policy.begin(); }
+
+    /// `tokens` entered the context without a choice.
+    pub(crate) fn push(&mut self, tokens: &[u32]) { for &t in tokens { self.index.push(t); } }
+
+    /// Choose the step that feeds `next`, against an MTP step of `depth` drafts.
+    pub(crate) fn offer(&mut self, next: u32, room: usize, depth: usize) -> Offer {
+        let Some((at, matched)) = self.index.find(next) else { return Offer { tokens: vec![], matched: 0, take: 0 } };
+        let from = &self.index.tokens[at..];
+        let n = from.len().min(room).min(MAX_K);
+        let n = from[..n].iter().position(|t| self.eos.contains(t)).map_or(n, |i| i + 1);
+        let tokens = from[..n].to_vec();
+        Offer { tokens, matched, take: self.policy.choose(n, matched, depth) }
+    }
+
+    /// The step after `offer` fed `fed` (the token and its accepted drafts, of `drafted`) and picked `next`.
+    pub(crate) fn observe(&mut self, offer: &Offer, fed: &[u32], next: u32, drafted: usize, ms: f32, catch_up: bool) {
+        let reply = fed[1..].iter().chain([&next]);
+        let right = offer.tokens.iter().zip(reply).take_while(|(a, b)| a == b).count();
+        let seen = (offer.tokens.len().min(fed.len()), right);
+        self.policy.observe(&Round { copied: offer.take > 0, drafted, accepted: fed.len() - 1, ms }, offer.matched, seen, catch_up);
+        self.push(fed);
+    }
+}
+
+#[cfg(test)]
+mod tests;
