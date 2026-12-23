@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="560" height="592" viewBox="0 0 560 592" role="img" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<title>RustingStrata against llama.cpp on an RTX 3060 12 GB</title>
+<rect x="0" y="5" width="14" height="14" rx="3" fill="#e0703a"/>
+<text x="21" y="18" font-size="17" font-weight="400" fill="#f0f6fc" text-anchor="start">RustingStrata</text>
+<rect x="150" y="5" width="14" height="14" rx="3" fill="#737c87"/>
+<text x="171" y="18" font-size="17" font-weight="400" fill="#f0f6fc" text-anchor="start">llama.cpp</text>
+<text x="0" y="58" font-size="19" font-weight="600" fill="#f0f6fc" text-anchor="start">Writing the reply</text>
+<text x="0" y="81" font-size="16" font-weight="400" fill="#9198a1" text-anchor="start">Tokens per second, higher is better</text>
+<path d="M0.5 94V254" stroke="#4d5560"/>
+<text x="0.0" y="273" font-size="15" font-weight="400" fill="#9198a1" text-anchor="start">0</text>
+<path d="M147.2 94V254" stroke="#262c34"/>
+<text x="146.7" y="273" font-size="15" font-weight="400" fill="#9198a1" text-anchor="middle">40</text>
+<path d="M293.8 94V254" stroke="#262c34"/>
+<text x="293.3" y="273" font-size="15" font-weight="400" fill="#9198a1" text-anchor="middle">80</text>
+<path d="M440.5 94V254" stroke="#262c34"/>
+<text x="440.0" y="273" font-size="15" font-weight="400" fill="#9198a1" text-anchor="middle">120</text>
+<text x="8" y="113" font-size="16" font-weight="400" fill="#f0f6fc" text-anchor="start">25.2 GiB file (UD-Q5_K_M)</text>
+<path d="M0 121h291.2a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-291.2z" fill="#e0703a"/>
+<text x="303.16666666666663" y="137" font-size="17" font-weight="600" fill="#f0f6fc" text-anchor="start">80.5</text>
+<path d="M0 143h232.1a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-232.1z" fill="#737c87"/>
+<text x="244.13333333333335" y="159" font-size="17" font-weight="400" fill="#f0f6fc" text-anchor="start">64.4</text>
+<text x="8" y="193" font-size="16" font-weight="400" fill="#f0f6fc" text-anchor="start">11.7 GiB file (UD-Q2_K_XL)</text>
+<path d="M0 201h411.8a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-411.8z" fill="#e0703a"/>
+<text x="423.8" y="217" font-size="17" font-weight="600" fill="#f0f6fc" text-anchor="start">113.4</text>
+<path d="M0 223h239.8a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-239.8z" fill="#737c87"/>
+<text x="251.83333333333331" y="239" font-size="17" font-weight="400" fill="#f0f6fc" text-anchor="start">66.5</text>
+<text x="0" y="316" font-size="19" font-weight="600" fill="#f0f6fc" text-anchor="start">Reading a 4K-token prompt</text>
+<text x="0" y="339" font-size="16" font-weight="400" fill="#9198a1" text-anchor="start">Tokens per second, higher is better</text>
+<path d="M0.5 352V512" stroke="#4d5560"/>
+<text x="0.0" y="531" font-size="15" font-weight="400" fill="#9198a1" text-anchor="start">0</text>
+<path d="M147.2 352V512" stroke="#262c34"/>
+<text x="146.7" y="531" font-size="15" font-weight="400" fill="#9198a1" text-anchor="middle">800</text>
+<path d="M293.8 352V512" stroke="#262c34"/>
+<text x="293.3" y="531" font-size="15" font-weight="400" fill="#9198a1" text-anchor="middle">1,600</text>
+<path d="M440.5 352V512" stroke="#262c34"/>
+<text x="440.0" y="531" font-size="15" font-weight="400" fill="#9198a1" text-anchor="middle">2,400</text>
+<text x="8" y="371" font-size="16" font-weight="400" fill="#f0f6fc" text-anchor="start">25.2 GiB file (UD-Q5_K_M)</text>
+<path d="M0 379h276.5a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-276.5z" fill="#e0703a"/>
+<text x="288.5" y="395" font-size="17" font-weight="600" fill="#f0f6fc" text-anchor="start">1,530</text>
+<path d="M0 401h201.7a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-201.7z" fill="#737c87"/>
+<text x="213.7" y="417" font-size="17" font-weight="400" fill="#f0f6fc" text-anchor="start">1,118 to 1,122</text>
+<text x="8" y="451" font-size="16" font-weight="400" fill="#f0f6fc" text-anchor="start">11.7 GiB file (UD-Q2_K_XL)</text>
+<path d="M0 459h402.3a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-402.3z" fill="#e0703a"/>
+<text x="414.26666666666665" y="475" font-size="17" font-weight="600" fill="#f0f6fc" text-anchor="start">2,216</text>
+<path d="M0 481h405.9a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-405.9z" fill="#737c87"/>
+<text x="417.9333333333333" y="497" font-size="17" font-weight="400" fill="#f0f6fc" text-anchor="start">about 2,236</text>
+<text x="0" y="562" font-size="15" font-weight="400" fill="#9198a1" text-anchor="start">Qwen3.6-35B-A3B on an RTX 3060 12 GB, CUDA.</text>
+<text x="0" y="583" font-size="15" font-weight="400" fill="#9198a1" text-anchor="start">Ryzen 5 7600X, 32 GB RAM. Measured by the original project.</text>
+</svg>

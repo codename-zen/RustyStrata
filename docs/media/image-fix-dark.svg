@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="560" height="288" viewBox="0 0 560 288" role="img" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<title>Before the fix 89 to 92 seconds, with the fix 0.4 to 2.6 seconds</title>
+<text x="0" y="20" font-size="19" font-weight="600" fill="#f0f6fc" text-anchor="start">Wait before the next reply starts</text>
+<text x="0" y="44" font-size="16" font-weight="400" fill="#9198a1" text-anchor="start">Seconds, lower is better</text>
+<path d="M0.5 62V186" stroke="#4d5560"/>
+<text x="0.0" y="206" font-size="15" font-weight="400" fill="#9198a1" text-anchor="start">0</text>
+<path d="M115.49999999999999 62V186" stroke="#262c34"/>
+<text x="114.99999999999999" y="206" font-size="15" font-weight="400" fill="#9198a1" text-anchor="middle">25</text>
+<path d="M230.49999999999997 62V186" stroke="#262c34"/>
+<text x="229.99999999999997" y="206" font-size="15" font-weight="400" fill="#9198a1" text-anchor="middle">50</text>
+<path d="M345.5 62V186" stroke="#262c34"/>
+<text x="345.0" y="206" font-size="15" font-weight="400" fill="#9198a1" text-anchor="middle">75</text>
+<path d="M460.49999999999994 62V186" stroke="#262c34"/>
+<text x="459.99999999999994" y="206" font-size="15" font-weight="400" fill="#9198a1" text-anchor="middle">100</text>
+<rect x="1" y="66" width="130" height="22" fill="#0d1117" opacity="0"/>
+<text x="8" y="83" font-size="17" font-weight="400" fill="#f0f6fc" text-anchor="start">Before the fix</text>
+<path d="M0 92h419.2a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-419.2z" fill="#737c87"/>
+<text x="431.2" y="109" font-size="18" font-weight="600" fill="#f0f6fc" text-anchor="start">89 to 92 s</text>
+<rect x="1" y="128" width="130" height="22" fill="#0d1117" opacity="0"/>
+<text x="8" y="145" font-size="17" font-weight="400" fill="#f0f6fc" text-anchor="start">With the fix</text>
+<path d="M0 154h8.0a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-8.0z" fill="#e0703a"/>
+<text x="19.96" y="171" font-size="18" font-weight="600" fill="#f0f6fc" text-anchor="start">0.4 to 2.6 s</text>
+<text x="0" y="236" font-size="15" font-weight="400" fill="#9198a1" text-anchor="start">85K-token chat, then a separate image, then the chat again.</text>
+<text x="0" y="257" font-size="15" font-weight="400" fill="#9198a1" text-anchor="start">Qwen4-35B-A3B on an RX 9070 XT 16 GB, Vulkan. 2 runs per build.</text>
+<text x="0" y="278" font-size="15" font-weight="400" fill="#9198a1" text-anchor="start">Bars end at the slowest measured time.</text>
+</svg>

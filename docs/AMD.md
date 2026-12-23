@@ -11,7 +11,7 @@ On an integrated GPU (Strix Halo), HIP with `STRATA_MAP_EXPERTS=1` prefills abou
 
 Vulkan on AMD is known from user reports only: RX 9070 XT on Linux with RADV, and on Windows with AMD's driver. The
 wave64 path was tested on Radeon VII (Vega 20) with RADV Mesa 26.0.8. Expect problems. Tested cards are in
-[SUPPORTED_GPUS.md](SUPPORTED_GPUS.md). The README benchmarks are from an NVIDIA RTX 3060.
+[SUPPORTED_GPUS.md](SUPPORTED_GPUS.md). The README's comparison with llama.cpp is from an NVIDIA RTX 3060.
 
 `--chunk 0` prefills token by token. It is slower, and agrees more closely with the CPU reference at near ties.
 

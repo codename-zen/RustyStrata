@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="560" height="292" viewBox="0 0 560 292" role="img" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<title>The busiest experts run on the graphics card while the CPU runs the others</title>
+<rect x="1" y="1" width="270" height="172" rx="10" fill="#151b23" stroke="#3d444d"/>
+<text x="21" y="35" font-size="20" font-weight="600" fill="#f0f6fc" text-anchor="start">Graphics card</text>
+<text x="21" y="59" font-size="17" font-weight="400" fill="#9198a1" text-anchor="start">the busiest experts</text>
+<rect x="289" y="1" width="270" height="172" rx="10" fill="#151b23" stroke="#3d444d"/>
+<text x="309" y="35" font-size="20" font-weight="600" fill="#f0f6fc" text-anchor="start">CPU and RAM</text>
+<text x="309" y="59" font-size="17" font-weight="400" fill="#9198a1" text-anchor="start">all the other experts</text>
+<rect x="21.0" y="78.0" width="21" height="21" rx="4.2" fill="#e0703a"/>
+<rect x="309.0" y="78.0" width="21" height="21" rx="4.2" fill="#4a525c"/>
+<rect x="46.6" y="78.0" width="21" height="21" rx="4.2" fill="#e0703a"/>
+<rect x="334.6" y="78.0" width="21" height="21" rx="4.2" fill="#4a525c"/>
+<rect x="72.2" y="78.0" width="21" height="21" rx="4.2" fill="#e0703a"/>
+<rect x="360.2" y="78.0" width="21" height="21" rx="4.2" fill="#4a525c"/>
+<rect x="97.80000000000001" y="78.0" width="21" height="21" rx="4.2" fill="#e0703a"/>
+<rect x="385.8" y="78.0" width="21" height="21" rx="4.2" fill="#4a525c"/>
+<rect x="123.4" y="78.0" width="21" height="21" rx="4.2" fill="#e0703a"/>
+<rect x="411.4" y="78.0" width="21" height="21" rx="4.2" fill="#4a525c"/>
+<rect x="149.0" y="78.0" width="21" height="21" rx="4.2" fill="#e0703a"/>
+<rect x="437.0" y="78.0" width="21" height="21" rx="4.2" fill="#4a525c"/>
+<rect x="174.60000000000002" y="78.0" width="21" height="21" rx="4.2" fill="#e0703a"/>
+<rect x="462.6" y="78.0" width="21" height="21" rx="4.2" fill="#4a525c"/>
+<rect x="200.20000000000002" y="78.0" width="21" height="21" rx="4.2" fill="#e0703a"/>
+<rect x="488.20000000000005" y="78.0" width="21" height="21" rx="4.2" fill="#4a525c"/>
+<rect x="225.8" y="78.0" width="21" height="21" rx="4.2" fill="#e0703a"/>
+<rect x="513.8" y="78.0" width="21" height="21" rx="4.2" fill="#4a525c"/>
+<rect x="21.0" y="103.6" width="21" height="21" rx="4.2" fill="#e0703a"/>
+<rect x="309.0" y="103.6" width="21" height="21" rx="4.2" fill="#4a525c"/>
+<rect x="46.6" y="103.6" width="21" height="21" rx="4.2" fill="#e0703a"/>
+<rect x="334.6" y="103.6" width="21" height="21" rx="4.2" fill="#4a525c"/>
+<rect x="72.2" y="103.6" width="21" height="21" rx="4.2" fill="#e0703a"/>
+<rect x="360.2" y="103.6" width="21" height="21" rx="4.2" fill="#4a525c"/>
+<rect x="97.80000000000001" y="103.6" width="21" height="21" rx="4.2" fill="#e0703a"/>
+<rect x="385.8" y="103.6" width="21" height="21" rx="4.2" fill="#4a525c"/>
+<rect x="123.4" y="103.6" width="21" height="21" rx="4.2" fill="#e0703a"/>
+<rect x="411.4" y="103.6" width="21" height="21" rx="4.2" fill="#4a525c"/>
+<rect x="437.0" y="103.6" width="21" height="21" rx="4.2" fill="#4a525c"/>
+<rect x="462.6" y="103.6" width="21" height="21" rx="4.2" fill="#4a525c"/>
+<rect x="488.20000000000005" y="103.6" width="21" height="21" rx="4.2" fill="#4a525c"/>
+<rect x="513.8" y="103.6" width="21" height="21" rx="4.2" fill="#4a525c"/>
+<rect x="309.0" y="129.2" width="21" height="21" rx="4.2" fill="#4a525c"/>
+<rect x="334.6" y="129.2" width="21" height="21" rx="4.2" fill="#4a525c"/>
+<rect x="360.2" y="129.2" width="21" height="21" rx="4.2" fill="#4a525c"/>
+<rect x="385.8" y="129.2" width="21" height="21" rx="4.2" fill="#4a525c"/>
+<rect x="411.4" y="129.2" width="21" height="21" rx="4.2" fill="#4a525c"/>
+<rect x="437.0" y="129.2" width="21" height="21" rx="4.2" fill="#4a525c"/>
+<rect x="462.6" y="129.2" width="21" height="21" rx="4.2" fill="#4a525c"/>
+<rect x="488.20000000000005" y="129.2" width="21" height="21" rx="4.2" fill="#4a525c"/>
+<rect x="513.8" y="129.2" width="21" height="21" rx="4.2" fill="#4a525c"/>
+<path d="M136 173V204a10 10 0 0 0 10 10H414a10 10 0 0 0 10 -10V173" fill="none" stroke="#9198a1" stroke-width="2"/>
+<path d="M280 214V240" stroke="#9198a1" stroke-width="2"/><path d="M273 236l7 9 7-9z" fill="#9198a1"/>
+<text x="280" y="204" font-size="17" font-weight="400" fill="#9198a1" text-anchor="middle">both work at the same time</text>
+<rect x="200" y="248" width="160" height="42" rx="8" fill="none" stroke="#e0703a" stroke-width="2"/>
+<text x="280" y="275" font-size="18" font-weight="600" fill="#f0f6fc" text-anchor="middle">Next token</text>
+</svg>

@@ -1,6 +1,7 @@
 # Usage
 
-Every command, flag and environment variable of `rustingstrata`. Install and quick start: [README](../README.md).
+Every command, flag and environment variable of `rustingstrata`. Quick start: [README](../README.md).
+Install and update: [INSTALL.md](INSTALL.md).
 A server for other people: [HOSTING.md](HOSTING.md). Measured speeds: [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Commands
@@ -15,7 +16,7 @@ A server for other people: [HOSTING.md](HOSTING.md). Measured speeds: [BENCHMARK
 | `bench --model M` | Speed test. One untimed prefill at the first prompt length warms up the model. Each measured run starts with a reset. Defaults: `--pp 512,4096`, `--tg 128`, `--reps 3`. |
 | `calibrate --model M` | Measures the best settings for this machine. See [Calibration](#calibration). |
 | `stats` | Prints what `serve` answered over all runs, by model and by API key name. |
-| `update` | Replaces the binary with the newest release. `update --check` only checks. |
+| `update` | Replaces the binary with the original project's newest release, without this fork's changes. `update --check` only checks. See [INSTALL.md](INSTALL.md#what-installs-the-original-build). |
 | `info`, `check`, `perplexity`, `score` | Developer tools. Run them with `--help`. |
 
 A failed command prints one `error: ...` line and exits with status 1. Colours go only to a terminal. `NO_COLOR=1`
@@ -42,7 +43,7 @@ so you can copy it.
 | `--status-interval T` | `500ms` with `--pretty`, else `2s` | `100ms` through `5s`. Or `STRATA_STATUS_INTERVAL`; the flag wins. |
 
 `update` works on Linux and Windows x86_64. The old binary stays as `rustingstrata.old` until the next update. A
-source build is replaced by the release build. A binary under `/usr/` or `/opt/` (the AUR package
+source build of this fork is replaced by the original project's release build. A binary under `/usr/` or `/opt/` (the AUR package
 `rustingstrata-bin`) or in winget's or Scoop's folders is left alone: use the package manager.
 
 At start, `serve` and a double-clicked binary ask GitHub once, with a 5 s limit, and print one line if a newer release
