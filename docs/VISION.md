@@ -14,6 +14,7 @@ GGUF). The general flag reference is in [USAGE.md](USAGE.md).
 | Gemma 4 (`gemma4v`) | the `gemma-4-26B-A4B` mmproj-F16 |
 | Gemma 4 unified (`gemma4uv`) | the `gemma-4-unified-0.8B-tiny` mmproj-f16 with its Q2_K text GGUF |
 | Inkling 2 | the Inkling 2 mmproj-F16 |
+| Muse Glimmer 1.5 (`muse-glimmer-1.5`, measured by RustyStrata) | the `Muse-Glimmer-1.5-30B` mmproj-Q8_0 with its IQ3_XXS text GGUF |
 | DeepSeek-V4.1-Flash-1214 (`deepseek41v`) | AtomicChat BF16 projector against PyTorch, synthetic decoder tests |
 
 DeepSeek needs the 1214 text shards and matching projector. The older 1017 text weights lack the image routing bias.
@@ -74,7 +75,7 @@ An `http(s)` image is fetched only from a public address:
 
 ## GPU
 
-With `--gpu` the encoders (Qwen3-VL, Gemma 4, Inkling 2) run on the GPU, with CUDA or Vulkan. HIP runs Qwen3-VL's (Qwen4's projector) on the GPU, and the others were not run there.
+With `--gpu` the encoders (Qwen3-VL, Gemma 4, Inkling 2, Muse Glimmer) run on the GPU, with CUDA or Vulkan. Muse Glimmer's ran on Vulkan only. HIP runs Qwen3-VL's (Qwen4's projector) on the GPU, and the others were not run there.
 
 - A 1024x768 image with the Qwen3.6-35B-A3B mmproj-BF16 on the RTX 3060 encodes in 4.1 to 4.5 s with CUDA and 3.8 to
   4.7 s with Vulkan, against 24 s on the CPU (12 threads).

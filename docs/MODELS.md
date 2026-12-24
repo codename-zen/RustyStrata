@@ -16,6 +16,7 @@ Which GGUF files RustyStrata runs, with which command, and what is limited per m
 | [MiniCPM5-15B-A2.5B](#minicpm5-15b-a25b) | `minicpm5_moe` | CUDA with `--gpu`, CPU without it | sampling | text; `--mtp 0` |
 | SenseNova-Loop | `sensenova_loop` | same | sampling | |
 | Recursive Flint | `flint` | same | sampling | |
+| [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b) | `muse-glimmer` | Vulkan with `--gpu`, CPU without it; CUDA and HIP untested | sampling | images, tool calls, `--copy-drafts`, DFlash2 drafter |
 | [Kaze-T1-10M-A7M](#kaze-t1-10m-a7m) | `kazet` | CPU only | sampling | Chat and Base, text only |
 | [Gemma 4](#gemma-4-26b-a4b-ud-q4_k_xl-17-gb) | `gemma4` | opens the GPU itself | greedy only | attention runs on the CPU |
 | [DeepSeek-V4.1-Flash](#deepseek-v41-flash-iq2_xxs-249-gb) | `deepseek41` | CUDA, Vulkan | greedy only | pass the first shard |
@@ -26,7 +27,6 @@ Which GGUF files RustyStrata runs, with which command, and what is limited per m
 | [Inkling 2 Mini](#inkling-2-mini-iq4_nl-176-gb) | `inkling2_loop`, `inkling2` | CUDA or Vulkan | sampling | |
 | Raon-1 mini | `raon1` | CUDA or Vulkan | greedy only | |
 | [NemoChonk Nano 95B-A7B](#nemochonk-nano-95b-a7b-iq2_m-35-gb-q4_k_m-59-gb-mxfp4-60-gb) | `nemochonk` | Vulkan, HIP and CUDA tested | sampling | text only, tool calls |
-| [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b) | `muse-glimmer` | CPU with GPU offload | greedy | optional image projector and DFlash2 drafter |
 
 The rows from Gemma 4 down have their own forward:
 
@@ -210,23 +210,30 @@ Two llama.cpp runs of the same file agree with each other at 40-45 of 48. Speed 
 
 ## Muse Glimmer 1.5 30B
 
-Use the target GGUF on its own for text. The model uses a sliding window on three out of every four layers.
-The remaining layers attend to the full history. Generation is greedy.
+A dense model with 52 layers. Three of every four layers see only the last 2048 tokens, the others see everything.
+It runs in the main engine, with the same server, sampling and chat cache as the Qwen models.
 
 ```sh
-rustystrata generate --backend cuda --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --prompt "The capital of France is" -n 8
-rustystrata serve --backend vulkan --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+rustystrata serve --gpu --backend vulkan --model Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf \
+  --mmproj mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf --ctx 131072 --kv q8 --chunk 1024 --copy-drafts
 ```
 
-Text generation was tested on CUDA and Vulkan with the INT4-Q4_K GGUF. Image input is experimental and needs a matching `--mmproj`.
-Use the chat completions endpoint for serving.
+On Windows with a 16 GB card, the `glimmer-16gb` profile of the [bundle](../bundle/README.md) does this.
+RustyStrata measured everything in this section on an RX 9070 XT 16 GB with Vulkan on Windows 11.
+CUDA and HIP compile but were not run with this model since it moved to the main engine.
 
-For speculative decoding, add `--draft-model dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`.
-The target has no MTP head. DFlash2 starts with a block of four tokens including the anchor.
-A full match doubles the block up to the drafter's limit. When most proposals miss, a wide block drops back to four. A further miss can reduce it to two.
-If the single proposal at that width misses, the target generates four tokens before trying again.
-Set `STRATA_DFLASH_BLOCK=4` for the previous fixed width without pauses. Omit the draft model for ordinary greedy decoding.
+- **Memory.** The IQ3_XXS file needs about 9.9 GB on the card, plus 0.5 GB for each 64K tokens of context with `--kv q8`.
+  The sliding layers keep only their window. The word table stays in the file and in RAM.
+- **Reasoning.** `reasoning_effort` takes `low`, `medium`, `high` and `xhigh`. The model always reasons a little.
+- **Tools.** Several calls in one reply, streamed on the OpenAI and the Anthropic API.
+- **Images.** With `--mmproj`. The encoder runs on the GPU for the time of the image and gives the memory back.
+- **Drafts.** The model has no MTP head, so `--mtp` does nothing.
+  `--copy-drafts` needs no GPU memory and makes edits and quotes faster, see [COPY_DRAFTS.md](COPY_DRAFTS.md).
+  `--draft-model dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` adds the DFlash2 drafter, which needs about DFLASH_GB GB more.
+  Both run only while the measured time says that they pay.
+  The two do not work together.
 
+MEASURED
 ## NemoChonk Nano 95B-A7B (IQ2_M 35 GB, Q4_K_M 59 GB, MXFP4 60 GB)
 
 A Mistral hybrid model: recurrent layers and attention layers over three residual streams, a latent MoE with 512

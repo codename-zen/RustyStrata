@@ -1,13 +1,16 @@
 #version 460
-// o = 1 when the elements of 16 x 16 f16 cooperative matrices lie in the lanes as gemm_r builds them, else 0.
+// o = 1 when the elements of 16 x 16 f16 cooperative matrices lie in the lanes as gemm_r builds them, 2 when those of an
+// f32 accumulator do too, as attn_decode_cm needs, else 0.
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 layout(local_size_x = 32) in;
 #include "common.glsl"
 layout(push_constant) uniform P { I32 o; } p;
 shared float16_t ix[512];
+shared float fx[512];
 void main() {
     for (uint i = gl_LocalInvocationID.x; i < 256; i += 32) { ix[i] = float16_t(i / 16); ix[256 + i] = float16_t(i % 16); }
+    for (uint i = gl_LocalInvocationID.x; i < 256; i += 32) { fx[i] = float(i / 16); fx[256 + i] = float(i % 16); }
     barrier();
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ar, ac;
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> br, bc;
@@ -15,10 +18,15 @@ void main() {
     coopMatLoad(ac, ix, 256, 16, gl_CooperativeMatrixLayoutRowMajor);
     coopMatLoad(br, ix, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
     coopMatLoad(bc, ix, 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> fr, fc;
+    coopMatLoad(fr, fx, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(fc, fx, 256, 16, gl_CooperativeMatrixLayoutRowMajor);
     uint l = LANE & 15, k = LANE / 16 * 8;
     bool ok = gl_SubgroupSize == 32 && ar.length() == 8 && br.length() == 8;
     for (uint i = 0; i < 8 && i < ar.length() && i < br.length(); i++)
         ok = ok && uint(ar[i]) == l && uint(ac[i]) == k + i && uint(br[i]) == k + i && uint(bc[i]) == l;
-    bool all_ = subgroupMin(ok ? 1 : 0) == 1;
-    if (gl_LocalInvocationID.x == 0) p.o.v[0] = all_ ? 1 : 0;
+    bool acc = ok && fr.length() == 8;
+    for (uint i = 0; i < 8 && i < fr.length(); i++) acc = acc && uint(fr[i]) == k + i && uint(fc[i]) == l;
+    int o = subgroupMin(acc ? 2 : ok ? 1 : 0);
+    if (gl_LocalInvocationID.x == 0) p.o.v[0] = o;
 }

@@ -2,9 +2,9 @@
 
 `--copy-drafts` makes replies faster when they repeat text that is already in the chat, such as an edited file or a quote.
 It is off by default.
-The `16gb` profile of the [bundle](../bundle/README.md) turns it on.
+The `16gb` and `glimmer-16gb` profiles of the [bundle](../bundle/README.md) turn it on.
 
-It was measured on one PC only, with one model and one profile.
+It was measured on one PC only, with two models and their 16 GB profiles.
 The 8 GB profiles were not tested, so they keep it off.
 
 ## How it works
@@ -33,7 +33,8 @@ rustystrata serve --model MODEL.gguf --gpu --mtp 2 --copy-drafts
 ```
 
 - Remove the flag, or the line `copy_drafts = true` in a preset, to go back.
-- It needs `--mtp` and one server slot. It is ignored with a message together with `--spec-type`, `--rpc` or `--fixed-experts`. Runs with `--fixed-experts` must repeat, and this goes by measured time.
+- It needs `--mtp`, or a dense model without recurrent layers, such as Muse Glimmer. There the plain step is one token without drafts.
+- It needs one server slot. It is ignored with a message together with `--spec-type`, `--rpc` or `--fixed-experts`. Runs with `--fixed-experts` must repeat, and this goes by measured time.
 - After an image prompt the model runs without drafts, as before.
 - The draft numbers in the log and the monitor count both kinds.
 - It works on top of a calibrated `--mtp` and saves nothing to disk.

@@ -274,3 +274,53 @@ fn q8_multi_slot_matches_single() {
         }
     }
 }
+
+/// Vulkan's decode attention for 16 query heads a K/V head (`attn_decode_cm`), against a CPU softmax over the values in
+/// the cache, f16 and q8: contexts shorter than its splits and longer, a window, and several tokens at once.
+#[test]
+fn many_heads_on_one_kv_head_match_cpu() {
+    let _gpu = common::gpu_lock();
+    let (nh, nkv, hd) = (32usize, 2usize, 128usize);
+    for q8 in [false, true] {
+        set_kv_mode(q8.then_some("q8"));
+        let g = match rustystrata::vulkan::Vk::new(0) {
+            Ok(v) => Box::new(v) as Box<dyn Backend>,
+            Err(e) if format!("{e}") == "Vulkan init" => { eprintln!("SKIP: vulkan: {e:#}"); return }
+            Err(e) => panic!("{e:#}"),
+        };
+        for (n, nt, win) in [(1usize, 1usize, 0usize), (19, 1, 0), (700, 3, 0), (700, 3, 300), (5000, 1, 0), (5000, 2, 2048)] {
+            let len = n * nkv * hd;
+            let (k, v) = (xs(len), xs(len + 5)[5..].to_vec());
+            let q: Vec<f32> = xs(nt * nh * hd + 3)[3..].iter().map(|v| 4.0 * v).collect();
+            let words = n * nkv * g.kv_words(hd, hd);
+            let (kc, vc) = (g.zeros::<u16>(words).unwrap(), g.zeros::<u16>(words).unwrap());
+            g.kv_store(up(&*g, &k).addr(), up(&*g, &v).addr(), kc.addr(), vc.addr(), nkv * hd, n, up(&*g, &[0i32]).addr(), hd).unwrap();
+            let read = |b| -> Vec<f32> {
+                let c = down::<u16>(&*g, b);
+                if !q8 { return c.iter().map(|&x| half::f16::from_bits(x).to_f32()).collect(); }
+                c.chunks(hd / 2 + hd / 32).flat_map(|r| (0..hd).map(|d| (r[d / 2] >> (8 * (d % 2))) as i8 as f32 * half::f16::from_bits(r[hd / 2 + d / 32]).to_f32()).collect::<Vec<_>>()).collect()
+            };
+            let (kf, vf) = (read(&kc), read(&vc));
+            let steps: Vec<i32> = (0..nt).flat_map(|i| [(n - nt + i) as i32, 0]).collect();
+            let (out, part) = (g.zeros::<f32>(nt * nh * hd).unwrap(), g.zeros::<f32>(nt * nh * ATT_SPLITS * (hd + 2)).unwrap());
+            let scale = 1.0 / (hd as f32).sqrt();
+            g.attn_decode_gq(up(&*g, &q).addr(), kc.addr(), vc.addr(), 0, out.addr(), part.addr(), up(&*g, &steps).addr(), nh, nkv, hd, scale, 0, nt, 0, win).unwrap();
+            let want: Vec<f32> = (0..nt * nh).flat_map(|r| {
+                let (end, kv) = (n - nt + r / nh + 1, r % nh / (nh / nkv));
+                let from = if win > 0 { end.saturating_sub(win) } else { 0 };
+                let row = |c: &[f32], p: usize| c[(p * nkv + kv) * hd..][..hd].to_vec();
+                let s: Vec<f32> = (from..end).map(|p| row(&kf, p).iter().zip(&q[r * hd..]).map(|(a, b)| a * b).sum::<f32>() * scale).collect();
+                let top = s.iter().cloned().fold(f32::MIN, f32::max);
+                let e: Vec<f32> = s.iter().map(|x| (x - top).exp()).collect();
+                let l: f32 = e.iter().sum();
+                let mut o = vec![0f32; hd];
+                for (p, w) in (from..end).zip(&e) { for (o, v) in o.iter_mut().zip(row(&vf, p)) { *o += w * v / l; } }
+                o
+            }).collect();
+            let e = rel_l2(&down::<f32>(&*g, &out), &want);
+            eprintln!("q8 {q8}, {n} positions, {nt} tokens, window {win}: rel err {e:.2e}");
+            assert!(e <= 5e-4, "q8 {q8}, {n} positions, {nt} tokens, window {win}: rel err {e}");
+        }
+    }
+    set_kv_mode(None);
+}

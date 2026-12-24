@@ -284,7 +284,6 @@ fn dense_ranges(l: &Layer, mut cap: usize) -> Vec<(u64, usize)> {
 
 struct Layer { attn_norm: Option<GpuTensor>, post_norm: Option<GpuTensor>, hc: Option<[HcRead; 2]>, mhc: Option<(u8, MhcRouter, MhcRouter)>, ple: Option<Ple>, mixer: Mixer, ffn: Ffn }
 
-/// MTP draft head: the `nextn` block (layer n_layer) with its own KV cache and CPU worker.
 /// Short K/V caches of the sliding-window layers (the target's and the DFlash drafter's): `rows` positions a slot, from
 /// `drop[slot]` on. The kernels get each cache's address moved back by the dropped rows, so they index it by position
 /// as they do a whole one, and never read before the window. What a saved state needs of them is a copy of the last
@@ -733,6 +732,7 @@ fn build_shortlist(m: &Model, gpu: &dyn Backend, output: Option<&GpuTensor>) -> 
     Ok(Some(Shortlist { buf, ids, in_set }))
 }
 
+/// MTP draft head: the `nextn` block (layer n_layer) with its own KV cache and CPU worker.
 struct MtpHead {
     layer: Layer, eh_proj: Option<GpuTensor>, enorm: GpuTensor, hnorm: GpuTensor,
     /// The head's norm, or with hyper-connections its read (`nextn.hc_head_*`). Rows of `eh` and `x` are then per

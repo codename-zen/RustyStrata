@@ -23,6 +23,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("add", include_bytes!("spv/add.spv")),
     ("argmax_rows", include_bytes!("spv/argmax_rows.spv")),
     ("attn_decode", include_bytes!("spv/attn_decode.spv")),
+    ("attn_decode_cm", include_bytes!("spv/attn_decode_cm.spv")),
     ("attn_decode_llama", include_bytes!("spv/attn_decode_llama.spv")),
     ("attn_merge", include_bytes!("spv/attn_merge.spv")),
     ("attn_prefill_64", include_bytes!("spv/attn_prefill_64.spv")),
@@ -145,7 +146,7 @@ const SPV_NOFP64: &[(&str, &[u8])] = &[
 /// tables (`iq_tables`), the growable q8 rows for `gemmi` prefill, a fixed q8 buffer for `<= TMAX` graphed forwards,
 /// the split-K slices of batched-decode GEMMs (`SPLIT_SCR` bytes, made at first use), the f16 copies `gemm_half` reads,
 /// and what `coop_probe` found.
-pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, std::sync::OnceLock<Buf>, Mutex<Half>, std::sync::OnceLock<bool>);
+pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, std::sync::OnceLock<Buf>, Mutex<Half>, std::sync::OnceLock<i32>);
 
 /// Scratch of `gemm_half`: a slice of the weights and the inputs as f16, and which inputs those are.
 #[derive(Default)]
@@ -153,6 +154,9 @@ struct Half { w: Option<Buf>, x: Option<Buf>, key: Option<[u64; 4]> }
 
 /// Bytes of weights `gemm_half` turns to f16 at a time. Smaller slices leave workgroup slots idle at each slice's end.
 const HALF_W: usize = 128 << 20;
+
+/// Pieces `attn_decode_cm` cuts the positions into.
+const CM_SPLITS: usize = 128;
 
 /// Split-K scratch of a batched GEMM: ks * nd * rows floats, ks chosen so ks * workgroups <= SPLIT_WG (so it fits:
 /// rows <= 64 g0 and nd <= 64 g1). 224, 448 and 896 measured alike at 16 rows; 448 was best at 64.
@@ -1144,6 +1148,14 @@ impl Vk {
             self.run("attn_decode_llama", &[0, hd as u32], [nh * nt, ATT_SPLITS_1, 1], &[&q, &kc, &vc, &part, &step, &sel, &(sst as u32), &(nh as u32), &(nkv as u32), &scale, &pz, &(nt as u32), &(win as i32)])?;
             return self.run("attn_merge", &[], [nh, 1, nt], &[&part, &qg, &out, &step, &(hd as u32), &(ATT_SPLITS as u32), &(ATT_SPLITS_1 as u32), &i32::MAX, &0u64, &sink]);
         }
+        // Sixteen heads on one K/V head as one matrix product, for the common cache formats. Its partials go to the scratch
+        // buffer, which holds more splits than `part` has to.
+        let cm_splits = (XQ / (nh * nt * (hd + 2) * 4)).min(CM_SPLITS);
+        if hd == 128 && (nh / nkv) % 16 == 0 && sel == 0 && kvt == 0 && self.0.kv_k_mode <= 1 && self.0.kv_v_mode <= 1 && cm_splits >= CM_SPLITS / 4 && self.coop_layout() == 2 {
+            let part = self.1.addr();
+            self.run("attn_decode_cm", &[0, 2], [nh / 16 * nt, cm_splits, 1], &[&q, &kc, &vc, &part, &step, &(nh as u32), &(nkv as u32), &scale, &(nt as u32), &(win as i32)])?;
+            return self.run("attn_merge", &[], [nh, 1, nt], &[&part, &qg, &out, &step, &(hd as u32), &(cm_splits as u32), &(cm_splits as u32), &0i32, &xq, &sink]);
+        }
         // gqa1: the one-head-per-block kernel at every position, the one tested clean on that driver.
         let gq_min = if self.0.gqa1 { i32::MAX } else { gq_min };
         let g = [8, 4, 2, 1].into_iter().find(|&g| (nh / nkv) % g == 0 && g * hd <= 2048).unwrap();
@@ -1163,6 +1175,23 @@ impl Vk {
         let ts = (base as f64).powf(-2.0 / n_rot as f64);
         let has_kv = kc != 0 || (kvt != 0 && v != 0);
         self.run("rms_norm", &[self.0.llama, 0, 1, has_kv as u32], [rows, 1, 1], &[&x, &w, &out, &0u64, &(x_stride as u32), &(n as u32), &(n as u32), &eps, &step, &Ts(ts, self.0.fp64), &(per as u32), &(n_rot as u32), &0u64, &v, &kc, &vc, &kvt])
+    }
+    /// What `coop_probe` finds: 1 when the elements of a cooperative matrix lie where `gemm_r` puts them, 2 when an
+    /// accumulator's do too (`attn_decode_cm`), else 0.
+    fn coop_layout(&self) -> i32 {
+        if !self.0.coop || self.0.llama != 0 { return 0; }
+        *self.7.get_or_init(|| {
+            let probe = || -> anyhow::Result<i32> {
+                let b = self.alloc(4)?;
+                self.run("coop_probe", &[], [1, 1, 1], &[&b.addr()])?;
+                let mut v = [0u8; 4];
+                self.dtoh(&b, 0, &mut v)?;
+                Ok(i32::from_le_bytes(v))
+            };
+            let found = probe(); let found = found.unwrap_or(0);
+            crate::detail!("vulkan: cooperative matrices in registers: {}", ["no (another layout)", "verify GEMM", "verify GEMM and decode attention"][found.clamp(0, 2) as usize]);
+            found
+        })
     }
     /// Record kernel `name` over `groups` workgroups with push constants `args`.
     fn run(&self, name: &'static str, spec: &[u32], groups: [usize; 3], args: &[&dyn Arg]) -> anyhow::Result<()> {
@@ -1962,19 +1991,8 @@ impl Backend for Vk {
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> { self.run("add", &[], [n.div_ceil(256), 1, 1], &[&x, &y, &(n as u32)]) }
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()> { self.run("swiglu", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32)]) }
     fn has_gemm_r(&self, w: &GpuTensor) -> bool {
-        if !self.0.coop || self.0.llama != 0 || w.cols % 256 != 0 || w.ty.block_elems() > 256 { return false; }
-        *self.7.get_or_init(|| {
-            let probe = || -> anyhow::Result<bool> {
-                let b = self.alloc(4)?;
-                self.run("coop_probe", &[], [1, 1, 1], &[&b.addr()])?;
-                let mut v = [0u8; 4];
-                self.dtoh(&b, 0, &mut v)?;
-                Ok(i32::from_le_bytes(v) == 1)
-            };
-            let ok = probe().unwrap_or(false);
-            crate::detail!("vulkan: verify GEMM in registers: {}", if ok { "yes" } else { "no (another cooperative matrix layout)" });
-            ok
-        })
+        if w.cols % 256 != 0 || w.ty.block_elems() > 256 { return false; }
+        self.coop_layout() >= 1
     }
     fn half_rows(&self, x: u64, x_stride: usize, n: usize, nt: usize, out: u64) -> anyhow::Result<()> {
         self.run("half_t", &[], [n.div_ceil(2048), nt, 1], &[&x, &out, &(x_stride as u32), &(n as u32)])

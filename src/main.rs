@@ -115,7 +115,8 @@ struct Engine {
     /// ngram-map-k4v, ngram-mod, ngram-cache (combines with --mtp/--mtp-model/--draft-model in hybrid cascade).
     #[arg(long, default_value = "none")]
     spec_type: String,
-    /// Besides the --mtp drafts, copy text that already appears in the context when the measured speed says it pays.
+    /// Copy text that already appears in the context when the measured speed says it pays, besides the --mtp drafts or, on
+    /// a dense model, alone.
     #[arg(long, conflicts_with_all = ["draft_model", "lookup_cache_static", "lookup_cache_dynamic"])]
     copy_drafts: bool,
     /// Maximum number of speculative draft tokens verified per step (1..=16).

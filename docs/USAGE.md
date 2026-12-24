@@ -366,7 +366,7 @@ flags work with the Qwen-family models only.
 | `--chunk N`, `--chunk dynamic` | calibrated, else 4096; `dynamic` rests at `STRATA_CHUNK_MIN` (256) | Prefill chunk in tokens (GPU). `dynamic` lets each prompt take the buffer it needs out of the expert arena. |
 | `--short N` | calibrated, else 32 | Prompts shorter than N tokens go token by token. |
 | `--mtp [N]` | calibrated, else 0 | Drafts N tokens a step with the model's MTP head. |
-| `--copy-drafts` | off | Besides the `--mtp` drafts, copies text from the context when that is expected to be faster. See [COPY_DRAFTS.md](COPY_DRAFTS.md). |
+| `--copy-drafts` | off | Copies text from the context when that is expected to be faster, besides the `--mtp` drafts or, on a dense model, alone. See [COPY_DRAFTS.md](COPY_DRAFTS.md). |
 | `--mtp-model PATH` | an MTP head next to the model | Takes the MTP head from a companion GGUF. Without the flag, a model with no head takes `mtp-<model file name>` from its folder, or the only MTP head there. |
 | `--draft-model PATH` | none | Drafts with a separate model. Needs `--gpu`. Not with `--parallel`. |
 | `--spec-type LIST` | `none` | Drafts from text already in the context, with no draft model. |

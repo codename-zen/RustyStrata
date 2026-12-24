@@ -1672,11 +1672,10 @@ fn moe_mailbox_stress_10k() {
 #[test]
 #[ignore]
 fn attn_decode_bandwidth() {
-    for (bk, gpu) in common::backends_except(&["vulkan"]) {
+    for (bk, gpu) in common::backends() {
         let gpu = &*gpu;
         eprintln!("backend {bk}");
-        let (nh, nkv, hd) = (16, 2, 256);
-        for n_pos in [1024, 2048, 4096, 16384, 32768] {
+        for (nh, nkv, hd) in [(16, 2, 256), (32, 2, 128)] { for n_pos in [1024, 2048, 4096, 16384, 32768] {
             let n = n_pos * nkv * hd;
             let h16: Vec<u16> = xs(n).iter().map(|x| half::f16::from_f32(*x).to_bits()).collect();
             let (dk, dv) = (up(gpu, &h16), up(gpu, &h16));
@@ -1694,10 +1693,10 @@ fn attn_decode_bandwidth() {
                     for _ in 0..200 { run(); }
                     gpu.sync().unwrap();
                     let s = t0.elapsed().as_secs_f64() / 200.0;
-                    eprintln!("pos {n_pos:6} nt {nt} {}: {:7.1} us  {:5.0} GB/s", if gq_min == 0 { "gqa" } else { "g1 " }, s * 1e6, (2 * n * 2) as f64 / s / 1e9);
+                    eprintln!("{nh}x{hd}/{nkv} pos {n_pos:6} nt {nt} {}: {:7.1} us  {:5.0} GB/s", if gq_min == 0 { "gqa" } else { "g1 " }, s * 1e6, (2 * n * 2) as f64 / s / 1e9);
                 }
             }
-        }
+        } }
     }
 }
 
