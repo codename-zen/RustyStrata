@@ -1,6 +1,6 @@
 # Bundle: the model and its monitor
 
-Scripts for Windows that set up, start, watch, check and stop Qwen4-35B-A3B.
+Scripts for Windows that set up, start, watch, check and stop Qwen4-35B-A3B or Muse Glimmer 1.5 30B.
 They work with PowerShell 5.1, which is part of Windows.
 
 ## Use it
@@ -22,6 +22,7 @@ bundle\stop.ps1
 ```
 
 On a PC with 16 GB of RAM, use `-Profile 8gb-ram16` with both `setup.ps1` and `start.ps1`.
+Muse Glimmer needs a card with 16 GB: use `-Profile glimmer-16gb` with both.
 
 `setup.ps1` shows the sizes and asks before it downloads anything.
 A stopped download continues where it was, and each file is checked with SHA-256.
@@ -32,9 +33,11 @@ Files you already have are used if their names match.
 | Model for `8gb` and `16gb`, GSQ-RCO IQ3_S | 16.6 GB | [ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) |
 | Model for `8gb-ram16`, UD-IQ2_XXS | 11.9 GB | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) |
 | Image input (`mmproj`) | 0.9 GB | the first repo |
+| Muse Glimmer for `glimmer-16gb`, GSQ-RCO IQ3_XXS | 12.6 GB | [ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) |
+| Its image input (`mmproj`) | 2.1 GB | the same repo |
 | Word table (`--ple`) | 11.5 GB | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), `UD-IQ4_XS`, second file |
 
-`setup.ps1` gets only the model of the profile you name, so `8gb-ram16` downloads 24.3 GB and the others 29.0 GB.
+`setup.ps1` gets only the model of the profile you name, so `8gb-ram16` downloads 24.3 GB, `glimmer-16gb` 14.7 GB and the others 29.0 GB.
 The word table stays on the SSD and needs no GPU memory.
 The first repo also has one, but its smallest is 21.8 GB.
 
@@ -47,10 +50,11 @@ The first repo also has one, but its smallest is 21.8 GB.
 | `start.ps1 -Profile 8gb` | 32 GB | 5 GB | 64K |
 | `start.ps1 -Profile 8gb -GpuFreeGB 6` | 32 GB | 6 GB | 64K, faster |
 | `start.ps1 -Profile 16gb` | 32 GB | 12 GB | 256K |
+| `start.ps1 -Profile glimmer-16gb` | 32 GB, less was not tested | 12 GB | 128K, Muse Glimmer |
 
 `start.ps1` stops with a message when less GPU memory is free. `-Force` starts anyway.
 It only warns when too little RAM is free: the server still works then, but slower.
-`-GpuFreeGB` gives the difference to the experts on the card, so it works with any profile.
+`-GpuFreeGB` gives the difference to the experts on the card, so it works with every Qwen4 profile. `glimmer-16gb` has its whole model on the card.
 
 Each profile is two files in `profiles/`: a [preset](../docs/USAGE.md#presets) with the flags, and a `.env` file for
 the settings that have no flag.

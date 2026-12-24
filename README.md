@@ -152,8 +152,8 @@ Every command and flag is in [USAGE.md](docs/USAGE.md).
 
 ### Ready-made setup for Windows
 
-The [bundle](bundle/README.md) sets up Qwen4-35B-A3B, starts it with the monitor, and checks that it works.
-It has one profile for 8 GB cards and one for 16 GB cards.
+The [bundle](bundle/README.md) sets up Qwen4-35B-A3B or Muse Glimmer 1.5 30B, starts it with the monitor, and checks that it works.
+It has profiles for 8 GB and 16 GB cards.
 
 ```powershell
 bundle\setup.ps1

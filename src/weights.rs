@@ -559,6 +559,15 @@ pub fn trim_working_set() {
     }
 }
 
+static TRIM_AFTER_PRELOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `trim_working_set` for a model that is wholly on the card, and again when a `preload` that still runs ends: its reads
+/// bring pages back.
+pub fn trim_model_on_card() {
+    TRIM_AFTER_PRELOAD.store(true, std::sync::atomic::Ordering::Relaxed);
+    trim_working_set();
+}
+
 /// Starts reading mapped bytes p..p + n into the page cache without waiting (MADV_WILLNEED).
 pub fn will_need(p: usize, n: usize) {
     // Windows has no madvise: PrefetchVirtualMemory (Windows 8+) queues the reads of the whole range at once. Without
@@ -988,6 +997,7 @@ pub fn preload(b: &[u8], read: bool) {
                 if a >= n { break; }
                 will_need(p + a, (2 << 20).min(n - a));
             }); });
+            if TRIM_AFTER_PRELOAD.load(std::sync::atomic::Ordering::Relaxed) { trim_working_set(); }
         });
     }
 }
