@@ -864,8 +864,10 @@ pub trait Backend: Send {
     /// existing STRATA_QSA_GATHER policy and default.
     fn qsa_gather_min(&self, _idx_top_k: usize) -> Option<usize> {
         self.has_qsa_gather().then(|| std::env::var("STRATA_QSA_GATHER").ok()
-            .and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(8 * 1024)).filter(|&n| n > 0)
+            .and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(self.qsa_gather_from())).filter(|&n| n > 0)
     }
+    /// The position from which `qsa_gather_min` gathers without `STRATA_QSA_GATHER`.
+    fn qsa_gather_from(&self) -> usize { 8 * 1024 }
     /// QSA indexer keys (see `Model::qsa`): pool the blocks of 4 positions that the `t` raw keys (rows of 128) at
     /// positions step[0] .. complete into `pool` (rows of 128 per block: mean, rms norm with `w`, NEOX rope at the
     /// block's first position). `ring`: 4 rows of 128, the raw keys of the incomplete block (row = position % 4).

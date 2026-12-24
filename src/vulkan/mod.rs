@@ -2330,6 +2330,8 @@ impl Backend for Vk {
         self.run("attn_gather_cm", &[], [t, nkv, 1], &[&q, &kc, &vc, &qg, &out, &step, &sel, &(nh as u32), &(nkv as u32), &scale, &(sst as u32)])
     }
     fn has_qsa_gather(&self) -> bool { self.has_attn_cm() }
+    /// Faster than the masked kernel in the first chunk that selects already.
+    fn qsa_gather_from(&self) -> usize { 1 }
     fn moe_combine_seq(&self, x: u64, ye: u64, wts: u64, inv: u64, k: usize, sh: u64, sg: u64, n: usize, t: usize) -> anyhow::Result<()> {
         self.run("moe_combine_seq", &[], [(t * n).div_ceil(256), 1, 1], &[&x, &ye, &wts, &inv, &sh, &sg, &(k as u32), &(n as u32), &(t as u32)])
     }
