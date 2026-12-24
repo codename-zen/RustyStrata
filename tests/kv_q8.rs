@@ -275,6 +275,76 @@ fn q8_multi_slot_matches_single() {
     }
 }
 
+/// The values an f16 or q8 cache holds.
+fn cached(g: &dyn Backend, b: &rustystrata::backend::Buf, hd: usize, q8: bool) -> Vec<f32> {
+    let c = down::<u16>(g, b);
+    if !q8 { return c.iter().map(|&x| half::f16::from_bits(x).to_f32()).collect(); }
+    c.chunks(hd / 2 + hd / 32).flat_map(|r| (0..hd).map(|d| (r[d / 2] >> (8 * (d % 2))) as i8 as f32 * half::f16::from_bits(r[hd / 2 + d / 32]).to_f32()).collect::<Vec<_>>()).collect()
+}
+
+/// Softmax attention of one query over the given cache rows.
+fn attend(q: &[f32], k: &[f32], v: &[f32], rows: impl Iterator<Item = usize> + Clone, scale: f32) -> Vec<f32> {
+    let hd = q.len();
+    let s: Vec<f32> = rows.clone().map(|r| k[r * hd..][..hd].iter().zip(q).map(|(a, b)| a * b).sum::<f32>() * scale).collect();
+    let top = s.iter().cloned().fold(f32::MIN, f32::max);
+    let e: Vec<f32> = s.iter().map(|x| (x - top).exp()).collect();
+    let l: f32 = e.iter().sum();
+    let mut o = vec![0f32; hd];
+    for (r, w) in rows.zip(&e) { for (o, v) in o.iter_mut().zip(&v[r * hd..]) { *o += w * v / l; } }
+    o
+}
+
+/// Vulkan's prompt attention over selected cells (`attn_gather_cm`) against a CPU softmax over the same cells, f16 and q8:
+/// lists shorter and longer than its tiles, lists of a real QSA prompt's length, and rows without a list.
+#[test]
+fn gathered_cells_match_cpu() {
+    let _gpu = common::gpu_lock();
+    let (n, nt, hd) = (5000usize, 24usize, 256usize);
+    let sst = 1 + 2048 + 4;
+    for q8 in [false, true] {
+        set_kv_mode(q8.then_some("q8"));
+        let g = match rustystrata::vulkan::Vk::new(0) {
+            Ok(v) => Box::new(v) as Box<dyn Backend>,
+            Err(e) if format!("{e}") == "Vulkan init" => { eprintln!("SKIP: vulkan: {e:#}"); return }
+            Err(e) => panic!("{e:#}"),
+        };
+        if !g.has_qsa_gather() { eprintln!("SKIP: no gather kernel on this device"); break; }
+        for (nh, nkv) in [(16usize, 2usize), (16, 1), (4, 2)] {
+            let len = n * nkv * hd;
+            let (k, v) = (xs(len), xs(len + 5)[5..].to_vec());
+            let q: Vec<f32> = xs(nt * nh * hd + 3)[3..].iter().map(|v| 4.0 * v).collect();
+            let gate: Vec<f32> = xs(nt * nh * 2 * hd + 7)[7..].to_vec();
+            let words = n * nkv * g.kv_words(hd, hd);
+            let (kc, vc) = (g.zeros::<u16>(words).unwrap(), g.zeros::<u16>(words).unwrap());
+            g.kv_store(up(&*g, &k).addr(), up(&*g, &v).addr(), kc.addr(), vc.addr(), nkv * hd, n, up(&*g, &[0i32]).addr(), hd).unwrap();
+            let (kf, vf) = (cached(&*g, &kc, hd, q8), cached(&*g, &vc, hd, q8));
+            let first = n - nt;
+            let mut sel = vec![0i32; nt * sst];
+            for t in 0..nt {
+                let count = [1usize, 7, 16, 63, 64, 65, 700, 2051][t % 8];
+                if t % 12 == 11 { sel[t * sst] = -1; continue; }
+                sel[t * sst] = count as i32;
+                for i in 0..count { sel[t * sst + 1 + i] = ((i + 1) * (first + t) / count) as i32; }
+            }
+            let out = g.zeros::<f32>(nt * nh * hd).unwrap();
+            let scale = 1.0 / (hd as f32).sqrt();
+            g.attn_prefill_gather(up(&*g, &q).addr(), kc.addr(), vc.addr(), up(&*g, &gate).addr(), out.addr(), up(&*g, &[first as i32]).addr(), nt, nh, nkv, hd, scale,
+                                  up(&*g, &sel).addr(), sst).unwrap();
+            let got = down::<f32>(&*g, &out);
+            for r in 0..nt * nh {
+                let (t, kv) = (r / nh, r % nh / (nh / nkv));
+                let list = &sel[t * sst..][..sst];
+                let cells: Vec<usize> = if list[0] < 0 { (0..=first + t).collect() } else { list[1..=list[0] as usize].iter().map(|&c| c as usize).collect() };
+                let mut want = attend(&q[r * hd..][..hd], &kf, &vf, cells.iter().map(|c| c * nkv + kv), scale);
+                for (d, w) in want.iter_mut().enumerate() { *w /= 1.0 + (-gate[(2 * r + 1) * hd + d]).exp(); }
+                let e = rel_l2(&got[r * hd..][..hd], &want);
+                assert!(e <= 2e-3, "q8 {q8}, {nh} heads on {nkv}, token {t} head {}, {} cells: rel err {e}", r % nh, cells.len());
+            }
+        }
+    }
+    set_kv_mode(None);
+}
+
 /// Vulkan's attention for 16 query heads of 128 dims a K/V head (`attn_decode_cm`, `attn_prefill_cm`), against a CPU softmax over the values in
 /// the cache, f16 and q8: contexts shorter than its splits and longer, a window, and several tokens at once.
 #[test]
@@ -295,12 +365,7 @@ fn many_heads_on_one_kv_head_match_cpu() {
             let words = n * nkv * g.kv_words(hd, hd);
             let (kc, vc) = (g.zeros::<u16>(words).unwrap(), g.zeros::<u16>(words).unwrap());
             g.kv_store(up(&*g, &k).addr(), up(&*g, &v).addr(), kc.addr(), vc.addr(), nkv * hd, n, up(&*g, &[0i32]).addr(), hd).unwrap();
-            let read = |b| -> Vec<f32> {
-                let c = down::<u16>(&*g, b);
-                if !q8 { return c.iter().map(|&x| half::f16::from_bits(x).to_f32()).collect(); }
-                c.chunks(hd / 2 + hd / 32).flat_map(|r| (0..hd).map(|d| (r[d / 2] >> (8 * (d % 2))) as i8 as f32 * half::f16::from_bits(r[hd / 2 + d / 32]).to_f32()).collect::<Vec<_>>()).collect()
-            };
-            let (kf, vf) = (read(&kc), read(&vc));
+            let (kf, vf) = (cached(&*g, &kc, hd, q8), cached(&*g, &vc, hd, q8));
             let steps: Vec<i32> = (0..nt).flat_map(|i| [(n - nt + i) as i32, 0]).collect();
             let (out, part) = (g.zeros::<f32>(nt * nh * hd).unwrap(), g.zeros::<f32>(nt * nh * ATT_SPLITS * (hd + 2)).unwrap());
             let scale = 1.0 / (hd as f32).sqrt();
@@ -310,14 +375,7 @@ fn many_heads_on_one_kv_head_match_cpu() {
             let want: Vec<f32> = (0..nt * nh).flat_map(|r| {
                 let (end, kv) = (n - nt + r / nh + 1, r % nh / (nh / nkv));
                 let from = if win > 0 { end.saturating_sub(win) } else { 0 };
-                let row = |c: &[f32], p: usize| c[(p * nkv + kv) * hd..][..hd].to_vec();
-                let s: Vec<f32> = (from..end).map(|p| row(&kf, p).iter().zip(&q[r * hd..]).map(|(a, b)| a * b).sum::<f32>() * scale).collect();
-                let top = s.iter().cloned().fold(f32::MIN, f32::max);
-                let e: Vec<f32> = s.iter().map(|x| (x - top).exp()).collect();
-                let l: f32 = e.iter().sum();
-                let mut o = vec![0f32; hd];
-                for (p, w) in (from..end).zip(&e) { for (o, v) in o.iter_mut().zip(row(&vf, p)) { *o += w * v / l; } }
-                o
+                attend(&q[r * hd..][..hd], &kf, &vf, (from..end).map(|p| p * nkv + kv), scale)
             }).collect();
             for (name, b) in [("decode", &out), ("prefill", &pre)] {
                 let e = rel_l2(&down::<f32>(&*g, b), &want);

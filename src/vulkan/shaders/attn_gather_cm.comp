@@ -1,0 +1,87 @@
+#version 460
+// Prompt attention over the cells QSA selected, for heads of 256 dims: the cost of a query stays the same however long the
+// prompt is, where attn_prefill_256 walks every earlier position under a mask. The place of attn_prefill_gather in
+// kernels.cu, on 16 x 16 x 16 cooperative matrices with the element layout of attn_cm.glsl. Workgroup (t, g): query t and
+// the up to 16 heads of K/V head g. Row t of sel holds a count and that many cells (qsa_select), or -1 for all positions
+// up to the query's own. Of each TK cells a subgroup scores 16 on whole K rows, then sums 64 dims of V over all of them.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+#include "common.glsl"
+#define HD 256
+#include "attn_cm.glsl"
+layout(push_constant) uniform P { F32 q; U16 kc; U16 vc; F32 qg; F32 o; I32 step; I32 sel; uint nh; uint nkv; float scale; uint sst; } p;
+const uint TK = 64, NW = 4, PQ = HD / 8 + 1, PP = 20;
+shared uvec4 vs[TK * PQ];       // the tile's V rows
+shared float16_t ps[TK * PP];   // its weights, a row a cell
+shared float mx[2 * NW][16];    // per 8 cells the largest score of each head; at the end the sums of the weights
+
+void main() {
+    uint tid = gl_LocalInvocationID.x, lane = LANE, l16 = lane & 15, half_ = lane >> 4, up = half_ * 8, w = WARP;
+    uint t = gl_WorkGroupID.x, g = gl_WorkGroupID.y, nq = p.nh / p.nkv, h = g * nq + l16, so = t * p.sst, qo = (t * p.nh + h) * HD;
+    bool dense = p.sel.v[so] < 0, used = l16 < nq;
+    uint n = dense ? uint(p.step.v[0]) + t + 1 : uint(p.sel.v[so]);
+#define CELL(i) (dense ? (i) : uint(p.sel.v[so + 1 + (i)]))
+    float ninf = uintBitsToFloat(0xff800000u), m = ninf, l = 0.0;
+    MB qb[HD / 16];
+    ACC acc[HD / 16 / NW];
+    [[unroll]] for (uint d = 0; d < HD / 16; d++)
+        [[unroll]] for (uint i = 0; i < 8; i++) qb[d][i] = used ? float16_t(p.q.v[qo + 16 * d + up + i] * p.scale) : 0.0hf;
+    [[unroll]] for (uint j = 0; j < HD / 16 / NW; j++) acc[j] = ACC(0.0);
+    for (uint c0 = 0; c0 < n; c0 += TK) {
+        uint row = CELL(min(c0 + 16 * w + l16, n - 1)) * p.nkv + g;
+        MA ka[HD / 16];
+        [[unroll]] for (uint d = 0; d < HD / 16; d++) {
+            uvec4 k = ld8(p.kc, KV_MODE, row, 2 * d + half_);
+            [[unroll]] for (uint i = 0; i < 8; i++) ka[d][i] = unpackFloat2x16(k[i / 2])[i & 1];
+        }
+        uint vr = tid / 2, vrow = CELL(min(c0 + vr, n - 1)) * p.nkv + g;
+        [[unroll]] for (uint c = 0; c < HD / 16; c++) vs[vr * PQ + (tid & 1) * (HD / 16) + c] = ld8(p.vc, VKV_MODE, vrow, (tid & 1) * (HD / 16) + c);
+        ACC s = ACC(0.0);
+        [[unroll]] for (uint d = 0; d < HD / 16; d++) s = coopMatMulAdd(ka[d], qb[d], s);
+        float sc[8], mn = ninf;
+        [[unroll]] for (uint i = 0; i < 8; i++) {
+            sc[i] = c0 + 16 * w + up + i < n ? s[i] : ninf;
+            mn = max(mn, sc[i]);
+        }
+        mx[2 * w + half_][l16] = mn;
+        barrier();
+        mn = m;
+        [[unroll]] for (uint i = 0; i < 2 * NW; i++) mn = max(mn, mx[i][l16]);
+        float f = expf_(m - mn), add = 0.0;
+        m = mn;
+        [[unroll]] for (uint i = 0; i < 8; i++) {
+            float e = expf_(sc[i] - mn);
+            add += e;
+            ps[(16 * w + up + i) * PP + l16] = float16_t(e);
+        }
+        l = l * f + add;
+        [[unroll]] for (uint j = 0; j < HD / 16 / NW; j++)
+            [[unroll]] for (uint i = 0; i < 8; i++) acc[j][i] *= f;
+        barrier();
+        [[unroll]] for (uint b = 0; b < TK / 16; b++) {
+            MB pb;
+            coopMatLoad(pb, ps, 16 * b * PP, PP, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint j = 0; j < HD / 16 / NW; j++) {
+                MA va;
+                coopMatLoad(va, vs, 16 * b * PQ + 2 * (w * (HD / 16 / NW) + j), PQ, gl_CooperativeMatrixLayoutColumnMajor);
+                acc[j] = coopMatMulAdd(va, pb, acc[j]);
+            }
+        }
+        barrier();
+    }
+    mx[2 * w + half_][l16] = l;
+    barrier();
+    if (!used) return;
+    l = 0.0;
+    [[unroll]] for (uint i = 0; i < 2 * NW; i++) l += mx[i][l16];
+    float inv = fdiv(1.0, l);
+    [[unroll]] for (uint j = 0; j < HD / 16 / NW; j++)
+        [[unroll]] for (uint i = 0; i < 8; i++) {
+            uint c = 16 * (w * (HD / 16 / NW) + j) + up + i;
+            float gate = uint64_t(p.qg) != 0 ? sigmoid(p.qg.v[2 * qo + HD + c]) : 1.0;
+            p.o.v[qo + c] = acc[j][i] * inv * gate;
+        }
+}

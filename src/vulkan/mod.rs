@@ -24,6 +24,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("argmax_rows", include_bytes!("spv/argmax_rows.spv")),
     ("attn_decode", include_bytes!("spv/attn_decode.spv")),
     ("attn_decode_cm", include_bytes!("spv/attn_decode_cm.spv")),
+    ("attn_gather_cm", include_bytes!("spv/attn_gather_cm.spv")),
     ("attn_decode_llama", include_bytes!("spv/attn_decode_llama.spv")),
     ("attn_merge", include_bytes!("spv/attn_merge.spv")),
     ("attn_prefill_64", include_bytes!("spv/attn_prefill_64.spv")),
@@ -1197,8 +1198,10 @@ impl Vk {
             found
         })
     }
-    /// Whether the kernels of attn_cm.glsl take heads of `hd` dims: they read f16 and q8 caches.
-    fn attn_cm(&self, hd: usize) -> bool { hd == 128 && self.0.kv_k_mode <= 1 && self.0.kv_v_mode <= 1 && self.coop_layout() == 2 }
+    /// Whether the kernels of attn_cm.glsl run here: they read f16 and q8 caches.
+    fn has_attn_cm(&self) -> bool { self.0.kv_k_mode <= 1 && self.0.kv_v_mode <= 1 && self.coop_layout() == 2 }
+    /// Whether `attn_decode_cm` and `attn_prefill_cm` take heads of `hd` dims.
+    fn attn_cm(&self, hd: usize) -> bool { hd == 128 && self.has_attn_cm() }
     /// Record kernel `name` over `groups` workgroups with push constants `args`.
     fn run(&self, name: &'static str, spec: &[u32], groups: [usize; 3], args: &[&dyn Arg]) -> anyhow::Result<()> {
         let mut pc = Vec::with_capacity(128);
@@ -2322,6 +2325,11 @@ impl Backend for Vk {
         }
         Ok(())
     }
+    fn attn_prefill_gather(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, sel: u64, sst: usize) -> anyhow::Result<()> {
+        ensure!(self.has_qsa_gather() && crate::cuda::attn_prefill_gather_fits(nh, nkv, hd), "attn_prefill_gather: {nh} heads of {hd} on {nkv} K/V heads unsupported on this device");
+        self.run("attn_gather_cm", &[], [t, nkv, 1], &[&q, &kc, &vc, &qg, &out, &step, &sel, &(nh as u32), &(nkv as u32), &scale, &(sst as u32)])
+    }
+    fn has_qsa_gather(&self) -> bool { self.has_attn_cm() }
     fn moe_combine_seq(&self, x: u64, ye: u64, wts: u64, inv: u64, k: usize, sh: u64, sg: u64, n: usize, t: usize) -> anyhow::Result<()> {
         self.run("moe_combine_seq", &[], [(t * n).div_ceil(256), 1, 1], &[&x, &ye, &wts, &inv, &sh, &sg, &(k as u32), &(n as u32), &(t as u32)])
     }
