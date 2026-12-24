@@ -175,6 +175,28 @@ Why these settings:
 - `kv_host = "all"` still pays off. With the KV cache on the card and 630 MB of experts, the GPU peak was the same (4833 MB).
   The KV cache then needs 0.7 GB less RAM, but 0.6 GB more experts must stay in RAM, and writing was about 5% slower.
 
+### Muse Glimmer (`glimmer-16gb`)
+
+Measured on 24 December 2026 on the same PC.
+
+| | `glimmer-16gb` |
+|---|---|
+| Writing a story or code (tokens/s) | 43 to 47 |
+| Writing an edited file (tokens/s) | 130 to 143 |
+| First token, short prompt | 0.25 s |
+| First token, new 38K prompt | 33 s |
+| First token, new 115K prompt | 114 s |
+| First token, next turn of the 115K chat | 0.80 s |
+| Writing at 115K (tokens/s) | 42 |
+| Peak GPU memory, text | 10.6 GB |
+| **Peak GPU memory**, largest image | **11528 MB** |
+| RAM of the server | 0.1 to 0.4 GB, for a few seconds 12 GB of file pages while it loads |
+
+- The rows up to the 38K prompt ran with 48K tokens of context.
+- `start.ps1` asks for 12 GB of free GPU memory. `-Force` starts with less, but images may then be encoded on the CPU, which takes
+  about 30 s each.
+- Compared with llama.cpp and in more detail: [MODELS.md](../docs/MODELS.md#muse-glimmer-15-30b).
+
 ### Not tested
 
 - **NVIDIA cards and CUDA.** `--gpu` takes CUDA when it loads, else Vulkan. CUDA needs memory of its own that is not in

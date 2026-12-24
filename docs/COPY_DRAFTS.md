@@ -107,6 +107,20 @@ For 306 tokens of a document, with the experts fixed:
 
 So copies differ from single steps exactly as much as the drafts of `--mtp` do.
 
+### Muse Glimmer, a dense model
+
+Measured with the settings of the `glimmer-16gb` profile, three runs each, in turns.
+
+| Tokens/s | Without | With copies |
+|---|---|---|
+| Story | 44.0 to 46.0 | 44.4 to 45.3 |
+| Code | 43.7 to 46.0 | 43.2 to 49.7 |
+| Edited file | 42.8 to 44.2 | 131 to 148 |
+
+It copies 3, 8 or 15 tokens at once.
+On this card the model checks 5 to 16 tokens in nearly the same time, about 2.5 single steps, so long copies pay soon.
+The copies need no GPU memory.
+
 ## What did not help
 
 - One fixed setting for all tasks. Copies all the time made file edits and quotes 40% to 50% faster, but six tool calls and the long chat 20% to 30% slower. Over seven tasks that was a loss of 5%.

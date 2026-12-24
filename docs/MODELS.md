@@ -222,18 +222,47 @@ On Windows with a 16 GB card, the `glimmer-16gb` profile of the [bundle](../bund
 RustyStrata measured everything in this section on an RX 9070 XT 16 GB with Vulkan on Windows 11.
 CUDA and HIP compile but were not run with this model since it moved to the main engine.
 
-- **Memory.** The IQ3_XXS file needs about 9.9 GB on the card, plus 0.5 GB for each 64K tokens of context with `--kv q8`.
-  The sliding layers keep only their window. The word table stays in the file and in RAM.
-- **Reasoning.** `reasoning_effort` takes `low`, `medium`, `high` and `xhigh`. The model always reasons a little.
+- **Memory.** The IQ3_XXS file needs 10.0 GB on the card with 32K tokens of context and 10.6 GB with 128K, both with `--kv q8`.
+  The sliding layers keep only their window. The word table stays in the file, and the server itself needs 0.1 to 0.4 GB of RAM.
+- **Reasoning.** `reasoning_effort` takes `low`, `medium`, `high` and `xhigh`. The default is `xhigh`, as in the model's template. The model always reasons a little.
 - **Tools.** Several calls in one reply, streamed on the OpenAI and the Anthropic API.
-- **Images.** With `--mmproj`. The encoder runs on the GPU for the time of the image and gives the memory back.
+- **Images.** With `--mmproj`. The encoder's weights are on the card only while it runs, which adds up to 0.9 GB for that time.
+  When the card is too full for that, the image is encoded on the CPU, which takes about 30 s instead of 2 s.
 - **Drafts.** The model has no MTP head, so `--mtp` does nothing.
   `--copy-drafts` needs no GPU memory and makes edits and quotes faster, see [COPY_DRAFTS.md](COPY_DRAFTS.md).
-  `--draft-model dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` adds the DFlash2 drafter, which needs about DFLASH_GB GB more.
+  `--draft-model dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` adds the DFlash2 drafter, which needs about 1.8 GB more.
   Both run only while the measured time says that they pay.
   The two do not work together.
 
-MEASURED
+### Measured
+
+Against the llama.cpp build b13665 with the same file, `-fa on` and q8 KV, in turns on the same PC.
+Both sampled at temperature 1.0 with the same prompts.
+RustyStrata ran with the settings of the `glimmer-16gb` profile, but 48K tokens of context.
+
+| | RustyStrata before | RustyStrata now | llama.cpp |
+|---|---|---|---|
+| Writing a story or code (tokens/s) | 15 | 43 to 47 | 41 to 44 |
+| Writing an edited file (tokens/s) | 11 | 130 to 143 | 40 to 43 |
+| First token, short prompt | no streaming | 0.25 s | 0.25 s |
+| First token, new 38K prompt | stopped after 15 min | 32.8 to 33.0 s | 34.7 to 36.0 s |
+| Writing after that prompt (tokens/s) | not measured | 45 to 48 | 39 to 44 |
+| First token, next turn of that chat | not measured | 0.40 to 0.43 s | 0.33 to 0.42 s |
+| First token with an image | 8 to 20 s for the whole reply | 2.1 to 3.6 s | 1.0 to 2.4 s |
+| Peak GPU memory, text | 9.5 GB | 10.2 GB | 10.0 GB |
+| RAM of the server | 9.7 GB | 0.1 to 0.4 GB | 3.0 GB, 5.3 GB with images |
+| Tool tasks | 8 of 8 | 8 of 8 | 7 of 8 |
+| Maths questions | not measured | 6 of 6 | 6 of 6 |
+| Code tasks | not measured | 5 of 6 | 6 of 6 |
+| Images | 3 of 3 | 3 of 3 | 3 of 3 |
+
+- llama.cpp keeps its image projector on the card. That makes its images faster, but with 48K of context and the other programs
+  of the test PC the card was then full, and it wrote only 37 to 38 tokens/s. The table has its speed without the projector.
+- The question sets are one run each. Sampling alone can change a result by one: the missed code task passed with all four other seeds tried.
+- A prompt of 115K tokens reads at 1019 tokens/s and the reply then runs at 42 tokens/s. Both facts hidden in it were found.
+- With the DFlash2 drafter code ran at 47 to 84 tokens/s, an edited file at 82 to 171, and a story at 42 to 45.
+- Against llama.cpp over 3900 tokens: KL divergence 0.011, and the same first choice at 96.4% of the positions.
+
 ## NemoChonk Nano 95B-A7B (IQ2_M 35 GB, Q4_K_M 59 GB, MXFP4 60 GB)
 
 A Mistral hybrid model: recurrent layers and attention layers over three residual streams, a latent MoE with 512
