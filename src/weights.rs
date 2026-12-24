@@ -566,6 +566,27 @@ pub fn trim_model_on_card() {
     if cfg!(windows) { std::thread::spawn(|| { std::thread::sleep(std::time::Duration::from_secs(5)); trim_working_set() }); }
 }
 
+/// Takes address ranges of mapped files that the GPU holds copies of out of the working set, in the background: Windows
+/// would go on counting them as memory in use. They stay in the file cache, which gives way to other programs, and come back
+/// on use without a read while they are there. For between replies, since a page that comes back costs a soft fault. Skipped
+/// during a preload, which holds the address space lock this needs, and during an earlier release.
+pub fn leave_working_set(ranges: Vec<(usize, usize)>) {
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        unsafe extern "system" { fn VirtualUnlock(p: usize, n: usize) -> i32; }
+        static RUNNING: AtomicBool = AtomicBool::new(false);
+        if ranges.is_empty() || PRELOADING.load(Relaxed) != 0 || RUNNING.swap(true, Relaxed) { return; }
+        std::thread::spawn(move || {
+            // Pages that are not locked leave the working set; the call then reports ERROR_NOT_LOCKED.
+            for (p, n) in ranges { unsafe { VirtualUnlock(p, n) }; }
+            RUNNING.store(false, Relaxed);
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = ranges;
+}
+
 /// Starts reading mapped bytes p..p + n into the page cache without waiting (MADV_WILLNEED).
 pub fn will_need(p: usize, n: usize) {
     // Windows has no madvise: PrefetchVirtualMemory (Windows 8+) queues the reads of the whole range at once. Without
@@ -1002,6 +1023,39 @@ pub fn preload(b: &[u8], read: bool) {
 #[cfg(test)]
 mod preload_tests {
     use super::*;
+
+    /// Released pages leave the working set, those beside them stay, and the bytes read the same afterwards.
+    #[cfg(windows)]
+    #[test]
+    fn released_file_pages_leave_the_working_set() {
+        #[repr(C)]
+        struct Page { va: usize, flags: usize }
+        #[link(name = "psapi")]
+        unsafe extern "system" { fn QueryWorkingSetEx(p: isize, pages: *mut Page, bytes: u32) -> i32; }
+        const N: usize = 256;
+        let path = std::env::temp_dir().join(format!("strata_ws_{}.bin", std::process::id()));
+        std::fs::write(&path, (0..N * 4096).map(|i| (i / 4096) as u8).collect::<Vec<_>>()).unwrap();
+        let map = unsafe { memmap2::Mmap::map(&std::fs::File::open(&path).unwrap()).unwrap() };
+        let sum = || map.iter().map(|&b| b as u64).sum::<u64>();
+        let resident = |r: std::ops::Range<usize>| {
+            let mut v: Vec<Page> = r.map(|i| Page { va: map.as_ptr() as usize + i * 4096, flags: 0 }).collect();
+            assert_ne!(unsafe { QueryWorkingSetEx(-1, v.as_mut_ptr(), (v.len() * size_of::<Page>()) as u32) }, 0);
+            v.iter().filter(|p| p.flags & 1 != 0).count()
+        };
+        let want = sum();
+        assert_eq!(resident(0..N), N);
+        // Another test's preload makes a release do nothing, so ask until it ran.
+        for _ in 0..100 {
+            leave_working_set(vec![(map.as_ptr() as usize, N / 2 * 4096)]);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if resident(0..N / 2) == 0 { break; }
+        }
+        assert_eq!(resident(0..N / 2), 0);
+        assert!(resident(N / 2..N) > 0, "only the range given is released");
+        assert_eq!(sum(), want);
+        drop(map);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn preload_threads_clamps_default_and_override() {

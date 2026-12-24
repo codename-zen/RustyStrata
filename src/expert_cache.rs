@@ -657,6 +657,27 @@ impl ExpertCache {
     pub fn slot_bytes_total(&self) -> usize { self.pools.iter().map(|p| p.buf.len()).sum() }
     pub fn total_experts(&self) -> usize { self.layers.iter().flatten().count() * self.n_expert }
 
+    /// Address ranges of the model file that hold experts the card has a copy of, neighbours joined.
+    pub fn file_ranges_on_card(&self, m: &Model) -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        if self.mapped { return out; }
+        for (il, l) in self.layers.iter().enumerate().filter_map(|(il, l)| Some((il, l.as_ref()?))) {
+            for name in MATS {
+                let Ok(w) = m.w.layer(il, name) else { continue };
+                for e in (0..self.n_expert).filter(|&e| l.table[e] >= 0) {
+                    let d = w.expert(e, self.n_expert).data;
+                    if !m.w.g.is_mapped(d) { continue; }
+                    let (p, n) = (d.as_ptr() as usize, d.len());
+                    match out.last_mut() {
+                        Some(r) if r.0 + r.1 == p => r.1 += n,
+                        _ => out.push((p, n)),
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Every expert of every layer of this cache is in VRAM: no routing can miss, so the CPU worker, the mailbox and
     /// `adapt` can all be skipped (the fast path of V100 port issue 34 R2).
     pub fn fully_resident(&self) -> bool { self.total_experts() > 0 && self.resident_count() == self.total_experts() }

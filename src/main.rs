@@ -5564,6 +5564,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
     if let Runner::Gpu(g) = r {
         let keep = reply_keep_len(&fed, out.len(), fed_eos, |s| Ok(tok.decode(s)?.ends_with(char::is_whitespace)))?;
         g.keep_reply(&fed, row, fed.len() - keep)?;
+        g.release_file_copies();
     }
     Ok((out, stopped))
     })();

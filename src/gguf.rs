@@ -419,6 +419,11 @@ impl Gguf {
         self.files.iter().filter_map(|(m, _)| match &m.0 { Bytes::Anon(a) => Some((a.as_ptr() as usize, a.len())), _ => None }).collect()
     }
 
+    /// Whether `b` lies in a file this holds mapped, not in private memory (`arena`, or tensors built at the load).
+    pub fn is_mapped(&self, b: &[u8]) -> bool {
+        self.files.iter().any(|(m, _)| matches!(&m.0, Bytes::File(f) if f.as_ptr_range().contains(&b.as_ptr()) && b.as_ptr_range().end <= f.as_ptr_range().end))
+    }
+
     /// `general.architecture` of a model, from its first shard and without starting to read the file into the page
     /// cache: for a caller that only chooses which server gets the model.
     pub fn arch(path: &Path) -> Option<String> {
@@ -1529,6 +1534,9 @@ mod tests {
         assert!(!g.files[0].0.2, "opt-in PLE preload must still not count toward mapped RAM");
         assert_eq!((t1, r1, s1), (t0, r0, s0), "opt-in PLE preload must not call weights::preload");
         assert!(g.anon_spans().is_empty(), "opt-in PLE preload must stay file-backed (evictable page cache)");
+        let held: &[u8] = &g.files[0].0.0;
+        assert!(g.is_mapped(held) && g.is_mapped(&held[held.len() - 1..]));
+        assert!(!g.is_mapped(&held.to_vec()), "private memory is not the file");
         assert_eq!(p1 - p0, usize::from(g.ple_preload.is_some()), "spawn counter must match handle presence");
         if let Some(p) = g.ple_preload.as_mut() {
             p.join();

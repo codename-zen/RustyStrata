@@ -3323,6 +3323,13 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
+    /// Between replies: gives the RAM of experts that are on the card back to Windows (`weights::leave_working_set`).
+    pub fn release_file_copies(&self) {
+        if cfg!(windows) {
+            crate::weights::leave_working_set(self.parts().filter_map(|p| Some(p.cache.as_ref()?.file_ranges_on_card(p.m))).flatten().collect());
+        }
+    }
+
     /// After a reply to a `prefill_cached` prompt: make the state after prompt + `fed` (the tokens decode fed) the
     /// saved one, so the next turn, whose history holds the reply, does not prefill it again. The state saved at the
     /// end of the history moves to the host stash (its KV rows stay in place): a next prompt that renders the reply
