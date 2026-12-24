@@ -109,18 +109,39 @@ void main() {
     // subgroups. Each output sums the same products in the same order either way.
     const bool sm = SM != 0;
     uint bm = SM == 2 ? 16 * (w & 3) : sm ? 16 * (w & 1) : (w >> 1) * 32, bn = SM == 2 ? 32 * (w >> 2) : sm ? 16 * (w >> 1) : (w & 1) * 32;
-    // nv: the layout of mma.sync (element i at row g + 8 (i >> 2), column 2 t + (i & 1) + 8 ((i >> 1) & 1)), as on NVIDIA.
+    // A lane holds NR rows by NC columns of a 16 x 16 tile, element i in row IR(i) at LR and column IC(i) at LC: the layout of
+    // mma.sync, as on NVIDIA, and on RDNA 4 half a column.
+#if COOP && COOP_K == 16
+#define NR 8
+#define NC 1
+#define LR(e) g + e
+#define LC(e) t
+#define IR(i) i
+#define IC(i) 0
+    uint g = LANE / 16 * 8, t = LANE & 15;
+#else
+#define NR 2
+#define NC 4
+#define LR(e) g + 8 * (e)
+#define LC(e) 2 * t + ((e) & 1) + 8 * ((e) >> 1)
+#define IR(i) i >> 2
+#define IC(i) i & 3
     uint g = LANE >> 2, t = LANE & 3;
+#endif
 #if COOP
     // Accumulator element i of this invocation is at row ri[i], column ci[i] (the layout is the implementation's).
     IACC ri, ci;
     coopMatLoad(ri, xq, IX, 16, gl_CooperativeMatrixLayoutRowMajor);
     coopMatLoad(ci, xq, IX + 256, 16, gl_CooperativeMatrixLayoutRowMajor);
-    bool nv = ri.length() == 8;
-    [[unroll]] for (uint i = 0; i < ri.length(); i++) nv = nv && ri[i] == g + 8 * (i >> 2) && ci[i] == 2 * t + (i & 1) + 8 * ((i >> 1) & 1);
-    nv = subgroupAll(nv);
+    bool known = ri.length() == 8;
+#if COOP_K == 16
+    [[unroll]] for (uint i = 0; i < ri.length(); i++) known = known && ri[i] == g + i && ci[i] == t;
 #else
-    const bool nv = true;
+    [[unroll]] for (uint i = 0; i < ri.length(); i++) known = known && ri[i] == g + 8 * (i >> 2) && ci[i] == 2 * t + (i & 1) + 8 * ((i >> 1) & 1);
+#endif
+    known = subgroupAll(known);
+#else
+    const bool known = true;
 #endif
     // X: invocation copies 32 int8 (half of the row's 64 per step) of row xr, plus its scales (xh = 0) or sums (xh = 1).
     uint xr = tid >> 1, xh = tid & 1, xo = 0;
@@ -174,18 +195,18 @@ void main() {
             }
 #endif
 #endif
-            // NVIDIA layout: a lane's scales are those of 2 rows per mt and 4 columns per nt, loaded once per h.
-            float da[2][2], sa[2][2], db[2][4], mb[2][4];
-            if (nv) {
+            // A known layout: a lane's scales are those of NR rows per mt and NC columns per nt, loaded once per h.
+            float da[2][NR], sa[2][NR], db[2][NC], mb[2][NC];
+            if (known) {
                 [[unroll]] for (uint mt = 0; mt < 2; mt++) if (!sm || mt == 0)
-                    [[unroll]] for (uint e = 0; e < 2; e++) {
-                        uint r = bm + 16 * mt + g + 8 * e;
+                    [[unroll]] for (uint e = 0; e < NR; e++) {
+                        uint r = bm + 16 * mt + LR(e);
                         da[mt][e] = xd[xb][r][h * KS / 32];
                         if (MIN) sa[mt][e] = KS == 32 ? xsum[xb][r][2 * h] + xsum[xb][r][2 * h + 1] : xsum[xb][r][h];
                     }
                 [[unroll]] for (uint nt = 0; nt < 2; nt++)
-                    [[unroll]] for (uint e = 0; e < 4; e++) {
-                        uint n = bn + 16 * nt + 2 * t + (e & 1) + 8 * (e >> 1);
+                    [[unroll]] for (uint e = 0; e < NC; e++) {
+                        uint n = bn + 16 * nt + LC(e);
                         db[nt][e] = wsc[xb][n][h * KS / 16];
                         if (MIN) mb[nt][e] = wmn[xb][n][h * KS / 16];
                     }
@@ -212,9 +233,9 @@ void main() {
                         [[unroll]] for (uint j = 0; j < KS / 4; j++) c[i] += dotPacked4x8EXT(int(xw[i >> 2][j]), int(ww[i & 3][j]));
                     }
 #endif
-                    if (nv) {
+                    if (known) {
                         [[unroll]] for (uint i = 0; i < 8; i++)
-                            scale_add(acc[mt][nt][i], c[i], da[mt][i >> 2], db[nt][i & 3], sa[mt][i >> 2], mb[nt][i & 3]);
+                            scale_add(acc[mt][nt][i], c[i], da[mt][IR(i)], db[nt][IC(i)], sa[mt][IR(i)], mb[nt][IC(i)]);
                     }
 #if COOP
                     else {
