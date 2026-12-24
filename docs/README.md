@@ -5,7 +5,7 @@ The quick start and the headline numbers are in the [README](../README.md).
 ## Guides
 
 - [INSTALL.md](INSTALL.md): build from source, move from RustingStrata, GPU requirements, update and uninstall.
-- [Bundle](../bundle/README.md): Windows scripts that run Qwen4-35B-A3B with its monitor on 8 GB and 16 GB cards.
+- [Bundle](../bundle/README.md): Windows scripts that run Qwen4-35B-A3B on 8 GB and 16 GB cards, or Muse Glimmer 1.5 30B on 16 GB cards, with the monitor.
 - [USAGE.md](USAGE.md): every command and flag, the chat page, the server API, prompt caching, several GPUs.
 - [MODELS.md](MODELS.md): supported models and GGUF types, and the notes for each model.
 - [HOSTING.md](HOSTING.md): running a server for other people (keys, TLS, systemd, usage log).

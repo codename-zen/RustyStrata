@@ -55,7 +55,18 @@ It runs on CUDA and Vulkan, and does not use ggml.
 
 ## What is different
 
-Changes from the original RustingStrata:
+Changes from the original RustingStrata.
+The speeds were measured on one PC, with an [RX 9070 XT 16 GB](#speed).
+
+**Long prompts are read 2.3x faster on RDNA 4 cards.**
+Qwen4-35B-A3B on Vulkan now reads only the parts of a long prompt that it needs.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/media/long-prompt-dark.svg">
+    <img src="docs/media/long-prompt-light.svg" width="560" alt="Bar chart of the wait before the reply to a 60K-token prompt starts, on an RX 9070 XT 16 GB. Before: 50.9 seconds. Now: 22.4 seconds.">
+  </picture>
+</p>
 
 **Images no longer wipe saved chats.**
 With models that draft tokens ahead (`--mtp` or DFlash), an image in another request made the server read a long chat again from the start.
@@ -68,10 +79,26 @@ Now the chat is kept, and the next reply starts in seconds.
   </picture>
 </p>
 
+**Muse Glimmer 1.5 30B runs in the main engine.**
+It writes stories and code at 43 to 47 tokens per second instead of 15, and edited files at 130 to 143 instead of 11.
+The server needs 0.1 to 0.4 GB of RAM instead of 9.7 GB.
+[More about Muse Glimmer](docs/MODELS.md#muse-glimmer-15-30b)
+
+**Edits and quotes are written faster.**
+[Copy drafts](docs/COPY_DRAFTS.md) guess that text from the chat comes again, and the model checks every guess.
+With Qwen4, file edits and quotes got 26% to 38% faster at temperature 1.0, and new text kept its speed.
+The 16 GB profiles have it on. Elsewhere, add `--mtp 2 --copy-drafts` for Qwen4, or `--copy-drafts` for Muse Glimmer.
+
+**More experts on the card, less RAM in use.**
+With the KV cache in RAM, the card has room for more experts, and Qwen4 [writes 13% to 31% faster](docs/QWEN4_SPEED_AND_MEMORY.md#1-the-kv-cache-in-ram-its-space-given-to-experts).
+On Windows, the server also gives back the RAM of experts that are on the card after each reply.
+Its working set after use fell from 13.2 to 5.1 GB, and the KV cache takes another 2.7 GB of RAM.
+
 **[A monitor](docs/USAGE.md#monitor)** shows a running server in the terminal: speed, graphics card, memory and the latest requests.
 One key unloads the model to free the memory for a game, another loads it again.
 
 **[A ready-made setup](bundle/README.md)** runs Qwen4-35B-A3B on Windows, with profiles for 8 GB and 16 GB cards.
+Muse Glimmer 1.5 30B has a profile for 16 GB cards.
 
 **Its own name, folders and updater.** RustyStrata never installs a build of the original project.
 If you come from RustingStrata, [copy your folders first](docs/INSTALL.md#move-from-rustingstrata).
@@ -93,6 +120,17 @@ Its own version numbers start at 1.0.0.
 | [`bd63e3fe`](https://github.com/codename-zen/RustyStrata/commit/bd63e3fe) | Adds a profile for 8 GB cards in PCs with 16 GB of RAM. |
 | [`6ad07c01`](https://github.com/codename-zen/RustyStrata/commit/6ad07c01) | New name, folders and version. |
 | [`b92a3f42`](https://github.com/codename-zen/RustyStrata/commit/b92a3f42) | `update` and the install scripts only use releases of this project. |
+| [`b18951cf`](https://github.com/codename-zen/RustyStrata/commit/b18951cf), [`fc09c150`](https://github.com/codename-zen/RustyStrata/commit/fc09c150), [`bf70424a`](https://github.com/codename-zen/RustyStrata/commit/bf70424a) | Adds `--copy-drafts` and turns it on in the `16gb` profile. |
+| [`74ab2810`](https://github.com/codename-zen/RustyStrata/commit/74ab2810), [`f9ff42eb`](https://github.com/codename-zen/RustyStrata/commit/f9ff42eb) | Muse Glimmer 1.5 30B runs in the main engine, with streamed replies, reasoning and tool calls. |
+| [`a6bb061e`](https://github.com/codename-zen/RustyStrata/commit/a6bb061e) | Reads images for Muse Glimmer on the graphics card. |
+| [`d41922d5`](https://github.com/codename-zen/RustyStrata/commit/d41922d5), [`16f8970e`](https://github.com/codename-zen/RustyStrata/commit/16f8970e), [`5049d6aa`](https://github.com/codename-zen/RustyStrata/commit/5049d6aa), [`12b0470f`](https://github.com/codename-zen/RustyStrata/commit/12b0470f) | Muse Glimmer reads prompts, checks drafts and writes after long prompts faster on Vulkan. |
+| [`72f6df69`](https://github.com/codename-zen/RustyStrata/commit/72f6df69) | Copy drafts work with dense models. They and the DFlash drafter run only while the measured time says that they pay. |
+| [`79891224`](https://github.com/codename-zen/RustyStrata/commit/79891224) | Adds the `glimmer-16gb` profile. |
+| [`72b2cfbc`](https://github.com/codename-zen/RustyStrata/commit/72b2cfbc) | Adds `--reasoning-effort` for Muse Glimmer and Qwen4. |
+| [`bc49b0fa`](https://github.com/codename-zen/RustyStrata/commit/bc49b0fa), [`24e96fb2`](https://github.com/codename-zen/RustyStrata/commit/24e96fb2), [`5a67d449`](https://github.com/codename-zen/RustyStrata/commit/5a67d449) | Qwen4 reads long prompts faster on Vulkan with RDNA 4 cards. |
+| [`13f13716`](https://github.com/codename-zen/RustyStrata/commit/13f13716), [`2b20d307`](https://github.com/codename-zen/RustyStrata/commit/2b20d307) | On Windows, the server gives back RAM after loading and between replies. |
+| [`440f42cf`](https://github.com/codename-zen/RustyStrata/commit/440f42cf) | The `16gb` profile keeps the KV cache in RAM and more experts on the card. |
+| [`a4a7472c`](https://github.com/codename-zen/RustyStrata/commit/a4a7472c) | `u` and `l` in the monitor unload the model and load it again. |
 
 </details>
 
@@ -213,6 +251,30 @@ DeepSeek, GLM, Hy4, Inkling 2, Kolibri and Gemma 4 answer on the OpenAI address 
 
 ## Speed
 
+RustyStrata on an RX 9070 XT 16 GB, with the [ready-made setup](bundle/README.md) for 16 GB cards:
+
+| | Qwen4-35B-A3B | Muse Glimmer 1.5 30B |
+|---|---|---|
+| Write a story | 104 tok/s | 43 to 47 tok/s |
+| Write code | 124 tok/s | 43 to 47 tok/s |
+| Edit a file | 219 tok/s | 130 to 143 tok/s |
+| First token of a new long prompt | 22.4 s for 60K tokens | 32.8 to 33.0 s for 38K tokens |
+| Peak GPU memory, text | 10.97 GB | 10.2 GB |
+
+<details>
+<summary><b>How these were measured</b></summary>
+
+One PC on 24 December 2026: RX 9070 XT 16 GB, Ryzen 7 9700X, 32 GB RAM, Windows 11, Vulkan.
+Other cards may give other speeds.
+
+- **Qwen4-35B-A3B:** GSQ-RCO IQ3_S (16.6 GB), 256K of context, `16gb` profile, greedy.
+  Averages of 4 runs, while the PC was also in use for other work.
+  [All numbers, before and after](docs/QWEN4_SPEED_AND_MEMORY.md)
+- **Muse Glimmer 1.5 30B:** GSQ-RCO IQ3_XXS (12.6 GB), `glimmer-16gb` profile but with 48K of context, temperature 1.0.
+  [All numbers, and llama.cpp with the same file](docs/MODELS.md#muse-glimmer-15-30b)
+
+</details>
+
 Add `--pretty --graph` to `serve` to watch the speed live:
 
 <p align="center">
@@ -227,7 +289,7 @@ rustystrata monitor --api-key-file key.txt   # without the flag if the server ha
 ```
 
 <p align="center">
-  <img src="docs/media/monitor.png" width="760" alt="The monitor in a terminal while a reply is written: writing and reading speed with graphs, GPU load, memory, temperature and power, CPU load, RAM, context, expert hits, and a table of recent requests">
+  <img src="docs/media/monitor.png" width="760" alt="The monitor in a terminal while a reply is written: writing and reading speed with graphs, GPU load, memory, temperature and power, CPU load, RAM, context, expert hits, drafts used, a table of recent requests, and the keys to quit, freeze and unload">
   <br><sub>A test server with made-up requests and speeds. <a href="docs/USAGE.md#monitor">What it shows</a></sub>
 </p>
 
@@ -273,6 +335,8 @@ Decode is writing the reply, and prefill is reading the prompt.
 | [Hosting](docs/HOSTING.md) | Keys, limits, Docker, reverse proxy |
 | [Two machines](docs/RPC.md) | Run some layers on another computer's graphics card |
 | [LoRA](docs/LORA.md) | LoRA adapters |
+| [Copy drafts](docs/COPY_DRAFTS.md) | Faster edits and quotes, with measurements |
+| [Qwen4 on a 16 GB card](docs/QWEN4_SPEED_AND_MEMORY.md) | Speed and memory before and after, and what did not help |
 
 [All docs](docs/README.md) · [Thanks](THANKS.md) · [Report a problem](https://github.com/codename-zen/RustyStrata/issues)
 
