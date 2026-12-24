@@ -5,6 +5,8 @@ The model file is GSQ-RCO IQ3_S (16.6 GB), with a 256K context, `--kv q8 --chunk
 Every run starts a new server with the same saved expert profile.
 Replies are greedy.
 
+A [second round](#second-round-a-smaller-file-drafts-and-long-chats) on 25 December tested a smaller file, drafts and chats up to 250K tokens.
+
 ## Before and after
 
 "Before" is the version and the `16gb` profile of the day before: KV cache on the card, 4500 MB of experts.
@@ -100,8 +102,110 @@ This is for Windows and one chat at a time; `--parallel` slots do not do it.
 | Releasing the pages of an expert at once when it moves to the card | not used: it runs while the server writes. Between replies it frees the same memory. |
 | Trimming the working set again after the file preload | no difference (3.3 and 3.4 GB) |
 
+## Second round: a smaller file, drafts and long chats
+
+Measured on 25 December 2026 on the same PC, with the settings of the `16gb` profile and no other program using the card.
+The files had the same quantization and size as the public ones, but other weights.
+Runs took turns, each on a new server with the same saved expert profile.
+Each number is the average of 5 runs with 5 different prompts, unless a row says otherwise.
+
+| Idea | Result |
+|---|---|
+| GSQ-RCO IQ3_XXS instead of IQ3_S | **Worth using**: writes 5 to 7% faster, 1.08 GB smaller file |
+| Drafting two or three tokens sooner | Not used: stories get 4 to 10% slower |
+| SilkMTP, a retrained draft head | Not used: at best 2% faster |
+| Prompts of 200K and 250K with a `q8` KV cache, 3 each | Work: 58 of 60 facts found |
+| 200K with a `q4` KV cache | Not used for now: 28 of 30 facts against 29 with `q8`, but reads 2.6 times slower |
+
+### IQ3_XXS against IQ3_S
+
+| | IQ3_S | IQ3_XXS | | IQ3_XXS, 6370 MB (3 runs) |
+|---|---|---|---|---|
+| Story | 115.5 tok/s | 123.1 tok/s | +6.6% | 120.1 tok/s |
+| Code | 154.1 tok/s | 163.5 tok/s | +6.1% | 157.8 tok/s |
+| Edit a file | 254.4 tok/s | 266.0 tok/s | +4.6% | 256.9 tok/s |
+| Read a 60K prompt | 2792 tok/s | 2898 tok/s | +3.8% | 2845 tok/s |
+| Story, code and edit after 60K | 102.6 / 134.8 / 238.5 tok/s | 105.6 / 140.3 / 243.6 tok/s | +2 to +4%, within the noise | 103.0 / 135.1 / 244.5 tok/s |
+| Experts on the card, of 10496 | 5586 | 6037 | | 5576 |
+| Peak GPU memory, text | 10.97 GB | 10.91 GB | | 10.39 GB |
+| Peak GPU memory with small pictures | 11.20 GB | 11.15 GB | | |
+| Peak working set | 11.9 GB | 9.7 GB | | 9.6 GB |
+| Working set after use | 6.2 GB (5.0 to 7.9) | 5.3 GB (4.1 to 7.1) | | 5.1 GB (4.7 to 5.7) |
+
+The percentages compare the same prompt in both files.
+With `STRATA_EXPERT_MB=6370` IQ3_XXS holds as many experts as IQ3_S at 6900, needs 0.58 GB less on the card and is no slower.
+
+Tools, an agent that fixes a bug, maths and code, 20 tasks a seed, sampled:
+
+| Failed tasks | IQ3_S | IQ3_XXS |
+|---|---|---|
+| Seeds 1 and 2, as planned | 5 of 40 | 4 of 40 |
+| Seeds 1 to 4 | 9 of 80 | 10 of 80 |
+
+All failures are in the six coding tasks.
+One of them, a JSON parser, failed 4 of 4 times with IQ3_XXS and 2 of 4 times with IQ3_S.
+That is too few runs to tell a difference from chance.
+All 6 pictures were read correctly with both files.
+
+### Drafts
+
+Accepted drafts today, copies included: story 56%, code 89%, edit 95% with IQ3_S, and 57%, 88% and 95% with IQ3_XXS.
+
+`STRATA_MTP_ADAPT_THRESH=hi,mid` drafts more tokens after fewer accepted steps.
+Change against `--mtp 2` with the normal rule, IQ3_XXS, original head:
+
+| | Story | Code | Edit | Story and code together |
+|---|---|---|---|---|
+| `7,5`, `--mtp 2` | -6.4% | +2.3% | -0.3% | -2.2% |
+| `9,7`, `--mtp 2` | -4.8% | +3.0% | +0.1% | -1.0% |
+| `7,5`, `--mtp 3` | -9.9% | +4.9% | -7.6% | -2.8% |
+| `9,7`, `--mtp 3` | -4.3% | +7.4% | -7.2% | +1.4% |
+
+[SilkMTP](https://huggingface.co/SilenceKatharos/Qwen4-35B-A3B-SilkMTP-GGUF) (Apache-2.0) is a retrained draft head.
+Its 30 tensors have the same shapes and types as those in the file, so a test copy of IQ3_XXS got them without a change to the engine.
+Change against the original head, measured in turns with it:
+
+| SilkMTP with | Story | Code | Edit | Story and code together |
+|---|---|---|---|---|
+| Normal rule, `--mtp 2` | -2.6% | -0.9% | -0.1% | -1.8% |
+| `7,5`, `--mtp 2` | -3.9% | +4.9% | +0.1% | +0.4% |
+| `9,7`, `--mtp 2` | 0.0% | +4.0% | 0.0% | +2.0% |
+| `7,5`, `--mtp 3` | -8.4% | +9.1% | -7.6% | -0.1% |
+| `9,7`, `--mtp 3` | -3.4% | +7.7% | -8.0% | +1.9% |
+
+Its drafts are not accepted more often here: story 54% and code 87% with the normal rule.
+It was trained for the original weights, so it may do better there.
+
+**Greedy replies with drafts are not the same text as without.**
+Of 16 short prompts, 2 replies were identical with the original head, 3 with SilkMTP, and 3 with IQ3_S and its own head.
+Two runs with one setting gave the same text every time, and SilkMTP with drafts off gave the same text as the original file.
+So the difference comes with drafting itself, not with the new head.
+[COPY_DRAFTS.md](COPY_DRAFTS.md) describes it: checking several tokens at once gives slightly other numbers than single steps.
+
+### Prompts of 200K and 250K
+
+The prompts were source files and documents of this repository, with facts and near misses put between the lines.
+Three prompts for each row, one after another on one server, IQ3_XXS.
+Each prompt asked for 10 facts at different depths, then for 3 checksums, then for one answer that needs two facts far apart.
+
+| | First token | Reading | Facts found | 3 checksums right | Two distant facts |
+|---|---|---|---|---|---|
+| 200K, `q8` | 83 to 88 s | 2274 to 2415 tok/s | 9, 10, 10 of 10 | 3 of 3 | 3 of 3 |
+| 250K, `q8` | 111 to 115 s | 2177 to 2253 tok/s | 10, 10, 9 of 10 | 3 of 3 | 3 of 3 |
+| 200K, `q4`, the same prompts | 225 to 227 s | 880 to 891 tok/s | 9, 10, 9 of 10 | 3 of 3 | 3 of 3 |
+
+Both misses with `q8` gave another number of the same city.
+The next question in such a chat started to answer after 0.4 to 0.5 s.
+Peak GPU memory stayed at 10.90 GB.
+
+With `q4` the KV cache takes 1.25 GB less RAM and the peak on the card is 0.25 GB lower.
+It loses one fact more than `q8` in 30, which is too small a difference to judge.
+It reads slowly because the fast attention kernel takes only `f16` and `q8`, so `q4` makes sense only after that kernel can read it.
+
 ## Not tested
 
 - Other cards. The new attention kernel needs AMD's 16 x 16 x 16 matrices with the layout of RDNA 4 and an `f16` or `q8` cache; other cards keep the masked one.
-- Prompts over 151K tokens.
+- Prompts over 251K tokens.
+- IQ3_XXS and SilkMTP with the original weights.
+- `q4` with 250K, and long prompts with IQ3_S.
 - The release of pages on a PC with less than 32 GB of RAM.
