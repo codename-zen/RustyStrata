@@ -255,7 +255,7 @@ struct Engine {
     thinking_budget: usize,
     /// `serve`: the reasoning effort of a request that names none, as its `reasoning_effort`: none, off, minimal,
     /// low, medium, high, xhigh, max, or a number from 0 to 0.99 (Inkling 2). A request's own value wins. `chat` of
-    /// NemoChonk Nano reads it too.
+    /// Muse Glimmer, Qwen4 and NemoChonk Nano reads it too.
     #[arg(long, value_parser = parse_effort)]
     reasoning_effort: Option<String>,
     /// KV cache format (GPU): f16, q8 (q8_0, half KV memory), q4 (q4_0, quarter KV memory), or q2 (2-bit affine,
@@ -3454,6 +3454,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             engine.own_reserve(&g);
             engine.own_warn(&g);
             let (tpl, jinja) = template(&g, &engine)?;
+            let (tpl, asked) = tpl.with_effort(engine.reasoning_effort.as_deref(), (!think).then_some(false));
+            let think = asked.unwrap_or(think);
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
                 anyhow::ensure!(video.is_none(), "--video is not supported for gemma4");
                 let input = if image.is_empty() { None } else {

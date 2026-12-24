@@ -338,7 +338,7 @@ call.
 |---|---|---|
 | `--think false` | on | Turns thinking off (`chat` and `serve`). |
 | `--thinking-budget N` | 0 (no limit) | Ends thinking after N tokens by inserting `</think>` (`chat` and `serve`). |
-| `--reasoning-effort LEVEL` | none | `serve`: the `reasoning_effort` of a request that sends none. |
+| `--reasoning-effort LEVEL` | none | `serve`: the `reasoning_effort` of a request that sends none. `chat` of Muse Glimmer, Qwen4 and NemoChonk Nano reads it too. |
 | `--preserve-thinking false` | on | Follows the template. See [Prompt caching](#prompt-caching). |
 
 `--reasoning-effort` takes `none`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number from 0 to
