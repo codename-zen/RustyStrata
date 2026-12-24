@@ -2,37 +2,18 @@
 // attn_decode for 16 query heads of 128 dims on one K/V head, as 16 x 16 x 16 f16 cooperative matrices: the heads take the
 // place of the prompt rows in attn_prefill. Writes attn_decode's partials for attn_merge. Workgroup (x, s), one subgroup:
 // token x % nt, heads (x / nt) * 16 .. + 15, split s of the positions. Nothing waits for a workgroup barrier.
-// It needs the element layout coop_probe checks (its result 2): lane l has row l % 16 of an A matrix, columns 8 (l / 16) ..
-// + 7, and column l % 16 of a B or accumulator matrix, rows 8 (l / 16) .. + 7. With K Q^T and then V^T W^T a lane reads K of
-// one position straight into the matrix, and keeps the scores and the output of one head. V turns in shared memory.
+// A lane reads K of one position straight into the matrix (see attn_cm.glsl). V turns in shared memory.
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 32) in;
 #include "common.glsl"
+#include "attn_cm.glsl"
 layout(push_constant) uniform P { F32 q; U16 kc; U16 vc; F32 part; I32 step; uint nh; uint nkv; float scale; uint nt; int win; } p;
-const uint HD = 128, C = 16, PQ = HD / 8 + 1;
+const uint C = 16, PQ = HD / 8 + 1;
 layout(constant_id = 1) const uint NB = 2;  // blocks of C positions whose loads overlap
-#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
-#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
-#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 shared uvec4 vs[NB * C * PQ];
-layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer UV4 { uvec4 v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer UV2 { uvec2 v[]; };
-
-// Values 8 c .. + 7 of cache row r as f16 pairs. Only f16 and q8 caches (`common.glsl` has the layouts).
-uvec4 ld8(U16 k, uint mode, uint r, uint c) {
-    if (mode == 0u) return UV4(uint64_t(k)).v[r * (HD / 8) + c];
-    uvec2 x = UV2(uint64_t(k)).v[r * 17 + c] ^ 0x80808080u;
-    float16_t d = uint16BitsToHalf(k.v[r * 68 + 64 + c / 4]);
-    uvec4 h = uvec4(x, x) >> uvec4(0, 0, 16, 16);
-    h = ((h & 0xffu) | (h & 0xff00u) << 8) | 0x64006400u;  // as ldkv4
-    f16vec2 m = f16vec2(1152.0hf);
-    return uvec4(packFloat2x16((unpackFloat2x16(h.x) - m) * d), packFloat2x16((unpackFloat2x16(h.z) - m) * d),
-                 packFloat2x16((unpackFloat2x16(h.y) - m) * d), packFloat2x16((unpackFloat2x16(h.w) - m) * d));
-}
-
 void main() {
     uint t = gl_WorkGroupID.x % p.nt, h0 = gl_WorkGroupID.x / p.nt * 16, sy = gl_WorkGroupID.y, ns = gl_NumWorkGroups.y;
     uint lane = LANE, l16 = lane & 15, up = (lane >> 4) * 8, g = h0 / (p.nh / p.nkv);

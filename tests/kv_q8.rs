@@ -275,7 +275,7 @@ fn q8_multi_slot_matches_single() {
     }
 }
 
-/// Vulkan's decode attention for 16 query heads a K/V head (`attn_decode_cm`), against a CPU softmax over the values in
+/// Vulkan's attention for 16 query heads of 128 dims a K/V head (`attn_decode_cm`, `attn_prefill_cm`), against a CPU softmax over the values in
 /// the cache, f16 and q8: contexts shorter than its splits and longer, a window, and several tokens at once.
 #[test]
 fn many_heads_on_one_kv_head_match_cpu() {
@@ -288,7 +288,7 @@ fn many_heads_on_one_kv_head_match_cpu() {
             Err(e) if format!("{e}") == "Vulkan init" => { eprintln!("SKIP: vulkan: {e:#}"); return }
             Err(e) => panic!("{e:#}"),
         };
-        for (n, nt, win) in [(1usize, 1usize, 0usize), (19, 1, 0), (700, 3, 0), (700, 3, 300), (5000, 1, 0), (5000, 2, 2048)] {
+        for (n, nt, win) in [(1usize, 1usize, 0usize), (19, 1, 0), (700, 3, 0), (700, 3, 300), (5000, 1, 0), (5000, 2, 2048), (700, 300, 0), (5000, 300, 2048)] {
             let len = n * nkv * hd;
             let (k, v) = (xs(len), xs(len + 5)[5..].to_vec());
             let q: Vec<f32> = xs(nt * nh * hd + 3)[3..].iter().map(|v| 4.0 * v).collect();
@@ -304,6 +304,8 @@ fn many_heads_on_one_kv_head_match_cpu() {
             let steps: Vec<i32> = (0..nt).flat_map(|i| [(n - nt + i) as i32, 0]).collect();
             let (out, part) = (g.zeros::<f32>(nt * nh * hd).unwrap(), g.zeros::<f32>(nt * nh * ATT_SPLITS * (hd + 2)).unwrap());
             let scale = 1.0 / (hd as f32).sqrt();
+            let pre = g.zeros::<f32>(nt * nh * hd).unwrap();
+            g.attn_prefill_m(up(&*g, &q).addr(), kc.addr(), vc.addr(), 0, pre.addr(), up(&*g, &steps[..1]).addr(), nt, nh, nkv, hd, scale, 0, 0, 0, win).unwrap();
             g.attn_decode_gq(up(&*g, &q).addr(), kc.addr(), vc.addr(), 0, out.addr(), part.addr(), up(&*g, &steps).addr(), nh, nkv, hd, scale, 0, nt, 0, win).unwrap();
             let want: Vec<f32> = (0..nt * nh).flat_map(|r| {
                 let (end, kv) = (n - nt + r / nh + 1, r % nh / (nh / nkv));
@@ -317,9 +319,11 @@ fn many_heads_on_one_kv_head_match_cpu() {
                 for (p, w) in (from..end).zip(&e) { for (o, v) in o.iter_mut().zip(row(&vf, p)) { *o += w * v / l; } }
                 o
             }).collect();
-            let e = rel_l2(&down::<f32>(&*g, &out), &want);
-            eprintln!("q8 {q8}, {n} positions, {nt} tokens, window {win}: rel err {e:.2e}");
-            assert!(e <= 5e-4, "q8 {q8}, {n} positions, {nt} tokens, window {win}: rel err {e}");
+            for (name, b) in [("decode", &out), ("prefill", &pre)] {
+                let e = rel_l2(&down::<f32>(&*g, b), &want);
+                eprintln!("{name} q8 {q8}, {n} positions, {nt} tokens, window {win}: rel err {e:.2e}");
+                assert!(e <= 5e-4, "{name} q8 {q8}, {n} positions, {nt} tokens, window {win}: rel err {e}");
+            }
         }
     }
     set_kv_mode(None);

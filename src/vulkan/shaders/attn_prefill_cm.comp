@@ -1,0 +1,87 @@
+#version 460
+// attn_prefill for heads of 128 dims, with the scores and weights kept in registers (see attn_cm.glsl). Workgroup (x, h):
+// queries 128 x' .. + 127 of head h, x' = gridX - 1 - x (the longest first); each of its 8 subgroups has 16 of them. They
+// share the K and V tiles of BK positions. Plain causal attention or a sliding window, f16 or q8 caches.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+#include "common.glsl"
+#include "attn_cm.glsl"
+layout(push_constant) uniform P { F32 q; U16 kc; U16 vc; F32 qg; F32 o; I32 step; uint t; uint nh; uint nkv; float scale; uint q_off; F32 sink; int win; } p;
+const uint BQ = 128, BK = 32, NB = BK / 16, PQ = HD / 8 + 1;
+shared uvec4 kvs[2 * BK * PQ];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x, lane = LANE, l16 = lane & 15, up = (lane >> 4) * 8, h = gl_WorkGroupID.y;
+    uint pos0 = uint(p.step.v[0]) + p.q_off, q0 = (gl_NumWorkGroups.x - 1 - gl_WorkGroupID.x) * BQ, kv = h / (p.nh / p.nkv);
+    uint qi = q0 + WARP * 16 + l16, at = min(qi, p.t - 1), qp = pos0 + at;  // rows past the end repeat the last one
+    uint last = pos0 + min(q0 + BQ, p.t) - 1, first = p.win > 0 ? uint(max(int(pos0 + q0) + 1 - p.win, 0)) / BK * BK : 0;
+    float ninf = uintBitsToFloat(0xff800000u), m = ninf, l = 0.0;
+    MB qb[HD / 16];
+    ACC acc[HD / 16];
+    [[unroll]] for (uint d = 0; d < HD / 16; d++) {
+        [[unroll]] for (uint i = 0; i < 8; i++) qb[d][i] = float16_t(p.q.v[(at * p.nh + h) * HD + 16 * d + up + i] * p.scale);
+        acc[d] = ACC(0.0);
+    }
+    for (uint k0 = first; k0 <= last; k0 += BK) {
+        const uint N = BK * HD / 8 / 256;
+        uvec4 kl[N], vl[N];
+        [[unroll]] for (uint n = 0; n < N; n++) {
+            uint i = tid + n * 256, row = min(k0 + i / (HD / 8), last) * p.nkv + kv, c = i % (HD / 8);
+            kl[n] = ld8(p.kc, KV_MODE, row, c);
+            vl[n] = ld8(p.vc, VKV_MODE, row, c);
+        }
+        barrier();
+        [[unroll]] for (uint n = 0; n < N; n++) {
+            uint i = tid + n * 256, r = i / (HD / 8), c = i % (HD / 8);
+            kvs[r * PQ + c] = kl[n];
+            kvs[(BK + r) * PQ + c] = vl[n];
+        }
+        barrier();
+        float mn = m, sc[NB][8];
+        [[unroll]] for (uint b = 0; b < NB; b++) {
+            ACC s = ACC(0.0);
+            [[unroll]] for (uint d = 0; d < HD / 16; d++) {
+                MA ka;
+                coopMatLoad(ka, kvs, b * 16 * PQ + 2 * d, PQ, gl_CooperativeMatrixLayoutRowMajor);
+                s = coopMatMulAdd(ka, qb[d], s);
+            }
+            [[unroll]] for (uint i = 0; i < 8; i++) {
+                uint k = k0 + b * 16 + up + i;
+                sc[b][i] = k <= qp && (p.win <= 0 || k + uint(p.win) > qp) ? s[i] : ninf;
+                mn = max(mn, sc[b][i]);
+            }
+        }
+        mn = max(mn, subgroupShuffleXor(mn, 16));
+        float base = mn == ninf ? 0.0 : mn, f = expf_(m - base), add = 0.0;  // a block may lie wholly outside the window
+        m = mn;
+        [[unroll]] for (uint d = 0; d < HD / 16; d++)
+            [[unroll]] for (uint i = 0; i < 8; i++) acc[d][i] *= f;
+        [[unroll]] for (uint b = 0; b < NB; b++) {
+            MB w;
+            [[unroll]] for (uint i = 0; i < 8; i++) {
+                float e = expf_(sc[b][i] - base);
+                add += e;
+                w[i] = float16_t(e);
+            }
+            [[unroll]] for (uint d = 0; d < HD / 16; d++) {
+                MA va;
+                coopMatLoad(va, kvs, (BK + b * 16) * PQ + 2 * d, PQ, gl_CooperativeMatrixLayoutColumnMajor);
+                acc[d] = coopMatMulAdd(va, w, acc[d]);
+            }
+        }
+        l = l * f + add;
+    }
+    l += subgroupShuffleXor(l, 16);
+    if (qi >= p.t) return;
+    float sk = uint64_t(p.sink) != 0 ? p.sink.v[h] : ninf, top = max(m, sk), s = expf_(m - top);
+    float inv = fdiv(s, l * s + (sk == ninf ? 0.0 : expf_(sk - top)));
+    [[unroll]] for (uint d = 0; d < HD / 16; d++)
+        [[unroll]] for (uint i = 0; i < 8; i++) {
+            uint c = 16 * d + up + i;
+            float gate = uint64_t(p.qg) != 0 ? sigmoid(p.qg.v[(qi * p.nh + h) * 2 * HD + HD + c]) : 1.0;
+            p.o.v[(qi * p.nh + h) * HD + c] = acc[d][i] * inv * gate;
+        }
+}

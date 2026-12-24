@@ -31,6 +31,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("attn_prefill_llama", include_bytes!("spv/attn_prefill_llama.spv")),
     ("attn_prefill_tile", include_bytes!("spv/attn_prefill_tile.spv")),
     ("attn_prefill_128", include_bytes!("spv/attn_prefill_128.spv")),
+    ("attn_prefill_cm", include_bytes!("spv/attn_prefill_cm.spv")),
     ("attn_prefill_256", include_bytes!("spv/attn_prefill_256.spv")),
     ("conv_silu", include_bytes!("spv/conv_silu.spv")),
     ("conv_seq", include_bytes!("spv/conv_seq.spv")),
@@ -1151,7 +1152,7 @@ impl Vk {
         // Sixteen heads on one K/V head as one matrix product, for the common cache formats. Its partials go to the scratch
         // buffer, which holds more splits than `part` has to.
         let cm_splits = (XQ / (nh * nt * (hd + 2) * 4)).min(CM_SPLITS);
-        if hd == 128 && (nh / nkv) % 16 == 0 && sel == 0 && kvt == 0 && self.0.kv_k_mode <= 1 && self.0.kv_v_mode <= 1 && cm_splits >= CM_SPLITS / 4 && self.coop_layout() == 2 {
+        if (nh / nkv) % 16 == 0 && sel == 0 && kvt == 0 && cm_splits >= CM_SPLITS / 4 && self.attn_cm(hd) {
             let part = self.1.addr();
             self.run("attn_decode_cm", &[0, 2], [nh / 16 * nt, cm_splits, 1], &[&q, &kc, &vc, &part, &step, &(nh as u32), &(nkv as u32), &scale, &(nt as u32), &(win as i32)])?;
             return self.run("attn_merge", &[], [nh, 1, nt], &[&part, &qg, &out, &step, &(hd as u32), &(cm_splits as u32), &(cm_splits as u32), &0i32, &xq, &sink]);
@@ -1193,6 +1194,8 @@ impl Vk {
             found
         })
     }
+    /// Whether the kernels of attn_cm.glsl take heads of `hd` dims: they read f16 and q8 caches.
+    fn attn_cm(&self, hd: usize) -> bool { hd == 128 && self.0.kv_k_mode <= 1 && self.0.kv_v_mode <= 1 && self.coop_layout() == 2 }
     /// Record kernel `name` over `groups` workgroups with push constants `args`.
     fn run(&self, name: &'static str, spec: &[u32], groups: [usize; 3], args: &[&dyn Arg]) -> anyhow::Result<()> {
         let mut pc = Vec::with_capacity(128);
@@ -2276,6 +2279,7 @@ impl Backend for Vk {
         let sliced = per_slice < t;
         let coop_fits = self.0.coop
             && spv_smem::shared_bytes_split(name, &[], self.0.kv_k_mode, self.0.kv_v_mode)? <= self.0.smem_limit;
+        let cm = coop_fits && qm == 0 && self.attn_cm(hd);
         let run = |q_off: usize, n: usize| -> anyhow::Result<()> {
             let q = q + (4 * nh * hd) as u64 * q_off as u64;
             let out = out + (4 * nh * hd) as u64 * q_off as u64;
@@ -2296,6 +2300,9 @@ impl Backend for Vk {
                           &(bq as u32), &(hper as u32), &(hgroups as u32), &(q_off as u32), &sink, &(win as i32)]);
                 }
                 return self.run("attn_prefill_dp", &[0, (hd / 32) as u32], [n.div_ceil(4), nh, 1], &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32), &(q_off as u32), &sink, &(win as i32)]);
+            }
+            if cm {
+                return self.run("attn_prefill_cm", &[], [n.div_ceil(128), nh, 1], &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &(q_off as u32), &sink, &(win as i32)]);
             }
             self.run(name, &[], [n.div_ceil(64), nh, 1], &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32), &(q_off as u32), &sink, &(win as i32)])
         };
