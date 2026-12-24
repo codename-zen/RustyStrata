@@ -737,8 +737,6 @@ pub trait Backend: Send {
     /// y[r][c] = act(y[r][c] + bias[c]), rows `stride` floats apart; act 0 none, 1 GELU (tanh), 2 GELU (erf), 3 quick
     /// GELU, 4 SiLU. rows <= 65535.
     fn vit_bias(&self, _y: u64, _stride: usize, _bias: u64, _rows: usize, _cols: usize, _act: i32) -> anyhow::Result<()> { anyhow::bail!("{}: vit_bias not implemented", self.name()) }
-    /// `ops::rope_vision` of Qwen3-VL tokens in 2x2 merge order (`m` the merge size, `mx` merged blocks a row), x
-    /// [n][nh][hd]. n <= 65535.
     /// `vit_rope` of a window of the image whose first patch is at column `at[0]`, row `at[1]`.
     fn vit_rope_at(&self, x: u64, n: usize, nh: usize, hd: usize, m: usize, mx: usize, base: f32, at: [usize; 2]) -> anyhow::Result<()> {
         anyhow::ensure!(at == [0, 0], "{}: no vision RoPE for windows", self.name());
@@ -746,6 +744,8 @@ pub trait Backend: Send {
     }
     /// Whether `vit_rope_at` takes a window that does not start at the image's corner.
     fn vit_windows(&self) -> bool { false }
+    /// `ops::rope_vision` of Qwen3-VL tokens in 2x2 merge order (`m` the merge size, `mx` merged blocks a row), x
+    /// [n][nh][hd]. n <= 65535.
     fn vit_rope(&self, _x: u64, _n: usize, _nh: usize, _hd: usize, _m: usize, _mx: usize, _base: f32) -> anyhow::Result<()> { anyhow::bail!("{}: vit_rope not implemented", self.name()) }
     fn vit_attn(&self, _q: u64, _k: u64, _v: u64, _out: u64, _n: usize, _nh: usize, _hd: usize, _scale: f32) -> anyhow::Result<()> { anyhow::bail!("{}: vision attention not implemented", self.name()) }
     /// Whether `ink_slots` and `ink_ffn_sum_mb` exist here.
