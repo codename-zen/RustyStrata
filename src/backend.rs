@@ -268,6 +268,9 @@ pub trait Backend: Send {
     fn memset(&self, dst: &Buf) -> anyhow::Result<()>;
     /// Free and total device memory in bytes.
     fn mem_info(&self) -> anyhow::Result<(usize, usize)>;
+    /// Bytes of this backend's device buffers, where it counts them. The free memory of `mem_info` also moves with what
+    /// other programs do: Windows shrinks this process's budget when they need the card.
+    fn allocated(&self) -> Option<usize> { None }
     /// Wait for all queued device work.
     fn sync(&self) -> anyhow::Result<()>;
     /// `sync`, and the memory of dropped buffers is free for other programs after it.

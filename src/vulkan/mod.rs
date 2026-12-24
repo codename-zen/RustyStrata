@@ -390,6 +390,8 @@ struct State {
     copied: (usize, usize),
     /// Live buffers by start address: (buffer, bytes).
     bufs: BTreeMap<u64, (vk::Buffer, usize)>,
+    /// Device-local bytes in `bufs`.
+    device_bytes: usize,
     /// Host-mapped words: the error that `moe_combine` sets when it gives up waiting for the CPU worker, then the
     /// polls the combines spent waiting since the last wait here (see mb_wait.glsl). Buffer, memory, host pointer,
     /// device address.
@@ -411,6 +413,7 @@ impl Drop for Mem {
         let mut st = self.vk.st();
         let _ = self.vk.flush(&mut st); // queued work may still use the buffer
         st.bufs.remove(&self.addr);
+        st.device_bytes -= self.device_bytes;
         // Host buffers are mapped in `buf` (`device_bytes` 0): unmapping precedes the free.
         if self.device_bytes == 0 { unsafe { self.vk.dev.unmap_memory(self.mem) }; }
         unsafe { self.vk.dev.destroy_buffer(self.buf, None); self.vk.dev.free_memory(self.mem, None) }
@@ -692,7 +695,7 @@ impl Vk {
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pc), None) }?;
         let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, beside: false, tpool, tcur: None,
             tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, cwait: 0,
-            pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), err: Default::default(),
+            pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), device_bytes: 0, err: Default::default(),
             prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None };
         let cr = cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &dev));
         let ts_period = limits.timestamp_period;
@@ -1248,9 +1251,11 @@ impl Vk {
         let (buf, mem) = self.0.buffer(bytes, wants)?;
         let host = wants != DEVICE;
         let addr = unsafe { self.0.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
-        let owner = Mem { vk: self.0.clone(), buf, mem, addr, device_bytes: if host { 0 } else { bytes } };
+        let device_bytes = if host { 0 } else { bytes };
+        let owner = Mem { vk: self.0.clone(), buf, mem, addr, device_bytes };
         let mut st = self.0.st();
         st.bufs.insert(addr, (buf, bytes));
+        st.device_bytes += device_bytes;
         let mut ptr = std::ptr::null_mut();
         if host {
             ptr = unsafe { self.0.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }?.cast::<u8>();
@@ -1619,6 +1624,7 @@ impl Backend for Vk {
     /// `VK_EXT_memory_budget` when the driver has it, else the heap size less this backend's buffers.
     /// On an iGPU (e.g. AMD Radeon 890M), `Inner::buffer` falls back from the small BIOS DEVICE_LOCAL carveout to the
     /// unified HOST (GTT) heap, so sum all unique DEVICE+HOST heaps and cap `free` by available host RAM to avoid OOM.
+    fn allocated(&self) -> Option<usize> { Some(self.0.st().device_bytes) }
     fn mem_info(&self) -> anyhow::Result<(usize, usize)> {
         let m = &self.0.mem;
         let heaps = if self.0.igpu {
