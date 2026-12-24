@@ -1543,6 +1543,8 @@ impl ImageCache {
         Some(out)
     }
 
+    fn clear(&mut self) { *self = Self::with_max_bytes(self.max_bytes); }
+
     fn insert(&mut self, key: u64, grid: (usize, usize), feats: std::sync::Arc<Vec<Vec<f32>>>) {
         let sz: usize = feats.iter().map(|r| r.len() * 4).sum();
         if sz > self.max_bytes { return; }
@@ -2210,8 +2212,8 @@ enum Cmd {
     /// usage.json next to the default models folder; delete that file to start again.
     #[command(alias = "statistics")]
     Stats,
-    /// Watch a running server in the terminal: its state and speed, the GPU, memory and the latest requests. It only
-    /// reads, so closing it never affects the server.
+    /// Watch a running server in the terminal: its state and speed, the GPU, memory and the latest requests. The key u
+    /// unloads the model to free its memory and l loads it again. Closing the monitor never affects the server.
     Monitor {
         /// Address of the server.
         #[arg(long, default_value = "http://127.0.0.1:8080")]
@@ -4025,8 +4027,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let (target, mut w) = match next.take() {
                     Some(x) => x,
                     None => match s.serve(None, &engine) {
-                        // Another model replaces the one `--auto-unload` freed.
-                        Next::Load(p, w) => { *s.asleep.lock().unwrap() = None; (p, Some(w)) }
+                        Next::Load(p, w) => (p, Some(w)),
                         Next::Wake(p) => (p, None),
                         Next::Unload(w) => {
                             let model = s.asleep.lock().unwrap().as_ref().map(|(t, _)| s.name(t));
@@ -4126,8 +4127,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         s.waiting.fetch_sub(1, Relaxed);
                         let b = json!({"error": {"message": format!("loading {}: {e:#}", stem(p)), "type": "server_error"}}).to_string();
                         let _ = write!(c, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 10\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
-                        let back = s.asleep.lock().unwrap().take();
-                        match back { Some((a, ctx)) => s.sleep(a, ctx), None => s.stats.lock().unwrap().unload(None) }
+                        s.back_to_sleep();
                     }
                     Err(e) if w.is_none() => return Err(e),
                     Err(e) => {
@@ -4141,7 +4141,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
                         let _ = engine.own_margin();
                         let _ = engine.vision_gpu();
-                        s.stats.lock().unwrap().unload(None);
+                        // The freed model stays the one that the next chat loads.
+                        s.back_to_sleep();
                         say!("loading {}: {e:#}", p.display());
                         let b = json!({"error": {"message": format!("{e:#}"), "type": "server_error"}}).to_string();
                         let mut w = w.unwrap(); let _ = write!(w, "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&w));
@@ -5852,10 +5853,17 @@ impl Serving {
     /// `--auto-unload` freed `model` (or its load failed after that). It stays in the stats and so in the model list,
     /// as a chat request loads it again.
     fn sleep(&self, model: ModelTarget, ctx: usize) {
+        vision::release_gpu();
+        IMAGE_CACHE.lock().unwrap().clear();
         let mut st = self.stats.lock().unwrap();
         st.unload(None);
         (st.model, st.file, st.unloaded, st.ctx) = (Some(self.name(&model)), stem(&model.path), true, ctx);
         *self.asleep.lock().unwrap() = Some((model, ctx));
+    }
+    /// A load failed: the model that was freed before it stays freed. Without one, no model is loaded.
+    fn back_to_sleep(&self) {
+        let back = self.asleep.lock().unwrap().take();
+        match back { Some((model, ctx)) => self.sleep(model, ctx), None => self.stats.lock().unwrap().unload(None) }
     }
     /// A request for the model that `handle` does not refuse for its Host, key or content type. Only these count as
     /// use for `--auto-unload` and load the freed model again: the page, the stats and the model list do not.
@@ -6846,6 +6854,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         ("POST", "/api/load") => {
             let v = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
             let id = v["model"].as_str().unwrap_or_default();
+            // `{}` loads the freed model again with the settings it had.
+            let again = v == json!({});
+            if again && let Some(l) = &l { return send(&mut w, "200 OK", json!({"loaded": l.name})); }
             // `--auto-unload` belongs to the server, not to a model: seconds, 0 for never.
             let idle = &v["options"]["auto_unload"];
             if !idle.is_null() && idle.as_u64().is_none() { return send(&mut w, "400 Bad Request", json!({"error": {"message": "auto_unload must be a whole number of seconds (0: never)", "type": "invalid_request_error"}})); }
@@ -6854,6 +6865,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             if let Some(p) = &path && let Err(err) = gguf_file(p) { return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})); }
             let target = match &path {
                 Some(p) => Some(ModelTarget::by_path(p.clone(), &s.routed)),
+                None if again => s.asleep.lock().unwrap().as_ref().map(|(t, _)| t.clone()),
                 None => s.models().into_iter().find(|m| m.0 == id).map(|m| m.1),
             };
             let base_e = target.as_ref().map_or(e, |t| s.engine_for(t, e));

@@ -1,6 +1,6 @@
 //! The screen as lines of text. `draw` always gives exactly the lines and columns it is asked for.
 use super::source::{Failure, Request};
-use super::state::{App, History, Phase};
+use super::state::{Action, App, History, Phase};
 use super::text::{Line, Style::{self, *}};
 use crate::term::{braille_rows, format_compact_count as compact, format_count as count};
 use std::time::Duration;
@@ -11,7 +11,12 @@ const TWO_COLUMNS: usize = 72;
 const GAP: usize = 4;
 
 pub fn draw(app: &App, frozen: bool, width: usize, height: usize, colour: bool) -> Vec<String> {
-    let help = Line::new(Dim, if frozen { " q quit   Space continue" } else { " q quit   Space freeze" });
+    let help = Line::new(Dim, match app.offered() {
+        _ if frozen => " q quit   Space continue",
+        Some(Action::Unload) => " q quit   Space freeze   u unload",
+        Some(Action::Load) => " q quit   Space freeze   l load",
+        None => " q quit   Space freeze",
+    });
     let mut lines = vec![status(app, frozen, width)];
     if height >= 8 { lines.push(header(app, width)); }
     if height >= 12 { lines.push(progress(app, width)); }
@@ -63,7 +68,12 @@ fn status(app: &App, frozen: bool, width: usize) -> Line {
         Phase::Failed(Failure::KeyMissing) => (Bad, "Key needed", "use --api-key-file PATH or set STRATA_API_KEY".into()),
         Phase::Failed(Failure::KeyRefused) => (Bad, "Wrong key", "the server needs its admin key".into()),
         Phase::Failed(Failure::NotStrata) => (Bad, "Unknown answer", format!("{} is not a RustyStrata server with statistics", app.address)),
+        Phase::Reading | Phase::Writing | Phase::Working if app.pending == Some(Action::Unload) => (Reading, "Unloading", "after the running reply".into()),
+        _ if app.pending == Some(Action::Unload) => (Reading, "Unloading", "the model".into()),
+        _ if app.pending == Some(Action::Load) => (Reading, "Loading", "the model".into()),
         Phase::Loading => (Reading, "Loading", "the model".into()),
+        _ if let Some((action, why)) = &app.refused && app.offered() == Some(*action) =>
+            (Bad, if *action == Action::Load { "Not loaded" } else { "Not unloaded" }, why.clone()),
         Phase::Unloaded => (Dim, "Unloaded", "the next request loads the model".into()),
         Phase::NoModel => (Dim, "No model", String::new()),
         Phase::Idle => (Good, "Idle", String::new()),

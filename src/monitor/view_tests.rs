@@ -92,6 +92,27 @@ fn failures_say_what_to_do() {
 }
 
 #[test]
+fn the_footer_and_the_state_follow_the_model() {
+    let mut a = app("generating");
+    let see = |a: &App, state: &str, key: &str| {
+        let s = plain(a, 80, 24);
+        assert!(s.contains(state) && s.lines().last().unwrap().trim_end() == format!(" q quit   Space freeze{key}"), "{state}\n{s}");
+    };
+    see(&a, "● Writing", "   u unload");
+    assert!(!draw(&a, true, 80, 24, false).join("").contains("u unload"));
+    a.press('u');
+    see(&a, "● Unloading  after the running reply", "");
+    a.server(Instant::now(), Ok(stats("idle")), 0);
+    see(&a, "● Unloading  the model", "");
+    a.done(Action::Unload, Ok(()));
+    see(&a, "● Unloaded  the next request loads the model", "   l load");
+    a.press('l');
+    see(&a, "● Loading  the model", "");
+    a.done(Action::Load, Err("out of device memory".into()));
+    see(&a, "● Not loaded  out of device memory", "   l load");
+}
+
+#[test]
 fn a_name_cannot_control_the_terminal() {
     let mut a = App::new("x");
     a.server(Instant::now(), Ok(Stats { model: Some("a\x1b[2Jb".into()), ..Default::default() }), 0);

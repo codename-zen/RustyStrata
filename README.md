@@ -69,6 +69,7 @@ Now the chat is kept, and the next reply starts in seconds.
 </p>
 
 **[A monitor](docs/USAGE.md#monitor)** shows a running server in the terminal: speed, graphics card, memory and the latest requests.
+One key unloads the model to free the memory for a game, another loads it again.
 
 **[A ready-made setup](bundle/README.md)** runs Qwen4-35B-A3B on Windows, with profiles for 8 GB and 16 GB cards.
 

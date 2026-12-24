@@ -21,6 +21,10 @@ bundle\monitor.ps1                # opens the monitor again
 bundle\stop.ps1
 ```
 
+Press `u` in the monitor to unload the model, for example before a game, and `l` to load it again.
+The server stays on, and the next request also loads the model.
+`start.ps1 -NoMonitor` starts the server without the monitor, for scripts.
+
 On a PC with 16 GB of RAM, use `-Profile 8gb-ram16` with both `setup.ps1` and `start.ps1`.
 Muse Glimmer needs a card with 16 GB: use `-Profile glimmer-16gb` with both.
 

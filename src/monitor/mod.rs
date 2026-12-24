@@ -1,4 +1,5 @@
-//! `rustystrata monitor`: one screen about a server that already runs. It only sends GET requests, one at a time.
+//! `rustystrata monitor`: one screen about a server that already runs. It asks with GET requests, one at a time, and only the keys
+//! `u` and `l` change something there: they unload the model and load it again.
 mod pc;
 mod screen;
 mod source;
@@ -9,9 +10,10 @@ mod view;
 use anyhow::ensure;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use source::{Failure, Server, Stats};
-use state::App;
+use state::{Action, App};
 use std::io::IsTerminal;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -26,12 +28,13 @@ enum Message {
     Server(Instant, Result<Stats, Failure>, usize),
     Pc(Instant, pc::Reading),
     Key(KeyCode, KeyModifiers),
+    Done(Action, Result<(), String>),
     Resized,
     InputClosed,
 }
 
 pub fn run(url: &str, key_file: Option<&Path>) -> anyhow::Result<()> {
-    let server = Server::new(url, source::key(key_file)?)?;
+    let server = Arc::new(Server::new(url, source::key(key_file)?)?);
     ensure!(std::io::stdout().is_terminal() && std::io::stdin().is_terminal(), "monitor needs a terminal");
     let colour = crate::term::out();
     let mut app = App::new(server.address());
@@ -39,12 +42,12 @@ pub fn run(url: &str, key_file: Option<&Path>) -> anyhow::Result<()> {
     let mut screen = screen::Screen::open()?;
     let (tx, rx) = mpsc::channel();
     // Dropping these ends the threads.
-    let (_poll, stop) = mpsc::channel::<()>();
+    let (ask, asked) = mpsc::channel::<()>();
     let (card, cards) = mpsc::channel::<String>();
     let local = server.is_local();
-    spawn("monitor-server", { let tx = tx.clone(); move || poll(&server, &tx, &stop) })?;
+    spawn("monitor-server", { let (server, tx) = (server.clone(), tx.clone()); move || poll(&server, &tx, &asked) })?;
     let sensors = spawn("monitor-sensors", { let tx = tx.clone(); move || sample(&cards, &tx) })?;
-    spawn("monitor-keys", move || keys(&tx))?;
+    spawn("monitor-keys", { let tx = tx.clone(); move || keys(&tx) })?;
 
     let mut frozen: Option<App> = None;
     let mut followed: Option<String> = None;
@@ -63,6 +66,14 @@ pub fn run(url: &str, key_file: Option<&Path>) -> anyhow::Result<()> {
             Message::Key(KeyCode::Char('q' | 'Q'), _) => break,
             Message::Key(KeyCode::Char('c'), m) if m.contains(KeyModifiers::CONTROL) => break,
             Message::Key(KeyCode::Char(' '), _) => frozen = if frozen.is_some() { None } else { Some(app.clone()) },
+            Message::Key(KeyCode::Char(c), _) if frozen.is_none() => if let Some(action) = app.press(c) {
+                let (server, tx) = (server.clone(), tx.clone());
+                spawn("monitor-action", move || { let _ = tx.send(Message::Done(action, server.act(action))); })?;
+            },
+            Message::Done(action, result) => {
+                app.done(action, result);
+                let _ = ask.send(());
+            }
             Message::Key(..) | Message::Resized => {}
             Message::InputClosed => break,
         }
@@ -78,8 +89,9 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> std::io::Result<std::
     std::thread::Builder::new().name(name.into()).stack_size(512 << 10).spawn(f)
 }
 
-/// Asks the server until `stop` closes: twice a second while it works, less often while it does not.
-fn poll(server: &Server, tx: &Sender<Message>, stop: &Receiver<()>) {
+/// Asks the server until `asked` closes: twice a second while it works, less often while it does not, and at once for a
+/// message in `asked`.
+fn poll(server: &Server, tx: &Sender<Message>, asked: &Receiver<()>) {
     let (mut turn, mut open, mut waiting) = (0u32, 0usize, 0usize);
     loop {
         let answer = server.stats();
@@ -100,7 +112,7 @@ fn poll(server: &Server, tx: &Sender<Message>, stop: &Receiver<()>) {
             _ => IDLE,
         };
         if tx.send(Message::Server(Instant::now(), answer, waiting)).is_err() { return; }
-        if stop.recv_timeout(pause) != Err(RecvTimeoutError::Timeout) { return; }
+        if asked.recv_timeout(pause) == Err(RecvTimeoutError::Disconnected) { return; }
     }
 }
 

@@ -66,6 +66,13 @@ pub enum Phase {
     Working,
 }
 
+/// What the keys `u` and `l` ask the server for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    Unload,
+    Load,
+}
+
 #[derive(Clone, Default)]
 pub struct App {
     pub address: String,
@@ -74,6 +81,10 @@ pub struct App {
     /// Requests that wait for the model.
     pub waiting: usize,
     pub pc: Reading,
+    /// Asked for and not answered yet.
+    pub pending: Option<Action>,
+    /// The last one that failed, and why.
+    pub refused: Option<(Action, String)>,
     pub writing: History,
     pub reading: History,
     pub gpu_load: History,
@@ -87,8 +98,37 @@ pub struct App {
 impl App {
     pub fn new(address: &str) -> App { App { address: address.into(), ..Default::default() } }
 
+    /// What a key can ask for now.
+    pub fn offered(&self) -> Option<Action> {
+        if self.pending.is_some() { return None; }
+        match self.phase() {
+            Phase::Unloaded => Some(Action::Load),
+            Phase::Idle | Phase::Reading | Phase::Writing | Phase::Working => Some(Action::Unload),
+            Phase::Connecting | Phase::Failed(_) | Phase::Loading | Phase::NoModel => None,
+        }
+    }
+
+    pub fn press(&mut self, key: char) -> Option<Action> {
+        let action = match key { 'u' | 'U' => Action::Unload, 'l' | 'L' => Action::Load, _ => return None };
+        if self.offered() != Some(action) { return None; }
+        (self.pending, self.refused) = (Some(action), None);
+        self.pending
+    }
+
+    pub fn done(&mut self, action: Action, result: Result<(), String>) {
+        self.pending = None;
+        match result {
+            // Until the next answer, the last one would show the state from before.
+            Ok(()) => if let Some(s) = &mut self.stats {
+                (s.state, s.busy, s.loading, s.unloaded) = (None, None, None, Some(action == Action::Unload));
+            },
+            Err(e) => self.refused = Some((action, e)),
+        }
+    }
+
     pub fn server(&mut self, at: Instant, answer: Result<Stats, Failure>, waiting: usize) {
-        self.waiting = waiting;
+        // The unload that waits for a reply is an open request too.
+        self.waiting = waiting.saturating_sub(self.pending.is_some() as usize);
         let s = match answer {
             Ok(s) => s,
             Err(f) => {
@@ -106,6 +146,8 @@ impl App {
         self.stats = Some(s);
 
         let phase = self.phase();
+        // Another program's request did what was refused here.
+        if self.refused.as_ref().is_some_and(|(a, _)| self.offered().is_some_and(|now| now != *a)) { self.refused = None; }
         if phase == Phase::Writing { self.speed.add(at, self.live(|s| s.live_tokens)); } else { self.speed = Speed::default(); }
         self.writing.push(at, self.speed.rate());
         // A short prompt is read between two answers: its speed shows once, with the first tokens.
@@ -215,6 +257,40 @@ mod tests {
         // A build without `state`.
         assert_eq!(see(Stats { state: None, ..writing(1) }), Phase::Writing);
         assert_eq!(see(Stats { state: Some("idle".into()), busy: Some(1), ..m() }), Phase::Working);
+    }
+
+    #[test]
+    fn keys_offer_what_applies() {
+        let (mut a, t) = (App::new("x"), Instant::now());
+        let m = || Stats { model: Some("m".into()), ..Default::default() };
+        assert_eq!((a.offered(), a.press('u'), a.press('l')), (None, None, None));
+        for (s, action) in [(m(), Some(Action::Unload)), (writing(1), Some(Action::Unload)), (Stats { unloaded: Some(true), ..m() }, Some(Action::Load)),
+            (Stats { loading: Some(true), ..m() }, None), (Stats::default(), None)] {
+            a.server(t, Ok(s), 0);
+            assert_eq!(a.offered(), action);
+            for (key, does) in [('u', Action::Unload), ('l', Action::Load)] {
+                let mut a = a.clone();
+                assert_eq!(a.press(key), action.filter(|x| *x == does), "{key}");
+            }
+            assert_eq!(a.press('x'), None);
+        }
+        a.server(t, Err(Failure::KeyRefused), 0);
+        assert_eq!(a.press('u'), None);
+    }
+
+    #[test]
+    fn an_action_is_asked_once_and_shown_at_once() {
+        let (mut a, t) = (App::new("x"), Instant::now());
+        a.server(t, Ok(writing(1)), 0);
+        assert_eq!((a.press('u'), a.press('u')), (Some(Action::Unload), None));
+        a.server(t, Ok(writing(2)), 1);
+        assert_eq!(a.waiting, 0);
+        a.done(Action::Unload, Ok(()));
+        assert_eq!((a.phase(), a.press('l')), (Phase::Unloaded, Some(Action::Load)));
+        a.done(Action::Load, Err("no memory".into()));
+        assert_eq!((a.phase(), a.refused.clone()), (Phase::Unloaded, Some((Action::Load, "no memory".into()))));
+        a.server(t, Ok(writing(1)), 0);
+        assert_eq!(a.refused, None);
     }
 
     #[test]

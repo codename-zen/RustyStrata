@@ -2527,6 +2527,18 @@ fn write_tiny_qwen3(path: &std::path::Path) {
 }
 
 fn with_messages_server(test: impl FnOnce(&dyn Fn(&str, &serde_json::Value) -> String)) {
+    with_tiny_server(&[], |request, _| test(&|path, body| {
+        let reply = request("POST", path, "", &body.to_string());
+        let (head, body) = reply.split_once("\r\n\r\n").unwrap_or_else(|| panic!("{path}: {reply:?}"));
+        assert!(head.starts_with("HTTP/1.1 200 "), "{path}: {}\n{body}", head.lines().next().unwrap_or_default());
+        body.to_owned()
+    }));
+}
+
+/// `request(method, path, key, body)` gives the whole reply; the folder holds `test.gguf` and `server.log`.
+type Request<'a> = &'a (dyn Fn(&str, &str, &str, &str) -> String + Sync);
+
+fn with_tiny_server(args: &[&str], test: impl FnOnce(Request, &std::path::Path)) {
     use serde_json::Value;
     use std::{fs, io::{self, ErrorKind, Read, Write}, net::{SocketAddr, TcpListener, TcpStream}, path::PathBuf,
         process::{Child, Command, Stdio}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
@@ -2554,11 +2566,12 @@ fn with_messages_server(test: impl FnOnce(&dyn Fn(&str, &serde_json::Value) -> S
         fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
     }
 
-    fn request(addr: SocketAddr, method: &str, path: &str, body: &str, timeout: Duration) -> io::Result<String> {
+    fn request(addr: SocketAddr, method: &str, path: &str, key: &str, body: &str, timeout: Duration) -> io::Result<String> {
         let mut c = TcpStream::connect_timeout(&addr, timeout)?;
         c.set_read_timeout(Some(timeout))?;
         c.set_write_timeout(Some(timeout))?;
-        write!(c, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())?;
+        let key = if key.is_empty() { String::new() } else { format!("Authorization: Bearer {key}\r\n") };
+        write!(c, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{key}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())?;
         let mut reply = String::new();
         c.read_to_string(&mut reply)?;
         Ok(reply)
@@ -2571,7 +2584,7 @@ fn with_messages_server(test: impl FnOnce(&dyn Fn(&str, &serde_json::Value) -> S
     let (addr, _child) = (1..=3).find_map(|attempt| {
         let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let mut child = TestChild(Command::new(env!("CARGO_BIN_EXE_rustystrata"))
-            .args(["serve", "--model", "test.gguf", "--models-dir", ".", "--addr", &addr.to_string(), "--ctx", "4096", "--threads", "2"])
+            .args(["serve", "--model", "test.gguf", "--models-dir", ".", "--addr", &addr.to_string(), "--ctx", "4096", "--threads", "2"]).args(args)
             .current_dir(&dir.0).env("XDG_DATA_HOME", &dir.0).env("XDG_CACHE_HOME", &dir.0).env("RAYON_NUM_THREADS", "2")
             .env_remove("STRATA_API_KEY").env("NO_COLOR", "1").stdout(Stdio::null())
             .stderr(fs::File::create(&log).unwrap()).spawn().unwrap());
@@ -2581,7 +2594,7 @@ fn with_messages_server(test: impl FnOnce(&dyn Fn(&str, &serde_json::Value) -> S
                 assert!(attempt < 3, "test server exited with {status}:\n{}", server_log());
                 return None;
             }
-            if let Ok(reply) = request(addr, "GET", "/health", "", Duration::from_millis(250))
+            if let Ok(reply) = request(addr, "GET", "/health", "", "", Duration::from_millis(250))
                 && let Some((head, body)) = reply.split_once("\r\n\r\n")
                 && head.starts_with("HTTP/1.1 200 ")
                 && let Ok(v) = serde_json::from_str::<Value>(body)
@@ -2594,14 +2607,59 @@ fn with_messages_server(test: impl FnOnce(&dyn Fn(&str, &serde_json::Value) -> S
         panic!("test server on {addr} did not become healthy:\n{}", server_log());
     }).unwrap();
 
-    let post = |path: &str, body: &Value| {
-        let reply = request(addr, "POST", path, &body.to_string(), Duration::from_secs(15))
-            .unwrap_or_else(|e| panic!("{path}: {e}\n{}", server_log()));
-        let (head, body) = reply.split_once("\r\n\r\n").unwrap_or_else(|| panic!("{path}: {reply:?}"));
-        assert!(head.starts_with("HTTP/1.1 200 "), "{path}: {}\n{body}", head.lines().next().unwrap_or_default());
-        body.to_owned()
-    };
-    test(&post);
+    test(&|method, path, key, body| request(addr, method, path, key, body, Duration::from_secs(15))
+        .unwrap_or_else(|e| panic!("{path}: {e}\n{}", server_log())), &dir.0);
+}
+
+/// What the monitor does on a CPU model: `u`, its polling, `l`, and the chat that loads the model again.
+#[test]
+fn an_unloaded_model_comes_back_with_the_same_settings() {
+    const KEY: &str = "root-0123456789abcdef";
+    const CHAT: &str = r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":3}"#;
+    with_tiny_server(&["--api-key", KEY, "--temp", "0", "--cache-ram", "7", "--repeat-penalty", "1.1", "--max-tokens", "50"], |request, dir| {
+        let json = |method: &str, path: &str, body: &str| {
+            let reply = request(method, path, KEY, body);
+            let (head, body) = reply.split_once("\r\n\r\n").unwrap();
+            (head[9..12].to_string(), serde_json::from_str::<serde_json::Value>(body).unwrap())
+        };
+        let unloaded = || request("GET", "/health", "", "").contains(r#""unloaded":true"#);
+        let chat = || { let (status, v) = json("POST", "/v1/chat/completions", CHAT); assert_eq!(status, "200", "{v}"); v["choices"].clone() };
+        let settings = || (json("GET", "/props", "").1, json("GET", "/api/models", "").1);
+        let log = || std::fs::read_to_string(dir.join("server.log")).unwrap();
+        let loads = || log().matches("loading test.gguf").count();
+        let (start, reply) = (settings(), chat());
+
+        for key in ["", "wrong"] {
+            for path in ["/api/unload", "/api/load"] { assert!(request("POST", path, key, "{}").starts_with("HTTP/1.1 401"), "{path}"); }
+        }
+        assert!(!unloaded());
+        for _ in 0..3 {
+            assert_eq!(json("POST", "/api/unload", "{}").0, "200");
+            let before = loads();
+            for _ in 0..10 {
+                let (status, v) = json("GET", "/api/stats", "");
+                assert_eq!((status.as_str(), &v["unloaded"], &v["loading"]), ("200", &true.into(), &false.into()));
+            }
+            for key in ["", "wrong"] { assert!(request("POST", "/v1/chat/completions", key, CHAT).starts_with("HTTP/1.1 401")); }
+            assert!(unloaded() && loads() == before);
+
+            assert_eq!(chat(), reply);
+            assert_eq!((settings(), loads()), (start.clone(), before + 1));
+            assert_eq!(json("POST", "/api/unload", "{}").0, "200");
+            let (status, v) = json("POST", "/api/load", "{}");
+            assert_eq!((status.as_str(), &v["loaded"]), ("200", &"test".into()));
+            assert_eq!((settings(), loads()), (start.clone(), before + 2));
+            assert_eq!((json("POST", "/api/load", "{}").0.as_str(), loads()), ("200", before + 2));
+        }
+
+        // The file can only be moved once nothing maps it. A load that fails leaves the model to the next chat.
+        assert_eq!(json("POST", "/api/unload", "{}").0, "200");
+        std::fs::rename(dir.join("test.gguf"), dir.join("away")).unwrap();
+        assert_eq!(json("POST", "/api/load", "{}").0, "500");
+        assert!(unloaded());
+        std::fs::rename(dir.join("away"), dir.join("test.gguf")).unwrap();
+        assert_eq!((chat(), settings()), (reply, start));
+    });
 }
 
 #[test]

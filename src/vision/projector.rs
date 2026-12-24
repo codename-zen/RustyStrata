@@ -1061,6 +1061,9 @@ pub fn use_gpu(kind: Option<String>, device: usize, margin: usize) {
     }
 }
 
+/// Closes the encoder's GPU, which keeps memory after an image. The next image opens it again.
+pub fn release_gpu() { GPU.lock().unwrap_or_else(|e| e.into_inner()).backend = None; }
+
 /// Whether GPU vision encoding is enabled (`use_gpu` was called and `STRATA_VISION_CPU` is not set).
 pub fn gpu_enabled() -> bool { GPU_ENABLED.load(Relaxed) }
 

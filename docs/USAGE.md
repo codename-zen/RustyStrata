@@ -53,7 +53,7 @@ is out. Without a release they print nothing. `STRATA_NO_UPDATE_CHECK=1` turns t
 ### Monitor
 
 `rustystrata monitor` shows a server that is already running: what it does now, its speed, the graphics card, memory,
-and the latest requests. It only reads. Closing it never affects the server.
+and the latest requests. Closing it never affects the server.
 
 ```sh
 rustystrata monitor --api-key-file key.txt
@@ -65,6 +65,15 @@ rustystrata monitor --api-key-file key.txt
 | `--api-key-file PATH` | `$STRATA_API_KEY` | File with the server's admin key. Not needed when the server has no key. |
 
 `q` or Ctrl+C quits, Space freezes the screen. If the server stops, the monitor says so and connects again by itself.
+
+`u` unloads the model, for example before a game: its GPU memory and RAM are free, and the server stays up. `l` loads it
+again with the settings it had. The footer shows the one that applies now. They use the server's admin key, as the rest of
+the monitor does.
+
+- A running reply is not cut off: the model is unloaded after it, and after the requests that were already waiting.
+- The next chat request loads the model again by itself, so close a program that keeps sending them. Watching never loads it.
+- If loading fails, for example because a game uses the card, the monitor says why and the model stays unloaded. The next
+  chat request or `l` tries again.
 
 - It asks the server twice a second while a reply is made and every two seconds otherwise.
 - A value that the server or the computer does not offer shows as `n/a`. GPU load needs Windows, and GPU temperature and power
@@ -552,6 +561,8 @@ is not checked: one model is loaded at a time). A server with a key also takes a
 takes only JSON, so another web page cannot send it from the browser. Requests already running finish first. The
 reply comes after the model is freed: `{"status":"ok","success":true,"unloaded":true,"model":"<name>"}`, with
 `"model":null` when no model was loaded. The next chat request loads the model again, also without `--auto-unload`.
+`POST /api/load` with `{}` loads it without a chat request, with the settings it had. If that fails, the model stays
+unloaded and the next chat request tries again.
 
 ### Request fields
 

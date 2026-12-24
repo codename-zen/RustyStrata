@@ -1,4 +1,5 @@
-//! What a running server says about itself, over `GET /api/stats` and `/health`.
+//! What a running server says about itself, over `GET /api/stats` and `/health`, and the two requests that change it.
+use super::state::Action;
 use anyhow::{Context, ensure};
 use serde::Deserialize;
 use std::path::Path;
@@ -123,6 +124,18 @@ impl Server {
             (401 | 403, _) => Err(if self.key.is_some() { Failure::KeyRefused } else { Failure::KeyMissing }),
             _ => Err(Failure::NotStrata),
         }
+    }
+
+    /// Answered once it is done. An unload waits for the running replies, so this has no time limit.
+    pub fn act(&self, action: Action) -> Result<(), String> {
+        let path = match action { Action::Unload => "/api/unload", Action::Load => "/api/load" };
+        let mut r = self.agent.post(format!("{}{path}", self.url)).config().timeout_global(None).build().content_type("application/json");
+        if let Some(k) = &self.key { r = r.header("Authorization", format!("Bearer {k}")); }
+        let mut r = r.send("{}").map_err(|_| "no answer from the server")?;
+        if r.status().is_success() { return Ok(()); }
+        let body = r.body_mut().read_to_string().unwrap_or_default();
+        let said = serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| v["error"]["message"].as_str().map(String::from));
+        Err(said.unwrap_or_else(|| format!("the server answered {}", r.status())))
     }
 
     /// Requests that are open on the server: read, answered or waiting.
