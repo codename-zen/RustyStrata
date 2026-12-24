@@ -306,6 +306,9 @@ The third row also sets `--chunk 2048`, which halves Qwen4's prefill buffers (11
 extra experts. Qwen4's sparse attention gains at every depth. Qwen3.6's dense attention loses 8% after a short prompt
 and 55% at 28K: its CPU attention reads all 28K rows of each of its 10 attention layers every token.
 
+On Vulkan with an RX 9070 XT 16 GB, Qwen4 at 256K of `q8` writes 13% to 31% faster this way at the same GPU peak:
+[QWEN4_SPEED_AND_MEMORY.md](QWEN4_SPEED_AND_MEMORY.md).
+
 ### Sampling
 
 The defaults are the GGUF's own `general.sampling.*` values (llama.cpp's keys: `top_k`, `top_p`, `min_p`, `temp`,

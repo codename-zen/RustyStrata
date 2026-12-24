@@ -98,6 +98,9 @@ Measured on 23 December 2026 with an RX 9070 XT 16 GB, Ryzen 7 9700X, 32 GB RAM,
 - All three found a fact near the start of the 60K prompt and made streamed OpenAI and Anthropic tool calls.
 - The `16gb` profile has since got [`copy_drafts`](../docs/COPY_DRAFTS.md), which writes edits and quotes about 20% to 40%
   faster and needs about 220 MB more: 11623 MB with the largest image. The table was measured without it.
+- Since 24 December the `16gb` profile keeps the KV cache in RAM and holds more experts on the card, at the same peak.
+  A new 60K prompt starts to answer after about 22 s instead of 51 s, and writing is 6% to 28% faster.
+  See [Qwen4: speed and memory](../docs/QWEN4_SPEED_AND_MEMORY.md).
 - GPU memory is what Windows counts for the server process, read every 20 to 40 ms. 1 GB is 1024 MB.
 - The RAM includes pages of the model file, which Windows can take back when another program needs them.
   It does not include the KV cache in RAM (0.8 GB with the `8gb` profile), which Windows lists as shared GPU memory.

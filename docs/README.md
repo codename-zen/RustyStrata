@@ -11,6 +11,7 @@ The quick start and the headline numbers are in the [README](../README.md).
 - [HOSTING.md](HOSTING.md): running a server for other people (keys, TLS, systemd, usage log).
 - [CALIBRATION.md](CALIBRATION.md): `rustystrata calibrate` and the file it writes.
 - [COPY_DRAFTS.md](COPY_DRAFTS.md): `--copy-drafts`, faster replies that repeat text of the chat, with measurements.
+- [QWEN4_SPEED_AND_MEMORY.md](QWEN4_SPEED_AND_MEMORY.md): KV cache in RAM, faster prompts and less RAM for Qwen4 on a 16 GB AMD card, with measurements and what did not help.
 - [VISION.md](VISION.md): image input.
 - [LORA.md](LORA.md): LoRA and abliteration adapters.
 - [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md): every GPU tried so far.

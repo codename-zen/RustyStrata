@@ -1,7 +1,8 @@
 #version 460
 // Prompt attention over the cells QSA selected, for heads of 256 dims: the cost of a query stays the same however long the
-// prompt is, where attn_prefill_256 walks every earlier position under a mask. The place of attn_prefill_gather in
-// kernels.cu, on 16 x 16 x 16 cooperative matrices with the element layout of attn_cm.glsl. Workgroup (t, g): query t and
+// prompt is, where attn_prefill_256 walks every earlier position under a mask. As attn_prefill_gather_wmma in
+// kernels.cu, whose design is that of hipfire's indexed_attention_gathered_wmma_f16_gfx1201 (Apache-2.0), on 16 x 16 x 16
+// cooperative matrices with the element layout of attn_cm.glsl. Workgroup (t, g): query t and
 // the up to 16 heads of K/V head g. Row t of sel holds a count and that many cells (qsa_select), or -1 for all positions
 // up to the query's own. Of each TK cells a subgroup scores 16 on whole K rows, then sums 64 dims of V over all of them.
 #extension GL_KHR_cooperative_matrix : require
