@@ -1956,7 +1956,8 @@ impl Backend for Vk {
             return Ok(None);
         }
         let fin = [0, 1, if k > 32 { 2048 } else { 1024 }];
-        if spv_smem::shared_bytes("topk_rows", &fin, 0)? > self.0.smem_limit { return Ok(None); }
+        // Only the larger one can be too much for a device. Working its size out costs time in every sampled step.
+        if k > 32 && self.0.smem_limit < 17 << 10 { return Ok(None); }
         let out = self.1.addr();
         let part = out + PART_OFF as u64;
         self.run("topk_rows", &[0, 0], [PARTS, rows, 1], &[&x, &part, &out, &(n as u32), &(k as u32)])?;

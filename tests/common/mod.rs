@@ -31,7 +31,8 @@ pub fn mmproj_path() -> Option<std::path::PathBuf> {
     s
 }
 
-/// Held by tests that load the whole model on the GPU: two at once do not fit in 12 GB.
+/// Held by tests that load the whole model on the GPU: two at once do not fit in 12 GB. Tests that record a graph and those beside them
+/// hold it too: HIP refuses other work while one records.
 pub fn gpu_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())

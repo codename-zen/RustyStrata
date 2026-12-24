@@ -2,6 +2,7 @@ mod common;
 
 #[test]
 fn memory_ops_round_trip() {
+    let _g = common::gpu_lock();
     for (bk, g) in common::backends() {
         eprintln!("backend {bk}");
         let a = g.zeros::<f32>(8).unwrap();
@@ -30,6 +31,7 @@ fn memory_ops_round_trip() {
 /// round-trips through `htod`/`dtoh`.
 #[test]
 fn host_cache_gpu_reads_round_trip() {
+    let _g = common::gpu_lock();
     for (bk, g) in common::backends() {
         let len = 1 << 20;
         let Ok(b) = g.alloc_host_gpu_reads(len) else { eprintln!("{bk}: no host allocation"); continue };
@@ -64,6 +66,7 @@ fn memset_clears_past_4_gib() {
 /// cuEventElapsedTime_v2 (driver 570 and newer), which panicked on driver 550.
 #[test]
 fn device_timer_reads_back() {
+    let _g = common::gpu_lock();
     for (bk, g) in common::backends() {
         let Some(mut t) = g.device_timer().unwrap() else { continue };
         let a = g.zeros::<f32>(1 << 20).unwrap();
@@ -76,6 +79,7 @@ fn device_timer_reads_back() {
 
 #[test]
 fn large_copies_round_trip() {
+    let _g = common::gpu_lock();
     for (bk, g) in common::backends() {
         eprintln!("backend {bk}");
         let v: Vec<u32> = (0..20u32 << 20).map(|i| i.wrapping_mul(2654435761)).collect(); // 80 MB, past one staging chunk
@@ -89,6 +93,7 @@ fn large_copies_round_trip() {
 
 #[test]
 fn graph_records_once_and_replays() {
+    let _g = common::gpu_lock();
     for (bk, g) in common::backends() {
         eprintln!("backend {bk}");
         if std::env::var_os("STRATA_NO_GRAPH").is_some() { return; }
@@ -109,6 +114,7 @@ fn graph_records_once_and_replays() {
 
 #[test]
 fn host_mailbox_is_shared_with_kernels() {
+    let _g = common::gpu_lock();
     for (bk, g) in common::backends() {
         eprintln!("backend {bk}");
         let (mb, host) = g.host_mailbox(4).unwrap();
@@ -198,6 +204,7 @@ fn glsl_tables_are_fresh() {
 
 #[test]
 fn batched_quantized_gemm_uses_prepared_x() {
+    let _g = common::gpu_lock();
     use rustystrata::backend::SAME_X;
     use rustystrata::quant::GgmlType;
     use rustystrata::weights::Tensor;
@@ -241,6 +248,7 @@ fn batched_quantized_gemm_uses_prepared_x() {
 #[test]
 #[ignore]
 fn gemm_speed() {
+    let _g = common::gpu_lock();
     use rustystrata::backend::BATCHED;
     use rustystrata::quant::GgmlType;
     use rustystrata::weights::Tensor;
@@ -284,6 +292,7 @@ fn gemm_speed() {
 
 #[test]
 fn pin_host_rw_dtoh_async_and_beside_active_roundtrip() {
+    let _g = common::gpu_lock();
     for (bk, g) in common::backends() {
         let len = 1 << 20; // 1 MiB (> RING_MIN so htod exercises host_is_pinned)
         let src: Vec<u8> = (0..len).map(|i: usize| (i.wrapping_mul(31) ^ (i >> 8)) as u8).collect();
@@ -322,6 +331,7 @@ fn pin_host_rw_dtoh_async_and_beside_active_roundtrip() {
 
 #[test]
 fn dflash_capture_interleaves_layers_across_tiles() {
+    let _g = common::gpu_lock();
     for (bk, g) in common::backends() {
         let (n, nt, tile, layers) = (259, 11, 3, 5);
         for hc in [0usize, 4] {
@@ -354,6 +364,7 @@ fn dflash_capture_interleaves_layers_across_tiles() {
 // mapping valid, and dropping the last must allow the driver to register the range again.
 #[test]
 fn cuda_arena_registration_is_shared() {
+    let _g = common::gpu_lock();
     let data = vec![37u8; 1 << 20];
     let p = data.as_ptr() as usize;
     for (bk, first) in common::backends() {
