@@ -286,12 +286,23 @@ unsafe fn copy_nt(src: *const u8, dst: *mut u8, bytes: usize) {
     unsafe { std::ptr::copy_nonoverlapping(src, dst, bytes) }
 }
 
-/// The ways an expert can get to the card: how fast the CPU fills staging memory or the card's own, how fast the copy
-/// engine reads, and whether it can read the pages of a mapped file with no copy by the CPU.
+const PART: usize = 64 << 20;
+fn bytes(n: usize) -> Vec<u8> { (0..n).map(|i| (i ^ i >> 13) as u8).collect() }
+
+/// GB/s of the copy engine (without one, of the queue).
+fn copy(g: &Gpu, from: vk::Buffer, to: vk::Buffer, bytes: usize) -> anyhow::Result<f64> {
+    let mut v = (0..7).map(|_| Ok(g.run(g.transfer.is_some(), false, |cb| unsafe {
+        g.stamp(cb, 0);
+        g.dev.cmd_copy_buffer(cb, from, to, &[vk::BufferCopy::default().size(bytes as u64)]);
+        g.stamp(cb, 1);
+    })?.gpu())).collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(bytes as f64 / median(&mut v[2..]) / 1e9)
+}
+
+/// How fast the CPU fills staging memory or the card's own, and how fast the copy engine reads.
 pub fn upload(g: &Gpu) -> anyhow::Result<()> {
-    const PART: usize = 64 << 20;
     let eng = engine_usage(g);
-    let src: Vec<u8> = (0..4 * PART).map(|i| (i ^ i >> 13) as u8).collect();
+    let src = bytes(4 * PART);
     let staging = g.host(PART, eng)?;
     let bar = g.mem(PART, eng, BAR)?;
     for (dst, name) in [(Some(&staging), "RAM for the copy engine"), (bar.as_ref(), "the card's memory")] {
@@ -312,23 +323,25 @@ pub fn upload(g: &Gpu) -> anyhow::Result<()> {
             println!("{line} GB/s");
         }
     }
+    let vram = g.vram(PART, eng)?;
+    println!("the copy engine reads staging memory at {:.1} GB/s", copy(g, staging.buf, vram.buf, PART)?);
+    Ok(())
+}
+
+/// Whether the copy engine can read the pages of a mapped file, with no copy by the CPU. The import is a call into the
+/// kernel that nothing can stop from outside, so this one runs only when it is named, and starts with 64 KB.
+pub fn filepages(g: &Gpu) -> anyhow::Result<()> {
+    let eng = engine_usage(g);
+    let src = bytes(PART);
     let (vram, back) = (g.vram(PART, eng)?, g.host(PART, eng)?);
-    let copy = |from: vk::Buffer, to: vk::Buffer, bytes: usize| -> anyhow::Result<f64> {
-        let mut v = (0..7).map(|_| Ok(g.run(g.transfer.is_some(), false, |cb| unsafe {
-            g.stamp(cb, 0);
-            g.dev.cmd_copy_buffer(cb, from, to, &[vk::BufferCopy::default().size(bytes as u64)]);
-            g.stamp(cb, 1);
-        })?.gpu())).collect::<anyhow::Result<Vec<_>>>()?;
-        Ok(bytes as f64 / median(&mut v[2..]) / 1e9)
-    };
-    println!("the copy engine reads staging memory at {:.1} GB/s", copy(staging.buf, vram.buf, PART)?);
     let Some(ext) = &g.import else { println!("this driver cannot import host memory"); return Ok(()) };
     let path = std::env::temp_dir().join(format!("rdna4-probe-{}.bin", std::process::id()));
     std::fs::write(&path, &src[..PART])?;
     let r = (|| -> anyhow::Result<()> {
         let map = unsafe { memmap2::Mmap::map(&std::fs::File::open(&path)?) }?;
         ensure!(map.iter().step_by(4096).map(|&b| u64::from(b)).sum::<u64>() > 0, "an empty file");
-        for bytes in [1usize << 20, PART] {
+        for bytes in [64usize << 10, 1 << 20, 8 << 20, PART] {
+            println!("importing {} KB of a mapped file", bytes >> 10);
             let kind = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
             let t = Instant::now();
             let mut props = vk::MemoryHostPointerPropertiesEXT::default();
@@ -342,12 +355,12 @@ pub fn upload(g: &Gpu) -> anyhow::Result<()> {
             let m = unsafe { g.dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(bytes as u64).memory_type_index(types.trailing_zeros()).push_next(&mut imp), None) }.context("the driver refuses to import a mapped file")?;
             unsafe { g.dev.bind_buffer_memory(buf, m, 0) }?;
             let took = t.elapsed();
-            let rate = copy(buf, vram.buf, bytes)?;
-            copy(vram.buf, back.buf, bytes)?;
+            let rate = copy(g, buf, vram.buf, bytes)?;
+            copy(g, vram.buf, back.buf, bytes)?;
             let same = !back.ptr.is_null() && unsafe { std::slice::from_raw_parts(back.ptr, bytes) } == &src[..bytes];
             let t = Instant::now();
             unsafe { g.dev.destroy_buffer(buf, None); g.dev.free_memory(m, None); }
-            println!("a mapped file, {} MB: import {:.0} us, the copy engine reads it at {rate:.1} GB/s, free {:.0} us, {}", bytes >> 20, took.as_secs_f64() * 1e6, t.elapsed().as_secs_f64() * 1e6,
+            println!("  {} KB: import {:.0} us, the copy engine reads it at {rate:.1} GB/s, free {:.0} us, {}", bytes >> 10, took.as_secs_f64() * 1e6, t.elapsed().as_secs_f64() * 1e6,
                 if same { "the same bytes" } else { "WRONG bytes" });
         }
         Ok(())

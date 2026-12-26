@@ -1,8 +1,8 @@
 //! Small measurements of an AMD RDNA 4 card through Vulkan, for the open questions in `docs/RDNA4.md`.
 //!
-//! `cargo run --release --example rdna4_probe -- [barrier|submit|mailbox|clock|lds|read|upload ...] [--graphics] [--normal]`
+//! `cargo run --release --example rdna4_probe -- [barrier|submit|mailbox|clock|lds|read|upload|filepages ...] [--graphics] [--normal]`
 //!
-//! Without a name all of them run, in about a minute. They need 0.9 GB of the card and 0.4 GB of RAM, and no other
+//! Without a name all but `filepages` run, in about a minute. They need 0.9 GB of the card and 0.4 GB of RAM, and no other
 //! program should use the card. `--graphics` takes the graphics queue instead of the compute one, `--normal` the
 //! normal priority instead of low. Every dispatch is short and every wait ends, so a wrong result cannot hang the PC.
 //! The shaders: `glslc --target-env=vulkan1.3 -O -o x.spv x.comp`.
@@ -13,10 +13,10 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |f: &str| args.iter().any(|a| a == f);
     let g = gpu::Gpu::new(flag("--graphics"), !flag("--normal"))?;
-    let all: [(&str, fn(&gpu::Gpu) -> anyhow::Result<()>); 7] = [("barrier", probes::barrier), ("submit", probes::submit), ("mailbox", probes::mailbox),
-        ("clock", probes::clock), ("lds", probes::lds), ("read", probes::read), ("upload", probes::upload)];
+    let all: [(&str, fn(&gpu::Gpu) -> anyhow::Result<()>); 8] = [("barrier", probes::barrier), ("submit", probes::submit), ("mailbox", probes::mailbox),
+        ("clock", probes::clock), ("lds", probes::lds), ("read", probes::read), ("upload", probes::upload), ("filepages", probes::filepages)];
     let named = all.iter().any(|(n, _)| flag(n));
-    for (n, f) in all.iter().filter(|(n, _)| !named || flag(n)) {
+    for (n, f) in all.iter().filter(|(n, _)| if named { flag(n) } else { *n != "filepages" }) {
         println!("\n== {n}");
         let t = std::time::Instant::now();
         if let Err(e) = f(&g) { println!("{n}: {e:#}"); }

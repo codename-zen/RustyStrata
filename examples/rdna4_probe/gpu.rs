@@ -1,5 +1,5 @@
 //! The little Vulkan the probes need. Buffers and pipelines live until the program ends.
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use ash::vk;
 use std::time::{Duration, Instant};
 
@@ -175,7 +175,7 @@ impl Gpu {
         let i = on_transfer as usize;
         let queue = if on_transfer { self.transfer.context("no transfer queue")?.1 } else { self.queue };
         unsafe {
-            self.dev.reset_command_pool(self.pools[i], vk::CommandPoolResetFlags::RELEASE_RESOURCES)?;
+            self.dev.reset_command_pool(self.pools[i], vk::CommandPoolResetFlags::empty())?;
             self.dev.reset_query_pool(self.queries, 0, 64);
             let cb = self.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pools[i]).command_buffer_count(1))?[0];
             self.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
@@ -186,7 +186,11 @@ impl Gpu {
             let answered = host();
             let t = Instant::now();
             while !self.dev.get_fence_status(self.fence)? {
-                ensure!(t.elapsed() < Duration::from_secs(8), "the GPU did not finish in 8 s");
+                if t.elapsed() > Duration::from_secs(8) {
+                    // Nothing that follows could be trusted, and the work may still run: the driver ends it with the process.
+                    println!("the GPU did not finish in 8 s: stopped");
+                    std::process::exit(3);
+                }
                 if sleep { let _ = self.dev.wait_for_fences(&[self.fence], true, 1_000_000_000); } else { std::hint::spin_loop(); }
             }
             let seen = self.now();
