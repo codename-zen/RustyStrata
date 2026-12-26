@@ -213,6 +213,8 @@ On the NVMe drive of this PC the 16 rows took, without the GPU [M]:
 | One call for each page | 1.50 ms |
 | One call for all pages | 0.22 ms |
 
+A prompt asks for the rows of 256 tokens together: 34 ms with one call, 415 ms with a call for each page [M].
+
 ### One prompt chunk of 2048 tokens
 
 About 706 ms at 2900 tok/s [M].
