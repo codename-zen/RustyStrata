@@ -867,6 +867,7 @@ pub struct GpuModel<'a> {
     saved_ple_prev: [i64; 2],
     /// `ple_prev` before the last forward and that forward's tokens, for `rollback`.
     ple_undo: ([i64; 2], Vec<u32>),
+    ple_ahead: crate::ple_ahead::PleAhead,
     /// Scratch activations by name.
     bufs: HashMap<&'static str, Buf>,
     x: Buf,
@@ -2105,7 +2106,8 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         if c.is_moe() { crate::weights::trim_working_set() } else { crate::weights::trim_model_on_card() }
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, copy: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        let ple_ahead = crate::ple_ahead::PleAhead::new(ple_ring.is_some() && range.start == 0);
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, ple_ahead, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, copy: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] }, win, gemm_r,
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -4978,6 +4980,7 @@ impl<'a> GpuModel<'a> {
         if k == 0 || adaptive && h.adapt_skip > 0 {
             if k > 0 { h.adapt_skip -= 1; }
             let hid = self.row_ptr(row + 1 - nf);
+            self.ple_ahead.ask(self.m, self.ple_prev, &[t], 0);
             self.mtp_run(&first, hid, false)?;
             self.tail_mut().mtp.as_mut().unwrap().pos = hp + 1;
             let next = if smp.temp <= 0.0 {
@@ -4991,6 +4994,8 @@ impl<'a> GpuModel<'a> {
         let mut toks = vec![t];
         let mut hid = self.row_ptr(row + 1 - nf);
         for i in 0..k_eff {
+            // The verify after the drafts reads their n-gram rows: the drive brings them while the head runs.
+            self.ple_ahead.ask(self.m, self.ple_prev, &toks, i);
             let d = if i == 0 { self.mtp_run(&first, hid, true)? } else { self.mtp_run(&toks[i..=i], hid, true)? };
             hid = self.tail().mtp.as_ref().unwrap().x.addr() + 4 * ((if i == 0 { nf } else { 1 } - 1) * self.row_width()) as u64;
             toks.push(d);
@@ -5132,6 +5137,11 @@ impl<'a> GpuModel<'a> {
 
     /// Verify `draft` after `t` in one forward, with the MTP head kept in step.
     fn verify_copied(&mut self, t: u32, row: usize, draft: &[u32], smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
+        let m = draft.len();
+        let mut toks = Vec::with_capacity(1 + m);
+        toks.push(t);
+        toks.extend_from_slice(draft);
+        self.ple_ahead.ask(self.m, self.ple_prev, &toks, 0);
         // Advance the draft head over [pend.., t] using previous main hidden states before `verify` overwrites them.
         let hp = if let Some(h) = self.tail_mut().mtp.as_mut() {
             let mut first = std::mem::take(&mut h.pend);
@@ -5144,10 +5154,6 @@ impl<'a> GpuModel<'a> {
             hp
         } else { 0 };
 
-        let m = draft.len();
-        let mut toks = Vec::with_capacity(1 + m);
-        toks.push(t);
-        toks.extend_from_slice(draft);
         let start = self.pos;
         let (n, next) = if smp.temp <= 0.0 {
             self.verify_greedy(&toks, |am| (0..m).take_while(|&i| am[i] == toks[i + 1]).count())?

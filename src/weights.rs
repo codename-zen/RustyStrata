@@ -588,9 +588,13 @@ pub fn leave_working_set(ranges: Vec<(usize, usize)>) {
 }
 
 /// Starts reading mapped bytes p..p + n into the page cache without waiting (MADV_WILLNEED).
-pub fn will_need(p: usize, n: usize) {
-    // Windows has no madvise: PrefetchVirtualMemory (Windows 8+) queues the reads of the whole range at once. Without
-    // it the model on a hard disk was read a page fault at a time while it decoded.
+pub fn will_need(p: usize, n: usize) { will_need_all(&[(p, n)]) }
+
+/// `will_need` of many ranges (address, bytes) at once, so that the drive reads them side by side.
+pub fn will_need_all(rs: &[(usize, usize)]) {
+    // Windows has no madvise: PrefetchVirtualMemory (Windows 8+) queues the reads of all ranges at once and waits for
+    // them. Without it the model on a hard disk was read a page fault at a time while it decoded, and with a call for
+    // every page the 16 n-gram rows of a token took 1.5 ms instead of 0.2.
     #[cfg(windows)]
     {
         #[repr(C)]
@@ -599,13 +603,13 @@ pub fn will_need(p: usize, n: usize) {
             fn GetCurrentProcess() -> isize;
             fn PrefetchVirtualMemory(p: isize, count: usize, ranges: *const Range, flags: u32) -> i32;
         }
-        let r = Range { va: p & !4095, n: p + n - (p & !4095) };
-        unsafe { PrefetchVirtualMemory(GetCurrentProcess(), 1, &r, 0) };
+        let rs: Vec<Range> = rs.iter().map(|&(p, n)| Range { va: p & !4095, n: p + n - (p & !4095) }).collect();
+        if !rs.is_empty() { unsafe { PrefetchVirtualMemory(GetCurrentProcess(), rs.len(), rs.as_ptr(), 0) }; }
     }
     // One call reads at most one readahead window and silently skips the rest of its range (16 MB steps on a 4 MB
     // window read 25% of a file). The window is read_ahead_kb, 128 KB unless the system or the file system raised it.
     #[cfg(not(windows))]
-    {
+    for &(p, n) in rs {
         let (mut a, end) = (p & !4095, p + n);
         while a < end {
             let l = (end - a).min(128 << 10);
@@ -1193,7 +1197,7 @@ pub struct Prefetch { tx: Option<std::sync::mpsc::Sender<Vec<(usize, usize)>>>, 
 impl Prefetch {
     pub fn start() -> Prefetch {
         let (tx, rx) = std::sync::mpsc::channel::<Vec<(usize, usize)>>();
-        let th = std::thread::spawn(move || for rs in rx { for (p, n) in rs { will_need(p, n); } });
+        let th = std::thread::spawn(move || for rs in rx { will_need_all(&rs) });
         Prefetch { tx: Some(tx), th: Some(th) }
     }
     /// (address, bytes) ranges of mapped weights.

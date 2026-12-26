@@ -48,6 +48,7 @@ pub mod nemochonk;
 pub mod inkling2;
 pub mod ngram;
 pub mod draft_policy;
+mod ple_ahead;
 pub mod raon;
 pub mod muse_glimmer;
 pub mod kv_turbo;
