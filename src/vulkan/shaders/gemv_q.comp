@@ -17,6 +17,8 @@ layout(constant_id = 5) const uint NT = 1;
 // SPLIT subgroups share one row (8 / SPLIT rows per workgroup, each taking every SPLIT-th super-block): few-row matrices then
 // fill the GPU. 1 keeps the CUDA summation order; more changes the float rounding slightly (the host asks for it by size).
 layout(constant_id = 6) const uint SPLIT = 1;
+// Not 0: the rows of the first matrix are stored as silu(y * SILU), what hc_silu makes of them.
+layout(constant_id = 7) const float SILU = 0.0;
 shared float gq_red[8 * NT];
 
 void sb_step(F32 xd, U8 w, uint row, uint lane, uint s, bool full, inout precise float acc[NT]) {
@@ -30,6 +32,12 @@ void sb_step(F32 xd, U8 w, uint row, uint lane, uint s, bool full, inout precise
         acc[t] = fma(d * dx, float(dot), acc[t]);
         if (MIN) acc[t] = fma(-(m * dx), float(sx), acc[t]);  // types with a min
     }
+}
+
+// Row sum a as it is stored: times the matrix scale, then the silu.
+float out_y(float a, float sc, bool sec) {
+    precise float y = a * sc, z = y * SILU;
+    return SILU != 0.0 && !sec ? silu(z) : y;
 }
 
 void main() {
@@ -66,7 +74,7 @@ void main() {
     if (SPLIT == 1) {
         [[unroll]] for (uint t = 0; t < NT; t++) {
             float a = warp_sum(acc[t]);
-            if (lane == 0) y.v[t * ys + lr] = a * sc;
+            if (lane == 0) y.v[t * ys + lr] = out_y(a, sc, sec);
         }
     } else {
         [[unroll]] for (uint t = 0; t < NT; t++) {
@@ -78,7 +86,7 @@ void main() {
             [[unroll]] for (uint t = 0; t < NT; t++) {
                 float a = 0.0;
                 for (uint k = 0; k < SPLIT; k++) a += gq_red[(WARP + k) * NT + t];
-                y.v[t * ys + lr] = a * sc;
+                y.v[t * ys + lr] = out_y(a, sc, sec);
             }
         }
     }

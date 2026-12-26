@@ -1,0 +1,63 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+#include "hc.glsl"
+// hc_write (plain streams), then rms_norm of every stream it wrote and quant_xq of the norm, in one dispatch with the
+// bits of the three. Workgroup = token t. The first pass only sums the squares of the new streams, the second computes
+// them again and stores them, so nothing a workgroup wrote is read back. out_ null: the streams stay as they are
+// (rms_norm_streams). clear: out[t] = 0 afterwards. q null: no quantized copy, else n is whole blocks of 32.
+layout(push_constant) uniform P { F32 r; F32 out_; F32 inj; F32 w; F32 o; U32 q; uint n; uint clear; float eps; } p;
+layout(constant_id = 1) const uint HC = 4;
+shared float sums[32 * HC];
+
+float stream(float r, float o, float g) { return uint64_t(p.out_) != 0 ? r + o * g : r; }
+
+void main() {
+    uint t = gl_WorkGroupID.x, rows = t * HC * p.n, ot = t * p.n;
+    bool add = uint64_t(p.out_) != 0;
+    float g[HC], s[HC];
+    [[unroll]] for (uint c = 0; c < HC; c++) {
+        g[c] = add ? 2.0 * sigmoid(fdiv(p.inj.v[t * HC + c], float(HC))) : 0.0;
+        s[c] = 0.0;
+    }
+    uint i = gl_LocalInvocationID.x;
+    // Four steps of loads in flight; each sum keeps rms_norm's order.
+    for (; i + 768 < p.n; i += 1024) {
+        float o[4], v[4 * HC];
+        [[unroll]] for (uint j = 0; j < 4; j++) o[j] = add ? p.out_.v[ot + i + 256 * j] : 0.0;
+        [[unroll]] for (uint c = 0; c < HC; c++) [[unroll]] for (uint j = 0; j < 4; j++) v[4 * c + j] = p.r.v[rows + c * p.n + i + 256 * j];
+        [[unroll]] for (uint c = 0; c < HC; c++) [[unroll]] for (uint j = 0; j < 4; j++) { float a = stream(v[4 * c + j], o[j], g[c]); s[c] += a * a; }
+    }
+    for (; i < p.n; i += 256) {
+        float o = add ? p.out_.v[ot + i] : 0.0;
+        [[unroll]] for (uint c = 0; c < HC; c++) { float a = stream(p.r.v[rows + c * p.n + i], o, g[c]); s[c] += a * a; }
+    }
+    // block_sum of every stream at once.
+    [[unroll]] for (uint c = 0; c < HC; c++) s[c] = warp_sum(s[c]);
+    if (LANE == 0) [[unroll]] for (uint c = 0; c < HC; c++) sums[c * 32 + WARP] = s[c];
+    barrier();
+    [[unroll]] for (uint c = 0; c < HC; c++) s[c] = fdiv(1.0, sqrt_(fdiv(warp_sum(LANE < NWARPS ? sums[c * 32 + LANE] : 0.0), float(p.n)) + p.eps));
+
+    F32 qd = F32(uint64_t(p.q) + gl_NumWorkGroups.x * HC * p.n);
+    for (i = gl_LocalInvocationID.x * 8; i < p.n; i += 2048) {
+        uint m = min(8, p.n - i);
+        float o[8], v[8 * HC];
+        [[unroll]] for (uint j = 0; j < 8; j++) o[j] = add && j < m ? p.out_.v[ot + i + j] : 0.0;
+        [[unroll]] for (uint c = 0; c < HC; c++) [[unroll]] for (uint j = 0; j < 8; j++) v[8 * c + j] = j < m ? p.r.v[rows + c * p.n + i + j] : 0.0;
+        [[unroll]] for (uint c = 0; c < HC; c++) {
+            uint at = c * p.n + i;
+            float a[8];
+            [[unroll]] for (uint j = 0; j < 8; j++) a[j] = stream(v[8 * c + j], o[j], g[c]);
+            if (add) [[unroll]] for (uint j = 0; j < 8; j++) if (j < m) p.r.v[rows + at + j] = a[j];
+            [[unroll]] for (uint j = 0; j < 8; j++) if (j < m) { a[j] = a[j] * s[c] * p.w.v[at + j]; p.o.v[rows + at + j] = a[j]; }
+            if (uint64_t(p.q) != 0) {
+                uint lo, hi; float d;
+                quant8(a, lo, hi, d);
+                p.q.v[(rows + at) / 4] = lo;
+                p.q.v[(rows + at) / 4 + 1] = hi;
+                if ((gl_LocalInvocationID.x & 3) == 0) qd.v[(rows + at) / 32] = d;
+            }
+        }
+        if (p.clear != 0) [[unroll]] for (uint j = 0; j < 8; j++) if (j < m) p.out_.v[ot + i + j] = 0.0;
+    }
+}
