@@ -842,6 +842,8 @@ impl GpuModel<'_> {
         let mut pp = Pp::new(&**g)?;
         pf_prof::lead((tl1 - tl0).as_secs_f64(), (tl2 - tl1).as_secs_f64());
         let pos0 = self.pos;
+        g.prof_scope(format_args!("prompt"));
+        g.prof_section("in");
         g.put(emb, &pf.slab, 0)?;
         if !pe.is_empty() { g.put(pe, &pf.slab, pf.lay.emb)?; }
         g.put(&[self.kv_row(self.pos) as i32, 0], &self.step_buf, 0)?;
@@ -1051,6 +1053,7 @@ impl GpuModel<'_> {
             }
             if dense.is_some() { rot(h, ne, 0, t)?; }
             pp.mark(&**g, pf_prof::PRE)?;
+            g.prof_section(if matches!(ly.mixer, Mixer::Delta { .. }) { "delta" } else { "attn" });
             match &ly.mixer {
                 Mixer::Delta { qkv, gate, beta, alpha, dt_bias, a, conv_w, norm, out, conv, s, .. } => {
                     let (eb, eg) = (at(l.e), at(l.e + n * nv));
@@ -1262,6 +1265,7 @@ impl GpuModel<'_> {
             }
             if dense.is_some() { rot(h, ne, 0, t)?; }
             pp.mark(&**g, pf_prof::POST)?;
+            g.prof_section("ffn");
             match &ly.ffn {
                 Ffn::Dense { gate, up, down, post } => {
                     g.gemm_dense(gate, t, hm, ne, at(l.ge), c.n_ff, bf)?;

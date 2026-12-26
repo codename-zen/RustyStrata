@@ -63,6 +63,7 @@ Environment variables. If one of them makes a problem go away, say which one in 
 | `STRATA_VK_GFX_QUEUE` | Runs on the graphics queue family, as earlier versions did, instead of a compute-only one (AMD's async compute). On the graphics queue a long prefill dispatch holds the desktop's frames back. |
 | `STRATA_VK_PRIORITY=low` | Runs the compute queue at low priority, so the desktop on the same GPU stays smooth (`medium`, `high` also work). Needs a driver with queue priorities. |
 | `STRATA_VK_SMEM_LIMIT=49152` | Treats the device as allowing this much workgroup shared memory. |
+| `STRATA_VK_PROF=1` | At the end of `bench` or `generate`, prints the GPU time of every kernel and what each wait consisted of. The timestamps add a little time to each kernel. `waits` prints only the waits, at almost no cost. |
 | `radv_device_coherent_memory=false` | Undoes the RADV option RustyStrata sets. RADV hides device-coherent memory on RDNA4 (RX 9000) without it. |
 
 - A card without cooperative matrices (RDNA2 and older) prints `prefill attention: tiled`.
