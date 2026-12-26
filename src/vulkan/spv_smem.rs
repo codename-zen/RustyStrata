@@ -317,8 +317,11 @@ mod tests {
         assert_eq!(shared_bytes("gemmi_dp", &[0, 21, 110, 0, 0], 0).unwrap(), 40960);  // IQ3_S: KS = 32
         // The COOP variant reads the IQ tables from the buffer too (a shared copy made it ask for 49168, 16 over 48 KB).
         assert_eq!(shared_bytes("gemmi", &[0, 10, 84, 0, 0], 0).unwrap(), 49152);
-        assert_eq!(shared_bytes("gemmi_16", &[0, 10, 84, 0, 0], 0).unwrap(), 40960);
-        assert_eq!(shared_bytes("gemmi_s_16", &[0, 10, 84, 0, 0], 0).unwrap(), 20992);
+        assert_eq!(shared_bytes("gemmi_16", &[0, 10, 84, 0, 0], 0).unwrap(), 36864);
+        assert_eq!(shared_bytes("gemmi_s_16", &[0, 10, 84, 0, 0], 0).unwrap(), 18432);
+        // Every other type keeps its scales in the rows' padding and stays under 32 KB (Q4_K and Q8_0 here).
+        assert_eq!(shared_bytes("gemmi_16", &[0, 12, 144, 0, 0], 0).unwrap(), 30728);
+        assert_eq!(shared_bytes("gemmi_16", &[0, 8, 272, 0, 0], 0).unwrap(), 30728);
     }
 
     #[test]
