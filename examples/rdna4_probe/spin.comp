@@ -1,0 +1,16 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+// `n` times 32 multiply-adds that each wait for the one before: the time tells the core clock. With LDS words of shared
+// memory, how many workgroups run at once tells how the driver shares it out.
+layout(local_size_x_id = 1) in;
+layout(constant_id = 0) const uint LDS = 1;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(push_constant) uniform P { F32 io; uint n; } p;
+shared float room[LDS];
+void main() {
+    precise float x = p.io.v[gl_LocalInvocationID.x];
+    if (LDS > 1u) { room[gl_LocalInvocationID.x * 7u % LDS] = x; barrier(); x = room[gl_LocalInvocationID.x * 7u % LDS]; }
+    for (uint i = 0; i < p.n; i++) [[unroll]] for (uint j = 0; j < 32; j++) x = fma(x, 0.9990234375, 0.0009765625);
+    if (x == 7.0) p.io.v[gl_LocalInvocationID.x] = x;
+}

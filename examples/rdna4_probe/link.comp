@@ -1,0 +1,13 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+// One link of a chain of dependent dispatches: every word becomes one more than a word that another invocation wrote in
+// the dispatch before, so stale reads show in the result. `steps` dependent loads in `ring` first: they are faster
+// when the L2 cache keeps its data across the barrier.
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(push_constant) uniform P { U32 src; U32 dst; U32 ring; uint words; uint steps; uint mask; } p;
+void main() {
+    uint n = gl_NumWorkGroups.x * 64u, at = (gl_GlobalInvocationID.x * 977u) & p.mask;
+    for (uint s = 0; s < p.steps; s++) at = p.ring.v[at];
+    for (uint i = gl_GlobalInvocationID.x; i < p.words; i += n) p.dst.v[i] = p.src.v[(i + 1088u) % p.words] + 1u + (at & 0x80000000u);
+}
