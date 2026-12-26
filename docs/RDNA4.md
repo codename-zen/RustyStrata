@@ -11,8 +11,10 @@ Each number has a mark:
 
 Two limits of the sources:
 
-- AMD's open Vulkan driver ends in April 2025. The Windows driver shares its parts (PAL, XGL, LLPC), but its current source is not public. What a source says about barriers must be checked with `examples/rdna4_probe`.
+- AMD's open Vulkan driver ends in April 2025. The Windows driver shares its parts (PAL, XGL, LLPC), but its current source is not public. What a source says about barriers was checked with `examples/rdna4_probe`.
 - The measurement study of this card ran on Linux with Mesa and HIP. Costs that come from the hardware carry over, costs that come from the driver may not.
+
+The measurements of the card were made with nothing else running on it, on the compute queue at low priority.
 
 ## Part 1: the card
 
@@ -24,7 +26,7 @@ Two limits of the sources:
 | A SIMD holds up to 16 waves and 1536 vector registers, handed out in blocks of 24 for wave32 [S: ISA 3.3.2, device report]. | Up to 96 registers a lane, all 16 waves fit. Above that, fewer waves hide the waiting for memory. |
 | wave32 issues each instruction once. wave64 issues most vector instructions twice [S: ISA 2.1]. | wave64 is no gain by itself. |
 | `VOPD` runs two operations in one instruction, only in wave32 and only for a short list: multiply-add, add, multiply, move, min, max, select, two 16-bit float dot products, integer add, shift and AND in the second place [S: ISA 7.8]. | **The int8 dot product is not on the list.** The central instruction of our GEMV kernels never runs in pairs. |
-| In wave64 a `dot4` still takes one cycle and does twice the work: 99.1 against 50.1 T multiply-adds a second [S: study, conversions-and-dots]. | Our GEMV kernels ask for wave32. They have a wave64 path, never tried on this card. |
+| In wave64 a `dot4` still takes one cycle and does twice the work: 99.1 against 50.1 T multiply-adds a second [S: study, conversions-and-dots]. | Our GEMV kernels ask for wave32. Their wave64 path made writing 8% slower here [M]. |
 | Most vector instructions issue once a cycle, and a dependent one waits 5 cycles. A branch costs 9 to 15 cycles [S: study, execution-core]. | Unroll short loops, and keep independent chains going. |
 | Registers can grow and shrink while a wave runs, in compute shaders with wave32 [S: ISA 3.3.3]. The driver was seen to use it only for ray tracing [S: Chips and Cheese]. | Not reachable from Vulkan. |
 
@@ -85,8 +87,19 @@ AMD's Windows driver has these types for shared memory [S: device report]:
 | A barrier between two small kernels on the compute queue, on Linux | 0.65 us, and 1.1 to 1.7 us for each such kernel in all [S: study, gaming-probes] |
 | A timestamp before each kernel | up to 1.1 us more on the compute queue [S: study] |
 | From a submission to its first shader, on Linux | 20 us, 50 us after 1 ms of idling [S: study] |
+| The same on Windows, in the engine | 40 to 60 us [M] |
 | From the end of the work to the CPU, compute queue, on Linux | 20 us, or 80 to 100 us in some processes, polling or not [S: study] |
-| The same on Windows | not known, see `rdna4_probe submit` |
+| The same on Windows | 25 to 35 us after a tiny kernel, 46 to 56 us after 8 ms of work [M] |
+
+**Barriers on Windows, compute queue, for each of 200 kernels in a row** [M: `rdna4_probe barrier`]:
+
+| Between the kernels | 2 KB written | 256 KB written |
+|---|---|---|
+| Nothing (the results are wrong) | 0.10 us | |
+| Only a wait (may read old data) | 0.46 us | 19.0 us |
+| The engine's global barrier | 0.58 us | 30.1 us |
+| Buffer barriers, storage usage only | 0.53 us | 17.1 us |
+| The engine's, with conditional rendering on | 0.68 us | 37.7 us |
 
 **What AMD's open driver does at a barrier** [S: XGL `barrier_policy.cpp`, PAL `gfx12Barrier.cpp`]:
 
@@ -95,12 +108,15 @@ AMD's Windows driver has these types for shared memory [S: device report]:
 3. So **every global barrier writes the L2 cache back**, also one that names shaders only.
 4. A buffer barrier covers only what its buffer's usage flags allow. For a buffer with storage usage alone it waits and clears the L0 caches, and leaves L2 alone.
 
+The Windows driver behaves the same way: the table above shows it after a large write.
+Our small kernels write little, so the lighter barrier would save 0.05 us for each of them, under 1% of a step.
+
 **Conditional rendering on the compute queue** puts a check in front of every single dispatch, which reads its condition from memory [S: PAL `gfx12ComputeCmdBuffer.cpp`].
 The barrier before it always writes L2 back.
 
 **The clock follows the load.** Short lists of work ran at 1.8 GHz and not at 3.2, on Linux [S: study].
 It rose after about 20 ms of steady work, and with pauses of 2 ms or less.
-What the card runs at while this engine writes is not known yet.
+While this engine writes, the card runs at 3.28 GHz [M]: there is nothing to win here.
 
 ### What each interface reaches
 
@@ -110,7 +126,7 @@ What the card runs at while this engine writes is not known yet.
 | Cache hints, prefetch and exact registers | no | yes, with builtins and assembly | no |
 | Low queue priority for a smooth desktop | yes | streams only | yes |
 | Work graphs | no | no | yes |
-| A mapped file as GPU memory | through `VK_EXT_external_memory_host`, not tested here | pinning host memory, see [HIP.md](HIP.md) | `OpenExistingHeapFromFileMapping` |
+| A mapped file as GPU memory | no: the driver refuses it through `VK_EXT_external_memory_host` [M] | pinning host memory, see [HIP.md](HIP.md) | `OpenExistingHeapFromFileMapping` |
 | Submission path | PAL | also PAL | the driver's own |
 
 - HIP does not avoid the submission cost: on Windows it runs on PAL too [S: ROCm/clr].
@@ -118,7 +134,7 @@ What the card runs at while this engine writes is not known yet.
 
 ## Part 2: how the engine uses it
 
-Counted from the code at commit `9e31b929`, for the settings of the `16gb` profile.
+Counted from the code at commit `9e31b929`, before the changes of [part 3](#part-3-what-was-tried), for the settings of the `16gb` profile.
 `STRATA_VK_PROF=1` prints the real counts and times.
 
 ### One written step
@@ -176,6 +192,27 @@ The errors are 0.09 ms, 0.07 ms and 0.0025 ms.
 - **The model itself needs 2.5 times what the memory allows.** 9.0 ms against 3.6.
 - After 60K tokens of chat the first number is 10.3 instead of 9.0 ms: attention then reads its blocks from RAM.
 
+**The kernels of a check of two tokens** in a story, from `STRATA_VK_PROF=1` [M]:
+
+| Part | Kernels | Time |
+|---|---|---|
+| Experts, of it 2.6 ms in the kernel that waits for the CPU's share | 385 | 5.5 ms |
+| Reading and writing the hyper-connections | 931 | 2.2 ms |
+| DeltaNet layers | 288 | 2.0 ms |
+| Output matrix and choice of the token | 15 | 0.8 ms |
+| Attention layers | 144 | 0.8 ms |
+
+**The card also waits for the CPU before a step** [M]: 0.4 to 0.6 ms when the text has been seen before, 1.1 to 2.2 ms when it is new.
+The difference is the n-gram table.
+Each token reads 16 scattered rows of 11.5 GB, and on new text they are not in RAM.
+On the NVMe drive of this PC the 16 rows took, without the GPU [M]:
+
+| How they are asked for | Time |
+|---|---|
+| One page fault after another | 2.45 ms |
+| One call for each page | 1.50 ms |
+| One call for all pages | 0.22 ms |
+
 ### One prompt chunk of 2048 tokens
 
 About 706 ms at 2900 tok/s [M].
@@ -196,18 +233,17 @@ From 1045 turns with a cached chat below 8K tokens [M: server log]:
 
 - **The fixed part is about the time to copy the cold experts once.** 5.1 GB at this PC's 26.5 GB/s take 192 ms.
 - A turn runs two passes: the new messages, whose state is saved, and then the last few tokens of the template. A pass of only those tokens takes 45 ms [M].
+- **The card is idle for half of a turn** [M]: 5.9 of every 12 ms it waits for copies.
 
 ### Where the engine works against the card
 
 | What the card wants | What we do | Share it touches |
 |---|---|---|
-| Few, larger kernels: each small one costs a fixed 1 to 2 us | 1830 kernels for a step. Vulkan runs the plain version of the hyper-connection read, 12 kernels, where HIP has fused ones | about 1660 barriers |
-| Barriers that leave L2 alone | A global barrier with copy access after almost every kernel, also between the four norms that do not depend on each other | the same |
-| No memory check before a dispatch | Conditional rendering is on for the whole model, for the rare case of a very late CPU answer | every kernel after the first expert layer |
-| The CPU never reads over PCIe | It polls, reads the routing twice and reads 8 KB of hidden state for each token with a miss, all from the card's memory | 14 to 19% of a step |
-| Many small waves, no shared memory in the way | The int8 prompt kernel needs 40 KB of shared memory a workgroup, so 1 fits a compute unit or 3 a pair, and has a barrier at each of its 32 steps | 272 of 706 ms |
+| Few, larger kernels: each small one costs a fixed 1 to 2 us | 1830 kernels for a step. Vulkan ran the plain version of the hyper-connection read, 12 kernels, where HIP has fused ones | half of the kernels, 20% of their time |
+| Work that is ready when the card is | The CPU read the n-gram rows of a step when the step was about to run | 0.5 to 1.5 ms of a step on new text |
+| Many small waves, no shared memory in the way | The int8 prompt kernel needed 40 KB of shared memory a workgroup. About 76 such workgroups ran at once, and about 100 with 32 KB [M: `rdna4_probe lds`] | 32% of the kernel time of a prompt |
 | Copies without the CPU | Each cold expert is copied by the CPU first, at half of what the link can do | the fixed 174 ms of a short turn |
-| Aligned loads of whole lines | IQ3_S and IQ2_S, 78% of the experts' bytes, are decoded with five small loads a lane. IQ3_XXS and IQ2_XXS have a version with one | the expert kernels of a step |
+| Aligned loads of whole lines | IQ3_S and IQ2_S, 78% of the experts' bytes, are decoded with five small loads a lane. IQ3_XXS and IQ2_XXS have a version with one | the expert kernels of a step, 2 ms |
 
 What already fits the card well:
 
@@ -216,6 +252,34 @@ What already fits the card well:
 - The compute queue at low priority keeps the desktop smooth.
 - Copies run on the copy engine beside the prompt's kernels.
 
+## Part 3: what was tried
+
+### Built
+
+The gain in tokens a second is not measured yet.
+
+| Change | Why it should help |
+|---|---|
+| All n-gram rows of a step in one request, and while the draft head runs. The rows of a prompt in requests of 256 tokens. | 0.2 instead of 2.4 ms for a token with cold rows |
+| A hyper-connection read in 3 kernels instead of 12, with the same bits | about 700 fewer kernels and barriers a step |
+| The int8 prompt kernel with 30 instead of 40 KB of shared memory, with the same bits | more of its workgroups run at once |
+
+### Measured and dropped
+
+One run varies by up to 10% on code, so differences under 3% are noise here.
+
+| Idea | Result [M] |
+|---|---|
+| The copy engine reads experts from the mapped file | The driver refuses file pages (`ERROR_INVALID_EXTERNAL_HANDLE`) |
+| Lighter barriers | 0.05 us for a small kernel, under 1% of a step |
+| No conditional rendering | No difference beyond the noise: 2.1% slower on stories, 0.2% faster on code. It also guards against a very late CPU answer |
+| Handing tokens to the CPU in RAM instead of card memory | Under 10 us for each handover, about 1% of a step |
+| wave64 for the GEMV kernels | 8% slower |
+| The graphics queue | 11% slower on stories, 3% on code |
+| Normal queue priority | No difference |
+| The four norms of a read in one batch, without fusing them | No difference |
+| `--prefill-cpu` for short turns | The same for 335 new tokens, 22% slower for 1100 |
+
 ## Measuring it
 
 ```bash
@@ -223,7 +287,7 @@ What already fits the card well:
 STRATA_VK_PROF=1 rustystrata bench --model <file> --gpu --backend vulkan --pp 1024 --tg 256 --mtp 2
 # only the waits, almost free: how much the timestamps of the first run cost
 STRATA_VK_PROF=waits rustystrata bench ...
-# the open questions about the card, about a minute
+# the measurements of the card, about a minute
 cargo run --release --example rdna4_probe
 ```
 
