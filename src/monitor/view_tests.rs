@@ -74,7 +74,7 @@ fn missing_values_are_not_zero() {
     let mut a = App::new("x");
     a.server(Instant::now(), Ok(Stats { model: Some("m".into()), recent: vec![Request::default()], ..Default::default() }), 0);
     let s = plain(&a, 80, 24);
-    for label in ["Writing", "GPU load", "GPU memory", "GPU temp", "GPU power", "CPU load", "System RAM", "Context", "Expert hits", "Drafts used"] {
+    for label in ["Writing", "GPU load", "GPU memory", "GPU temp", "GPU power", "CPU load", "System RAM", "Used RAM", "Context", "Expert hits", "Drafts used"] {
         let rest = s.split(label).nth(1).unwrap_or_else(|| panic!("{label}\n{s}"));
         assert!(rest.trim_start().starts_with("n/a"), "{label}\n{s}");
     }

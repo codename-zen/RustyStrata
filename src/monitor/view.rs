@@ -169,7 +169,7 @@ fn meters(app: &App) -> Vec<Meter<'_>> {
         graph("GPU power", app.pc.gpu_power, "W", &app.gpu_power, 300.0),
         graph("CPU load", s.system.cpu_pct, "%", &app.cpu, 100.0),
         of("System RAM", s.system.ram_used.zip(s.system.ram_total)),
-        of("Server RAM", s.system.rss.zip(s.system.ram_total)),
+        of("Used RAM", s.system.rss.zip(s.system.ram_total)),
         Meter { label: "Context", value: context.map(|(u, t)| format!("{} / {}", compact(u), compact(t))), shape: Shape::Bar(context.map(|(u, t)| u as f64 / t as f64)) },
         percent("Expert hits", s.experts.map(|(hit, miss)| (hit, hit + miss))),
         percent("Drafts used", s.drafts.map(|(tried, accepted)| (accepted, tried))),
