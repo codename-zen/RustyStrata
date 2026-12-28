@@ -1,7 +1,7 @@
 # RDNA 4 and this engine
 
 How an RX 9070 XT (RDNA 4, Navi 48, `gfx1201`) works, and what the Vulkan backend asks of it when it runs Qwen4-35B-A3B.
-Written on 26 December 2026 for Windows 11 and AMD's driver 26.12.1.
+Written on 26 December 2026 for Windows 11 and AMD's driver 26.12.1, with the results of 28 December in [part 3](#part-3-what-was-tried).
 
 Each number has a mark:
 
@@ -241,9 +241,10 @@ From 1045 turns with a cached chat below 8K tokens [M: server log]:
 
 | What the card wants | What we do | Share it touches |
 |---|---|---|
-| Few, larger kernels: each small one costs a fixed 1 to 2 us | 1830 kernels for a step. Vulkan ran the plain version of the hyper-connection read, 12 kernels, where HIP has fused ones | half of the kernels, 20% of their time |
-| Work that is ready when the card is | The CPU read the n-gram rows of a step when the step was about to run | 0.5 to 1.5 ms of a step on new text |
-| Many small waves, no shared memory in the way | The int8 prompt kernel needed 40 KB of shared memory a workgroup. About 76 such workgroups ran at once, and about 100 with 32 KB [M: `rdna4_probe lds`] | 32% of the kernel time of a prompt |
+| Few, larger kernels | 1830 kernels for a step. Vulkan runs the plain version of the hyper-connection read, 12 kernels, where HIP has fused ones | half of the kernels, 20% of their time. Fusing them still brought nothing, see part 3 |
+| Work that is ready when the card is | The CPU read the n-gram rows of a step when the step was about to run (changed, see part 3) | 0.5 to 1.5 ms of a step on new text |
+| An answer from the CPU before it needs one | At most layers the CPU computes the experts that are missing on the card, and the card waits for them | 2.5 to 3.3 ms of a story's check of 12 ms, 1.1 ms of a program's |
+| Many small waves, no shared memory in the way | The int8 prompt kernel needs 40 KB of shared memory a workgroup. About 76 such workgroups ran at once, and about 100 with 32 KB [M: `rdna4_probe lds`] | 32% of the kernel time of a prompt |
 | Copies without the CPU | Each cold expert is copied by the CPU first, at half of what the link can do | the fixed 174 ms of a short turn |
 | Aligned loads of whole lines | IQ3_S and IQ2_S, 78% of the experts' bytes, are decoded with five small loads a lane. IQ3_XXS and IQ2_XXS have a version with one | the expert kernels of a step, 2 ms |
 
@@ -256,18 +257,57 @@ What already fits the card well:
 
 ## Part 3: what was tried
 
-### Built
+Measured on 28 December 2026 with four builds that took turns: before, and after each of three changes [M].
+Writing had 4 rounds of a story and a program with 450 tokens each, first as new text and then the same again.
+Turns and the long prompt had 2 rounds.
+The n-gram table left the page cache before each run, so that every build paid for new text alike.
 
-The gain in tokens a second is not measured yet.
+### Kept: all n-gram rows in one request, ahead of the drafts
 
-| Change | Why it should help |
-|---|---|
-| All n-gram rows of a step in one request, and while the draft head runs. The rows of a prompt in requests of 256 tokens. | 0.2 instead of 2.4 ms for a token with cold rows |
-| A hyper-connection read in 3 kernels instead of 12, with the same bits | about 700 fewer kernels and barriers a step |
-| The int8 prompt kernel with 30 instead of 40 KB of shared memory, with the same bits | more of its workgroups run at once |
+| | Before | After | |
+|---|---|---|---|
+| Story, new text | 101.0 tok/s | 109.2 tok/s | +8.0% |
+| Program, new text | 131.8 tok/s | 142.4 tok/s | +8.0% |
+| Story, seen before | 124.6 tok/s | 130.8 tok/s | +5.0% |
+| Program, seen before | 157.0 tok/s | 162.7 tok/s | +3.6% |
+| First token of a turn, about 370 new tokens | 430 ms | 392 ms | +9.7% |
+| First token of a turn, about 1300 new tokens | 816 ms | 658 ms | +24.0% |
+| A prompt of 28,737 tokens | 14.4 s | 12.4 s | +16.1% |
 
-### Measured and dropped
+- A step now asks the drive for the rows of all its tokens at once, and for a token it already knows while the draft head runs. A prompt asks for 256 tokens at a time.
+- All 16 texts are the same as before, and the process needs the same memory (14.3 to 14.5 GB).
+- Text seen before also gains. A step of up to 8 tokens now reads its rows without waking the thread pool, which is the likely reason [E].
+- The percentages compare the time of a step or of the wait, round by round.
 
+### Measured and dropped: two changes to the kernels
+
+Both were built, measured on top of the change above, and taken out again.
+
+| Against the version with the change above | Fused hyper-connection kernels | The same and the int8 prompt kernel in 30 KB |
+|---|---|---|
+| Story and program, new text | -0.8%, -2.2% | -0.6%, -2.2% |
+| Story and program, seen before | +1.0%, +2.4% | +0.1%, +2.0% |
+| First token, about 370 and 1300 new tokens | +2.1%, +2.8% | +1.5%, +3.5% |
+| A prompt of 28,737 tokens | -1.8% | +1.4% |
+| Text | other in all 16 comparisons | the same as with the fused kernels alone |
+
+**3 kernels instead of 12 for a hyper-connection read.**
+
+- A check of two tokens fell from 1790 to 1060 kernels, but the time of the hyper-connections only from 2.2 to 1.9 ms, and a step did not get faster.
+- So a small kernel costs much less here than the 1.1 to 1.7 us of the study: 730 fewer of them changed a step by less than 0.4 ms, up or down.
+- The results differ in the last digit from those of the 12 kernels. Recomputing the failed test of the norm shows why: the old kernel fits a fused multiply-add in its sum of squares, the new one a separate product and sum. AMD's driver makes that choice for each kernel.
+- A last digit is enough to change a text of 450 tokens. Whether the new texts are better or worse was not judged.
+- A later fused kernel must spell out `fma` and `precise` where the old one is fused. A test on the CPU cannot see this difference.
+
+**The int8 prompt kernel in 30 KB of shared memory instead of 40.**
+
+- It needed 32% less time for the experts of a prompt (1.93 instead of 2.85 ms for each wait) and did not change a text.
+- A long prompt still gained only 1.4%. In the profile of a prompt the card is idle for 58% of the time, most likely waiting for the copies of the experts it misses.
+- It would be worth another look once the copies are no longer the limit.
+
+### Measured and dropped: settings and driver features
+
+Measured on 26 December.
 One run varies by up to 10% on code, so differences under 3% are noise here.
 
 | Idea | Result [M] |
