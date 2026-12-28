@@ -16,6 +16,7 @@ The quick start and the headline numbers are in the [README](../README.md).
 - [LORA.md](LORA.md): LoRA and abliteration adapters.
 - [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md): every GPU tried so far.
 - [AMD.md](AMD.md): known AMD issues and what to send in a report.
+- [RDNA4.md](RDNA4.md): how an RX 9000 card works, what the engine asks of it, and where a written step's time goes.
 - [HIP.md](HIP.md): the HIP (ROCm) backend for AMD cards.
 - [DEEPSEEK_L40S.md](DEEPSEEK_L40S.md): settings for DeepSeek-V4.1 on 2x L40S, not yet measured on that machine.
 

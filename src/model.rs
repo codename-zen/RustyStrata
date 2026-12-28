@@ -989,14 +989,20 @@ impl<'a> Model<'a> {
         emb
     }
 
-    /// Hash in sequence order, then read independent n-gram rows concurrently. Even a short
-    /// verification block can touch dozens of unrelated pages in the mapped table.
+    /// Hash in sequence order, then read independent n-gram rows concurrently. Even one token touches 16
+    /// unrelated pages of the mapped table: a short block asks for all of them at once and then reads them, a longer
+    /// one is read on the pool.
     pub(crate) fn ple_batch(&self, prev: &mut [i64; 2], tokens: &[u32]) -> Vec<f32> {
         use rayon::prelude::*;
-        if let [t] = tokens { return self.ple_embed(prev, *t); }
         let rows: Vec<u64> = tokens.iter().flat_map(|&t| self.ple_rows(prev, t)).collect();
         let d = self.cfg.n_embd_ple;
         let mut pe = vec![0f32; rows.len() * d];
+        let pages = if tokens.len() <= 8 { self.row_pages(&rows) } else { Vec::new() };
+        if !pages.is_empty() {
+            crate::weights::will_need_all(&pages);
+            self.ple_read(&rows, &mut pe);
+            return pe;
+        }
         let group = if tokens.len() <= 8 { 4 } else { self.cfg.n_embd / d };
         pe.par_chunks_mut(group * d).zip(rows.par_chunks(group)).for_each(|(o, rs)| self.ple_read(rs, o));
         pe
@@ -1006,11 +1012,16 @@ impl<'a> Model<'a> {
     /// the caller's is not advanced), for `weights::Prefetch`. Empty without a mapped table: `DirectRows` reads
     /// past the page cache.
     pub fn ple_pages(&self, mut prev: [i64; 2], tokens: &[u32]) -> Vec<(usize, usize)> {
+        self.row_pages(&tokens.iter().flat_map(|&tk| self.ple_rows(&mut prev, tk)).collect::<Vec<_>>())
+    }
+
+    /// The mapped pages of PLE rows, each once and in order (see `ple_pages`).
+    fn row_pages(&self, rows: &[u64]) -> Vec<(usize, usize)> {
         if !self.ple.as_ref().is_some_and(|p| p.direct.is_none()) { return Vec::new() }
         let Ok(table) = self.w.get("per_layer_token_embd.weight") else { return Vec::new() };
         let (base, rb) = (table.data.as_ptr() as usize, table.row_bytes());
-        let mut pages: Vec<usize> = tokens.iter().flat_map(|&tk| self.ple_rows(&mut prev, tk))
-            .flat_map(|r| { let a = base + r as usize * rb; [a & !4095, (a + rb - 1) & !4095] }).collect();
+        let mut pages: Vec<usize> = rows.iter()
+            .flat_map(|&r| { let a = base + r as usize * rb; [a & !4095, (a + rb - 1) & !4095] }).collect();
         pages.sort_unstable();
         pages.dedup();
         pages.into_iter().map(|a| (a, 4096)).collect()
@@ -1675,7 +1686,7 @@ pub fn load_lora(path: &str, scale: f32) -> anyhow::Result<Lora> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::testutil::make_qwen3;
 
@@ -1712,13 +1723,13 @@ mod tests {
 
     /// A tiny qwen3 with a zero Q8_0 n-gram table of 200000 rows (34 bytes each, so rows straddle pages) and PLE
     /// metadata in two heads (one per order): the rows of a token depend on the two tokens before it.
-    fn ple_model(tag: &str) -> (std::path::PathBuf, Gguf) {
+    pub(crate) fn ple_model(tag: &str) -> (std::path::PathBuf, Gguf) {
         let path = std::env::temp_dir().join(format!("strata-ple-pages-{}-{tag}.gguf", std::process::id()));
         crate::testutil::make_qwen3_ple_table(&path, 200_000);
         (path.clone(), Gguf::open(&path).unwrap())
     }
 
-    fn with_ple(g: &Gguf) -> Model<'_> {
+    pub(crate) fn with_ple(g: &Gguf) -> Model<'_> {
         let mut m = Model::load(g).unwrap();
         m.cfg.n_embd_ple = 32;
         m.ple = Some(Ple { mult: vec![7919, 104_729, 1_299_709], off: vec![0, 100_000], vocab: vec![99_991, 99_989], eos: 3, heads_per_ngram: 1, direct: None });
@@ -1757,6 +1768,32 @@ mod tests {
             assert!(pages.windows(2).all(|w| w[0].0 < w[1].0), "sorted and unique");
         }
         assert!(found > 0, "no token read a row across a page boundary: the fixture does not test it");
+        std::fs::remove_file(path).ok();
+    }
+
+    /// A step's rows, read after one request for all of them, are those `ple_embed` reads token by token.
+    #[test]
+    fn ple_batch_reads_what_single_tokens_read() {
+        use std::io::{Seek, Write};
+        let (path, g) = ple_model("batch");
+        let at = g.file_of(&g.tensors["per_layer_token_embd.weight"]).1;
+        drop(g);
+        // Rows of f16 scale 1 and 32 codes that differ from row to row.
+        let table: Vec<u8> = (0..200_000u32).flat_map(|r| [0, 0x3c].into_iter().chain((0..32).map(move |i| (r.wrapping_mul(2_654_435_761) >> 11) as u8 ^ i))).collect();
+        let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.seek(std::io::SeekFrom::Start(at)).unwrap();
+        f.write_all(&table).unwrap();
+        drop(f);
+        let g = Gguf::open(&path).unwrap();
+        let m = with_ple(&g);
+        for n in [1u32, 2, 3, 8, 9, 40] {
+            let toks: Vec<u32> = (0..n).map(|i| (i * 31 + 5) % 61).collect();
+            let (mut a, mut b) = ([4i64, 8], [4i64, 8]);
+            let one: Vec<f32> = toks.iter().flat_map(|&t| m.ple_embed(&mut a, t)).collect();
+            assert!(one.iter().any(|&v| v != 0.0));
+            assert_eq!(m.ple_batch(&mut b, &toks), one, "{n} tokens");
+            assert_eq!(a, b);
+        }
         std::fs::remove_file(path).ok();
     }
 

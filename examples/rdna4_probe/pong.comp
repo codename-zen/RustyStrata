@@ -1,0 +1,35 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_memory_scope_semantics : require
+// The engine's handover to the CPU experts (moe_route.comp, mb_wait.glsl), `rounds` times in one dispatch: write
+// `words` words, raise the request, wait for the answer's flag, read `words` words back. It ends at the first answer that
+// does not come within SPINS polls, so it cannot hang.
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent volatile buffer MB { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(push_constant) uniform P { MB to_cpu; MB to_gpu; U32 result; uint rounds; uint words; } p;
+const uint SPINS = 1u << 17;
+shared bool lost;
+shared uint bad;
+void main() {
+    uint id = gl_LocalInvocationID.x;
+    if (id == 0) { lost = false; bad = 0; }
+    for (uint r = 1; r <= p.rounds; r++) {
+        for (uint i = id; i < p.words; i += 256u) p.to_cpu.v[32u + i] = r + i;
+        controlBarrier(gl_ScopeWorkgroup, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable);
+        if (id == 0) {
+            atomicStore(p.to_cpu.v[0], r, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+            uint s = 0;
+            while (atomicLoad(p.to_gpu.v[0], gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire | gl_SemanticsMakeVisible) != r) if (++s > SPINS) { lost = true; break; }
+        }
+        controlBarrier(gl_ScopeWorkgroup, gl_ScopeDevice, gl_StorageSemanticsBuffer | gl_StorageSemanticsShared, gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+        if (lost) break;
+        uint wrong = 0;
+        for (uint i = id; i < p.words; i += 256u) wrong += uint(p.to_gpu.v[32u + i] != 3u * r + i);
+        atomicAdd(bad, wrong);
+        controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+        if (id == 0) p.result.v[0] = r;
+    }
+    if (id == 0) p.result.v[1] = bad;
+}

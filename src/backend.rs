@@ -1023,6 +1023,9 @@ pub trait Backend: Send {
     fn alloc_shared_host(&self, _n: usize) -> anyhow::Result<Option<Box<dyn SharedHost>>> { Ok(None) }
 
     fn moe_mailbox_optional(&self) -> bool { false }
+    /// For a profile (`STRATA_VK_PROF`): what the next waits belong to, and which part of a layer the next kernels are.
+    fn prof_scope(&self, _name: std::fmt::Arguments) {}
+    fn prof_section(&self, _name: &'static str) {}
 
     /// Submit each partial-cache route and accumulate CPU misses separately from the GPU combine.
     fn moe_explicit_handoff(&self) -> bool { false }

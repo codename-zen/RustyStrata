@@ -1,0 +1,18 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+// Reads `count` blocks of 16 bytes, `passes` times: as four words with one load, or with WIDE 0 as one word a lane.
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint WIDE = 1;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U1 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(push_constant) uniform P { V4 src; U1 src1; U32 sink; uint count; uint passes; } p;
+void main() {
+    uint n = gl_NumWorkGroups.x * 256u, all = WIDE != 0u ? p.count : p.count * 4u;
+    uvec4 s = uvec4(0);
+    for (uint r = 0; r < p.passes; r++)
+        for (uint i = gl_GlobalInvocationID.x; i + 3u * n < all; i += 4u * n)
+            [[unroll]] for (uint j = 0; j < 4; j++) if (WIDE != 0u) s ^= p.src.v[i + j * n]; else s.x += p.src1.v[i + j * n];
+    if ((s.x ^ s.y ^ s.z ^ s.w) == 0x9e3779b9u) p.sink.v[0] = s.x;
+}

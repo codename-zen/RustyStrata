@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub mod preflight;
+mod prof;
 pub mod spv_smem;
 
 /// Host-visible buffer that host copies go through, in chunks of this size.
@@ -316,8 +317,6 @@ struct Inner {
     /// `maxComputeSharedMemorySize` of the device (or STRATA_VK_SMEM_LIMIT, a test hook): no pipeline may need more
     /// `Workgroup` bytes than this (`Vk::pipeline`), or the driver accepts it and faults at dispatch (Xid 13 on Volta).
     smem_limit: u32,
-    /// Nanoseconds per GPU timestamp tick (`VkPhysicalDeviceLimits::timestampPeriod`).
-    ts_period: f32,
     /// STRATA_VK_STATS: print the driver's statistics (registers, ...) of each pipeline as it is created.
     stats: bool,
     /// The one pipeline layout: a 128-byte push constant range (the Vulkan minimum), no descriptor sets.
@@ -397,10 +396,8 @@ struct State {
     /// polls the combines spent waiting since the last wait here (see mb_wait.glsl). Buffer, memory, host pointer,
     /// device address.
     err: (vk::Buffer, vk::DeviceMemory, usize, u64),
-    /// STRATA_VK_PROF: timestamps before and after each dispatch outside graphs (its own time, without the copies and
-    /// waits before it), names in order, and per-name totals (ns, calls)
-    /// printed on drop.
-    prof: Option<(vk::QueryPool, Vec<String>, HashMap<String, (u64, usize)>)>,
+    /// STRATA_VK_PROF (`prof`), printed on drop.
+    prof: Option<prof::Prof>,
     /// The prefill position last read from a `step` buffer, and that buffer's address. A host copy into the buffer
     /// clears it, so a chunk reads it once, not once per layer.
     step_pos: Option<(u64, usize)>,
@@ -425,23 +422,13 @@ impl Drop for Mem {
 impl Drop for Inner {
     fn drop(&mut self) {
         let st = self.st.get_mut().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, tot)) = &st.prof {
-            let scale = self.ts_period as f64;
-            let mut v: Vec<_> = tot.iter().collect(); v.sort_by_key(|x| std::cmp::Reverse(x.1.0));
-            let all: f64 = v.iter().filter(|(k, _)| k.as_str() != "_barrier_gap").map(|x| x.1.0 as f64 * scale).sum();
-            eprintln!("vulkan prof (timestampPeriod = {:.2} ns, active kernel sum = {:.2} ms):", self.ts_period, all / 1e6);
-            for (n, (ticks, c)) in v {
-                let ns = *ticks as f64 * scale;
-                eprintln!("prof {n:24} {:9.2} ms {:5.1}% {c:7} calls {:8.2} us", ns / 1e6, ns * 100.0 / all.max(1.0), ns / 1e3 / (*c).max(1) as f64);
-            }
-        }
         unsafe {
             let _ = self.dev.device_wait_idle();
+            if let Some(p) = &mut st.prof { eprint!("{}", p.finish(&self.dev)) }
             self.dev.destroy_buffer(st.staging.0, None);
             self.dev.free_memory(st.staging.1, None);
             self.dev.destroy_buffer(st.err.0, None);
             self.dev.free_memory(st.err.1, None);
-            if let Some((qp, ..)) = &st.prof { self.dev.destroy_query_pool(*qp, None) }
             self.dev.destroy_fence(st.fence, None);
             self.dev.destroy_command_pool(st.pool, None);
             self.dev.destroy_command_pool(st.gpool, None);
@@ -624,11 +611,15 @@ impl Vk {
         let mut fcr = vk::PhysicalDeviceConditionalRenderingFeaturesEXT::default().conditional_rendering(true);
         let stats = std::env::var_os("STRATA_VK_STATS").is_some() && has(ash::khr::pipeline_executable_properties::NAME);
         if stats { exts.push(ash::khr::pipeline_executable_properties::NAME.as_ptr()) }
+        let prof_mode = prof::mode(std::env::var("STRATA_VK_PROF").ok().as_deref());
+        let calibrated = prof_mode.is_some() && has(ash::khr::calibrated_timestamps::NAME);
+        if calibrated { exts.push(ash::khr::calibrated_timestamps::NAME.as_ptr()) }
         let mut fstats = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default().pipeline_executable_info(true);
         let mut fcoop = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true)
-            .storage_buffer8_bit_access(true).timeline_semaphore(true).shader_int8(true).shader_float16(true).vulkan_memory_model(true).vulkan_memory_model_device_scope(true);
+            .storage_buffer8_bit_access(true).timeline_semaphore(true).shader_int8(true).shader_float16(true).vulkan_memory_model(true).vulkan_memory_model_device_scope(true)
+            .host_query_reset(prof_mode.is_some());
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default().subgroup_size_control(true).compute_full_subgroups(true)
             .shader_integer_dot_product(true);
         let mut f = features(&mut f11, &mut f12, &mut f13);
@@ -697,9 +688,8 @@ impl Vk {
         let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, beside: false, tpool, tcur: None,
             tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, cwait: 0,
             pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), device_bytes: 0, err: Default::default(),
-            prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None };
+            prof: prof_mode.map(|m| prof::Prof::new(m, limits.timestamp_period.into(), calibrated.then(|| ash::khr::calibrated_timestamps::Device::new(&instance, &dev)))), step_pos: None };
         let cr = cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &dev));
-        let ts_period = limits.timestamp_period;
         let rcp_d = dev_props.vendor_id == 0x1002;
         let intel = dev_props.vendor_id == 0x8086;
         let gemv_wgs = if intel { 128 } else { 0 };
@@ -712,7 +702,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -850,6 +840,11 @@ impl Inner {
         Ok((buf, mem))
     }
 
+    /// A copy was recorded into `cb`: its row in the profile.
+    fn copied(&self, st: &mut State, cb: vk::CommandBuffer, what: &str) {
+        if let Some(p) = &mut st.prof { p.kernel(&self.dev, cb, |section| prof::label(section, "copy", what, &[], [1, 1, 1])); }
+    }
+
     /// Where ops record: the graph being recorded, else the open command buffer.
     fn cb(&self, st: &mut State) -> anyhow::Result<vk::CommandBuffer> {
         match st.rec { Some(c) => Ok(c), None => self.open_cb(st) }
@@ -864,6 +859,7 @@ impl Inner {
         unsafe { self.dev.begin_command_buffer(c, &vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) }?;
         st.cur = Some(c);
+        if let Some(p) = &mut st.prof { p.begin(&self.dev, c)?; }
         if st.need_cond { self.cond_on(st, c); }
         Ok(c)
     }
@@ -915,6 +911,7 @@ impl Inner {
         if let Some(c) = st.cur.take() {
             st.copied.1 = 0;
             self.end_cond(st, c);
+            if let Some(p) = &mut st.prof { p.end(&self.dev, c); }
             unsafe { self.dev.end_command_buffer(c) }?;
             st.used.push(c);
             st.queued.push(c);
@@ -942,6 +939,7 @@ impl Inner {
         let cbs = std::mem::take(&mut st.queued);
         if cbs.is_empty() && !(wait && st.busy) { return Ok(()); }
         let fence = if wait { st.fence } else { vk::Fence::null() };
+        let sent = st.prof.as_ref().map(|p| p.now());
         submit_signal(&mut st.cval, |signal| {
             let (wv, sv, ws, ss, wst) = ([st.twait], [signal], [self.tsem], [self.csem], [vk::PipelineStageFlags::ALL_COMMANDS]);
             let n = (st.twait > 0) as usize;
@@ -952,7 +950,9 @@ impl Inner {
         })?;
         st.twait = 0;
         st.busy = true;
+        if let (Some(p), Some(at)) = (&mut st.prof, sent) { p.submitted(at, &cbs); }
         if wait {
+            let waiting = st.prof.as_ref().map(|p| p.now());
             // A fence also covers every earlier submission on the queue; the transfer queue's copies are waited too.
             // A MoE combine waiting for the CPU worker gives up after SPINS polls, but a poll can be slow enough (RADV)
             // for that to outlast the driver's job timeout (amdgpu: 10 s, then the device is lost). So after GIVE_UP
@@ -983,20 +983,7 @@ impl Inner {
                 st.cstaged = false;
                 st.cwait = 0;
             }
-            if let Some((qp, names, tot)) = &mut st.prof { if !names.is_empty() {
-                let mut t = vec![0u64; 2 * names.len()];
-                unsafe { self.dev.get_query_pool_results(*qp, 0, &mut t, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT) }?;
-                for (i, n) in names.drain(..).enumerate() {
-                    let e = tot.entry(n).or_default();
-                    e.0 += t[2 * i + 1].saturating_sub(t[2 * i]);
-                    e.1 += 1;
-                    if i > 0 && t[2 * i] >= t[2 * i - 1] {
-                        let g = tot.entry("_barrier_gap".to_string()).or_default();
-                        g.0 += t[2 * i] - t[2 * i - 1];
-                        g.1 += 1;
-                    }
-                }
-            } }
+            if let (Some(p), Some(at)) = (&mut st.prof, waiting) { p.waited(&self.dev, at)?; }
             let used = std::mem::take(&mut st.used);
             st.spare.extend(used);
             st.busy = false;
@@ -1214,38 +1201,14 @@ impl Vk {
         unsafe {
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p);
             d.cmd_push_constants(cb, self.0.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
-            if st.rec.is_none() { if let Some((qp, names, _)) = &mut st.prof { if names.len() < 32767 {
-                if names.is_empty() { d.cmd_reset_query_pool(cb, *qp, 0, 65536); }
-                d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, 2 * names.len() as u32); } } }
             d.cmd_dispatch(cb, groups[0] as u32, groups[1] as u32, groups[2] as u32);
         }
+        if let Some(p) = &mut st.prof {
+            let weights = ["gem", "moe_gemv", "moe_down", "dequant"].iter().any(|w| name.starts_with(w));
+            let ty = spec.get(1).filter(|_| weights).and_then(|&i| GgmlType::from_u32(i).ok()).map_or("", |t| t.name());
+            p.kernel(d, cb, |section| prof::label(section, name, ty, &pc, groups));
+        }
         if !st.batch || name == "quant_xq" { self.0.barrier(cb, false); }
-        if st.rec.is_none() { if let Some((qp, names, _)) = &mut st.prof { if names.len() < 32767 {
-            let label = match (name, spec.get(1).copied()) {
-                ("gemv_q", Some(11)) => "gemv_q:Q3_K",
-                ("gemv_q", Some(13)) => "gemv_q:Q5_K",
-                ("gemv_q", Some(14)) => "gemv_q:Q6_K",
-                ("gemv_q", Some(8)) => "gemv_q:Q8_0",
-                ("gemv_q", Some(18)) => "gemv_q:IQ3_XXS",
-                ("moe_gemv_q", Some(18)) => "moe_gemv_q:IQ3_XXS",
-                ("moe_gemv_q", Some(11)) => "moe_gemv_q:Q3_K",
-                ("moe_down_combine", Some(18)) => "moe_down_combine:IQ3_XXS",
-                ("moe_down_combine", Some(11)) => "moe_down_combine:Q3_K",
-                _ => name,
-            };
-            // STRATA_VK_PROF: the matrix shape (rows x cols, read back from the push constants) tells slow shapes apart.
-            let rd = |o: usize| u32::from_le_bytes(pc[o..o + 4].try_into().unwrap());
-            let label: String = match name {
-                "gemv_q" => {
-                    let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
-                    format!("gemv_q{ty} {}x{}", rd(52), rd(60))
-                }
-                "gemv_f" => format!("{label} {}x{}", rd(36), rd(32)),
-                _ => label.to_string(),
-            };
-            // The dispatch size (workgroups of 256 invocations at most) shows how much of the GPU a call can fill.
-            let label = format!("{label} g{}", groups[0] * groups[1] * groups[2]);
-            unsafe { d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, 2 * names.len() as u32 + 1) }; names.push(label); } } }
         Ok(())
     }
 
@@ -1528,6 +1491,7 @@ impl Backend for Vk {
                 let cb = self.0.open_cb(&mut st)?;
                 self.0.barrier(cb, false);
                 unsafe { self.0.dev.cmd_update_buffer(cb, b, o, src) };
+                self.0.copied(&mut st, cb, "to the card, inline");
                 self.0.barrier(cb, false);
                 return Ok(());
             }
@@ -1565,6 +1529,7 @@ impl Backend for Vk {
             let cb = self.0.open_cb(&mut st)?;
             let r = vk::BufferCopy::default().src_offset(at as u64).dst_offset(o).size(c.len() as u64);
             unsafe { self.0.dev.cmd_copy_buffer(cb, st.staging.0, b, &[r]) };
+            self.0.copied(&mut st, cb, "to the card");
             // Inside `batch` the copy may overlap the dispatches after it; the batch ends with a barrier.
             if !st.batch { self.0.barrier(cb, false); }
             st.staged = (at + c.len()).next_multiple_of(256);
@@ -1584,6 +1549,7 @@ impl Backend for Vk {
             let cb = self.0.cb(&mut st)?;
             let r = vk::BufferCopy::default().src_offset(o).size(c.len() as u64);
             unsafe { self.0.dev.cmd_copy_buffer(cb, b, st.staging.0, &[r]) };
+            self.0.copied(&mut st, cb, "to the host");
             self.0.barrier(cb, true);
             self.0.flush(&mut st)?;
             unsafe { std::ptr::copy_nonoverlapping(st.map as *const u8, c.as_mut_ptr(), c.len()) };
@@ -1599,6 +1565,7 @@ impl Backend for Vk {
         let (d, d_o) = st.find(dst.addr() + dst_off as u64, bytes)?;
         let cb = self.0.cb(&mut st)?;
         unsafe { self.0.dev.cmd_copy_buffer(cb, s, d, &[vk::BufferCopy::default().src_offset(so).dst_offset(d_o).size(bytes as u64)]) };
+        self.0.copied(&mut st, cb, "on the card");
         if !st.batch { self.0.barrier(cb, false); }
         Ok(())
     }
@@ -1616,6 +1583,7 @@ impl Backend for Vk {
             if len >= 4 {
                 let cb = self.0.cb(&mut st)?;
                 fill_zero(&self.0.dev, cb, b, o, (len - tail) as u64);
+                self.0.copied(&mut st, cb, "zeros");
                 self.0.barrier(cb, false);
             }
         }
@@ -1790,20 +1758,26 @@ impl Backend for Vk {
     }
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         let mut st = self.0.st();
-        if let Some(&g) = st.graphs.get(&key) { return self.0.enqueue_cb(&mut st, Some(g)); }
+        if let Some(&g) = st.graphs.get(&key) {
+            if st.prof.as_ref().is_some_and(|p| p.pending(g)) || st.prof.is_some() && st.queued.contains(&g) { self.0.flush(&mut st)?; }
+            return self.0.enqueue_cb(&mut st, Some(g));
+        }
         if std::env::var_os("STRATA_NO_GRAPH").is_some() { drop(st); return f(); }
         let c = unsafe { self.0.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(st.gpool)
             .command_buffer_count(1)) }?[0];
         unsafe { self.0.dev.begin_command_buffer(c, &vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE)) }?;
         st.rec = Some(c);
+        if let Some(p) = &mut st.prof { p.begin(&self.0.dev, c)?; }
         if st.need_cond { self.0.cond_on(&mut st, c); }
         drop(st);
         let r = f();
         let mut st = self.0.st();
         st.rec = None;
         self.0.end_cond(&mut st, c);
+        if let Some(p) = &mut st.prof { p.end(&self.0.dev, c); }
         unsafe { self.0.dev.end_command_buffer(c) }?;
+        if r.is_err() && let Some(p) = &mut st.prof { p.forget(&self.0.dev, c); }
         if let Err(e) = r { unsafe { self.0.dev.free_command_buffers(st.gpool, &[c]) }; return Err(e); }
         st.graphs.insert(key, c);
         self.0.enqueue_cb(&mut st, Some(c))
@@ -1813,6 +1787,7 @@ impl Backend for Vk {
         let Some(c) = st.graphs.remove(&key) else { return Ok(()) };
         // The buffer may still be queued or running.
         self.0.flush(&mut st)?;
+        if let Some(p) = &mut st.prof { p.forget(&self.0.dev, c); }
         unsafe { self.0.dev.free_command_buffers(st.gpool, &[c]) };
         Ok(())
     }
@@ -1821,9 +1796,13 @@ impl Backend for Vk {
         if st.graphs.is_empty() { return Ok(()) }
         self.0.flush(&mut st)?;
         let cs: Vec<_> = st.graphs.drain().map(|(_, c)| c).collect();
+        if let Some(p) = &mut st.prof { for &c in &cs { p.forget(&self.0.dev, c); } }
         unsafe { self.0.dev.free_command_buffers(st.gpool, &cs) };
         Ok(())
     }
+
+    fn prof_scope(&self, name: std::fmt::Arguments) { if let Some(p) = &mut self.0.st().prof { p.scope = name.to_string(); } }
+    fn prof_section(&self, name: &'static str) { if let Some(p) = &mut self.0.st().prof { p.section = name; } }
 
     fn moe_mailbox_optional(&self) -> bool { true }
     fn moe_explicit_handoff(&self) -> bool { self.0.igpu && !self.0.amd_coherent }
