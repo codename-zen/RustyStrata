@@ -243,7 +243,7 @@ From 1045 turns with a cached chat below 8K tokens [M: server log]:
 |---|---|---|
 | Few, larger kernels | 1830 kernels for a step. Vulkan runs the plain version of the hyper-connection read, 12 kernels, where HIP has fused ones | half of the kernels, 20% of their time. Fusing them still brought nothing, see part 3 |
 | Work that is ready when the card is | The CPU read the n-gram rows of a step when the step was about to run (changed, see part 3) | 0.5 to 1.5 ms of a step on new text |
-| An answer from the CPU before it needs one | At most layers the CPU computes the experts that are missing on the card, and the card waits for them | 2.5 to 3.3 ms of a story's check of 12 ms, 1.1 ms of a program's |
+| An answer from the CPU before it needs one | At most layers the CPU computes the experts that are missing on the card, and the card waits for them (its kernels are faster now, see part 3) | 2.5 to 3.3 ms of a story's check of 12 ms, 1.1 ms of a program's |
 | Many small waves, no shared memory in the way | The int8 prompt kernel needs 40 KB of shared memory a workgroup. About 76 such workgroups ran at once, and about 100 with 32 KB [M: `rdna4_probe lds`] | 32% of the kernel time of a prompt |
 | Copies without the CPU | Each cold expert is copied by the CPU first, at half of what the link can do | the fixed 174 ms of a short turn |
 | Aligned loads of whole lines | IQ3_S and IQ2_S, 78% of the experts' bytes, are decoded with five small loads a lane. IQ3_XXS and IQ2_XXS have a version with one | the expert kernels of a step, 2 ms |
@@ -278,6 +278,58 @@ The n-gram table left the page cache before each run, so that every build paid f
 - All 16 texts are the same as before, and the process needs the same memory (14.3 to 14.5 GB).
 - Text seen before also gains. A step of up to 8 tokens now reads its rows without waking the thread pool, which is the likely reason [E].
 - The percentages compare the time of a step or of the wait, round by round.
+
+### Kept: new CPU kernels for the experts that are missing on the card
+
+Measured on the CPU alone, on 28 December 2026 [M]: a Ryzen 7 9700X with 8 threads and DDR5-6400.
+The routing of a story and of a program was recorded, and the worker's requests were replayed at the hit rates of real runs (92%).
+Main and the new version took turns.
+The effect on the card is not measured yet.
+
+**Where the time of the missing experts goes**, for a story step of 46 missing picks (40 different experts, 50 MB):
+
+| Part | Before | After |
+|---|---|---|
+| Decoding and multiplying gate, up and down | 1674 us | 884 us |
+| of it waiting for RAM: gone when the weights are in the cache already | 60 us | 365 us |
+| SwiGLU between them | 10 us | 11 us |
+| Preparing the input and waking the threads | 75 us | 65 us |
+| Threads that wait for others | 224 us | 128 us |
+| Adding up and handing back | 63 us | 43 us |
+| All | 2029 us | 1127 us |
+
+- **Computing was the limit, not RAM.** A missing expert was read at 25 GB/s, and this PC reads 52 GB/s.
+- 82% of these bytes are IQ3_S, and 85% of the missing experts serve one token. That case still had an AVX2 kernel with gathers.
+- With the new kernels the pass takes as long as reading the same bytes and doing nothing with them.
+
+**What changed:** `cpu_moe/vbmi.rs` decodes the five grid types with byte permutes, 64 grid lookups at once.
+It needs AVX-512 VBMI, checked when the program runs. Other CPUs keep the kernels they had.
+Two or three tokens that share an expert now have kernels of their own. Before, gate and up ran one for eight tokens and threw most of it away, and down decoded each row once for each token.
+
+| One core, weights in the cache | One token | Two tokens |
+|---|---|---|
+| IQ3_S gate row | 129 -> 36 ns | 206 -> 48 ns |
+| IQ3_S down row | 37 -> 12 ns | 74 -> 16 ns |
+| IQ2_S gate row | 82 -> 51 ns | 202 -> 65 ns |
+
+| CPU time | Main | New | |
+|---|---|---|---|
+| A story step | 2.35 ms | 1.50 ms | the step 7 to 8% faster [E] |
+| A program step, 62 missing picks | 3.27 ms | 2.39 ms | the step 5 to 6% faster [E] |
+| The last 13 tokens of a turn, 44% hits | 56 ms | 32 ms | the first token sooner [E] |
+
+- Another program used 1 to 4 cores during this last table, so its times are higher than those above.
+- The estimates count only the part of an answer that the card waits for: it works on its own experts for 45 to 70 us a layer meanwhile.
+- **The results are bit for bit those of the old kernels**, for every request of the replay and for random blocks.
+
+**Measured and dropped** for the CPU's share:
+
+| Idea | Result [M] |
+|---|---|
+| Prefetching the weights, 0.5 to 8 KB ahead | 40 us of a step at best, 0.3% |
+| Chunks of 64 rows instead of 128 | No difference |
+| Waking the threads once for a request instead of twice | At most 60 us of a step could go, 0.5%. Not built |
+| Choosing the kernels once instead of for each request | 0.1 ms of a step could go, under 1%. Not built |
 
 ### Measured and dropped: two changes to the kernels
 
