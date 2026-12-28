@@ -29,7 +29,8 @@ def memory(a):
 
 
 def ask(a, prompt, tokens):
-    body = {"messages": [{"role": "user", "content": prompt}], "max_tokens": tokens, "temperature": 0, "reasoning_effort": "off",
+    messages = prompt if isinstance(prompt, list) else [{"role": "user", "content": prompt}]
+    body = {"messages": messages, "max_tokens": tokens, "temperature": 0, "reasoning_effort": "off",
             "stream": True, "stream_options": {"include_usage": True}}
     start, times, text, usage = time.perf_counter(), [], "", {}
     for line in call(a, "/v1/chat/completions", body):
@@ -43,7 +44,8 @@ def ask(a, prompt, tokens):
     n = usage["completion_tokens"]
     return {"prompt": usage["prompt_tokens"], "out": n, "first_token_s": round(times[0] - start, 2),
             "tok_s": round((n - 1) / (times[-1] - times[0]), 1),
-            "longest_pause_ms": round(1000 * max(b - x for x, b in zip(times, times[1:]))), "text": text}
+            "longest_pause_ms": round(1000 * max(b - x for x, b in zip(times, times[1:]))),
+            "cached": (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0), "text": text}
 
 
 def log_prompt(lines):
@@ -79,9 +81,10 @@ def compare(a):
             else: print(f"  {k:18}", *[f"{r[point][k]:>10}" for r in runs.values()])
 
 
-ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-sub = ap.add_subparsers(required=True)
-r = sub.add_parser("run"); r.set_defaults(go=run); r.add_argument("file")
-r.add_argument("--url", default="http://127.0.0.1:8080"); r.add_argument("--key-file"); r.add_argument("--steps", type=int, default=4)
-c = sub.add_parser("compare"); c.set_defaults(go=compare); c.add_argument("files", nargs="+")
-args = ap.parse_args(); args.go(args)
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(required=True)
+    r = sub.add_parser("run"); r.set_defaults(go=run); r.add_argument("file")
+    r.add_argument("--url", default="http://127.0.0.1:8080"); r.add_argument("--key-file"); r.add_argument("--steps", type=int, default=4)
+    c = sub.add_parser("compare"); c.set_defaults(go=compare); c.add_argument("files", nargs="+")
+    args = ap.parse_args(); args.go(args)
