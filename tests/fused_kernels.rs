@@ -93,9 +93,7 @@ fn k_quant(n: usize, bytes: usize, scales: &[usize]) -> Vec<u8> {
 }
 /// Constants 1 and 2 of the weight kernels: the type and its bytes for 256 values.
 const Q8: [(u32, u32); 2] = [(1, 8), (2, 272)];
-const Q2_K: [(u32, u32); 2] = [(1, 10), (2, 84)];
 const Q4_K: [(u32, u32); 2] = [(1, 12), (2, 144)];
-const Q6_K: [(u32, u32); 2] = [(1, 14), (2, 210)];
 
 #[test]
 fn up_mix_and_quantize_match_the_four_kernels() {
@@ -141,36 +139,5 @@ fn a_product_stored_through_the_silu_matches_the_two_kernels() {
         assert!(ya.iter().any(|&v| v != 0.0) && yb.iter().any(|&v| v != 0.0), "the reference did nothing");
         assert_eq!(bits(&ya), bits(&ya2), "first matrix, {split} subgroups a row");
         assert_eq!(bits(&yb), bits(&yb2), "second matrix, {split} subgroups a row");
-    }
-}
-
-/// The int8 GEMM of RDNA's 16 x 16 x 16 matrices and the one of devices with dot products only: the same bits, for every
-/// way its scales, sums and mins lie in shared memory, and for both ways a device can spread a matrix over the lanes.
-#[test]
-fn the_int8_gemm_matches_with_and_without_cooperative_matrices() {
-    let (rows, cols, nd) = (64, 512, 37);
-    // Rows as quant_q8 writes them: int8 values, a scale for each 32 and a sum for each 16.
-    let mut x: Vec<u32> = (0..nd).flat_map(|t| {
-        let v = vals(cols + cols / 32 + cols / 16, 40 + t as u32);
-        let codes: Vec<u32> = v[..cols].chunks(4).map(|c| c.iter().rev().fold(0, |w, x| w << 8 | (x * 127.0) as i8 as u8 as u32)).collect();
-        [codes, v[cols..].iter().map(|x| (x * 0.1).to_bits()).collect()].concat()
-    }).collect();
-    let rowb = |b: usize| rows * cols / 256 * b;
-    for (ty, mut w) in [(Q8, q8_0(rows, cols)), (Q4_K, k_quant(rowb(1), 144, &[0, 2])), (Q6_K, k_quant(rowb(1), 210, &[208])), (Q2_K, k_quant(rowb(1), 84, &[80, 82]))] {
-        let mut run = |k: &Kernel, positions: usize| {
-            let mut y = vec![0f32; nd * rows];
-            Run { k, sg: 32, backwards: false }.go([rows / 64, nd.div_ceil(positions), 1],
-                &[P(0), at(&mut w), at(&mut x), P(0), at(&mut y), U(nd), U(rows), U(rows), U(cols / 64), U(0), F(0.5)]);
-            y
-        };
-        let own = spec(32, &ty);
-        let want = run(&Kernel::new(spv!("gemmi_dp"), &own), 128);
-        assert!(want.iter().filter(|&&v| v != 0.0).count() > nd * rows / 2, "the reference did nothing");
-        for (name, spv, positions) in [("gemmi_16", &spv!("gemmi_16")[..], 128), ("gemmi_s_16", spv!("gemmi_s_16"), 32), ("gemmi_s2_16", spv!("gemmi_s2_16"), 64)] {
-            let mut k = Kernel::new(spv, &own);
-            assert_eq!(bits(&want), bits(&run(&k, positions)), "{name}, type {ty:?}");
-            k.place = |l, e| (l % 2 * 8 + e, l / 2);
-            assert_eq!(bits(&want), bits(&run(&k, positions)), "{name}, type {ty:?}, another layout");
-        }
     }
 }

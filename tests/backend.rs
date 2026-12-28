@@ -139,8 +139,8 @@ fn shared_memory_matches_the_committed_spirv() {
     assert_eq!(rustystrata::vulkan::spv_smem::shared_bytes("gemmi_dp", &iq3s, 0).unwrap(), 40960, "gemmi_dp with IQ3_S");
     // The COOP variant reads the IQ tables from the buffer too: a shared copy asked for 49168 bytes (Xid 13 on a V100).
     assert_eq!(rustystrata::vulkan::spv_smem::shared_bytes("gemmi", &q2k, 0).unwrap(), 49152, "gemmi with Q2_K");
-    assert_eq!(rustystrata::vulkan::spv_smem::shared_bytes("gemmi_16", &q2k, 0).unwrap(), 36864, "gemmi_16 with Q2_K");
-    assert_eq!(rustystrata::vulkan::spv_smem::shared_bytes("gemmi_s_16", &q2k, 0).unwrap(), 18432, "gemmi_s_16 with Q2_K");
+    assert_eq!(rustystrata::vulkan::spv_smem::shared_bytes("gemmi_16", &q2k, 0).unwrap(), 40960, "gemmi_16 with Q2_K");
+    assert_eq!(rustystrata::vulkan::spv_smem::shared_bytes("gemmi_s_16", &q2k, 0).unwrap(), 20992, "gemmi_s_16 with Q2_K");
 }
 
 /// The refusal `Vk::pipeline` raises before it creates anything: kernel, specialization, bytes needed and limit.

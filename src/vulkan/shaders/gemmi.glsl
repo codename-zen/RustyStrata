@@ -37,42 +37,7 @@ const uint PX = 20, PW = (COOP != 0 && COOP_K == 16) || KS == 32 ? 20 : 36;
 const uint WS = PW == 20 ? 4 : 8;
 // X and W are double buffered: step kb + 1 is stored while step kb's products run, so one barrier per step.
 shared uint xq[2 * XM * PX], wq[2 * 64 * PW];
-#if COOP && COOP_K == 16
-// RDNA: a row's scales, sums and mins are in its 4 padding words (which keep 8 neighbouring rows in different memory
-// banks), so a workgroup needs 30 KB instead of 40. An RX 9070 XT ran about 100 workgroups of 32 KB at once, 76 of 40.
-// x row: scales of its two halves in words 16 and 17, the sums over 32 in 18 and 19. w row: a scale per KS and, for
-// KS = 32, a min. Only the type with a min and KS = 16 (Q2_K) needs arrays for its sums and mins.
-const bool APART = MIN && KS == 16;
-shared float xsum[APART ? 2 * XM * 4 : 1], wmn[APART ? 2 * 64 * 4 : 1];
-void put_xd(uint b, uint r, vec2 d) { uint o = (b * XM + r) * PX + 16; xq[o] = floatBitsToUint(d.x); xq[o + 1] = floatBitsToUint(d.y); }
-void put_xsum(uint b, uint r, vec4 v) {
-    uint o = (b * XM + r) * PX + 18;
-    if (APART) for (uint j = 0; j < 4; j++) xsum[(b * XM + r) * 4 + j] = v[j];
-    else if (MIN) { xq[o] = floatBitsToUint(v.x + v.y); xq[o + 1] = floatBitsToUint(v.z + v.w); }
-}
-void put_w(uint b, uint r, uint wi, float d, float m) {  // wi: which 16 of the step's 64 weights
-    uint o = (b * 64 + r) * PW + 16;
-    if (KS == 16) wq[o + wi] = floatBitsToUint(d);
-    else if ((wi & 1) == 0) { wq[o + wi / 2] = floatBitsToUint(d); if (MIN) wq[o + 2 + wi / 2] = floatBitsToUint(m); }
-    if (APART) wmn[(b * 64 + r) * 4 + wi] = m;
-}
-float x_scale(uint b, uint r, uint h) { return uintBitsToFloat(xq[(b * XM + r) * PX + 16 + h * KS / 32]); }
-float x_sum(uint b, uint r, uint h) { return APART ? xsum[(b * XM + r) * 4 + h] : MIN ? uintBitsToFloat(xq[(b * XM + r) * PX + 18 + h]) : 0.0; }
-float w_scale(uint b, uint r, uint h) { return uintBitsToFloat(wq[(b * 64 + r) * PW + 16 + h]); }
-float w_min(uint b, uint r, uint h) { return APART ? wmn[(b * 64 + r) * 4 + h] : MIN ? uintBitsToFloat(wq[(b * 64 + r) * PW + 18 + h]) : 0.0; }
-// With SM 1 a subgroup has one 16 x 16 tile: there are no columns for a second.
-#define EACH_TILE(nt) for (uint nt = 0; nt < 2; nt++) if (SM != 1 || nt == 0)
-#else
 shared float xd[2][XM][2], xsum[2][XM][4], wsc[2][64][4], wmn[2][64][4];
-#define put_xd(b, r, d) { xd[b][r][0] = (d).x; xd[b][r][1] = (d).y; }
-#define put_xsum(b, r, v) { for (uint j = 0; j < 4; j++) xsum[b][r][j] = v[j]; }
-#define put_w(b, r, wi, d, m) { wsc[b][r][wi] = d; wmn[b][r][wi] = m; }
-#define x_scale(b, r, h) xd[b][r][h * KS / 32]
-#define x_sum(b, r, h) (KS == 32 ? xsum[b][r][2 * h] + xsum[b][r][2 * h + 1] : xsum[b][r][h])
-#define w_scale(b, n, h) wsc[b][n][h * KS / 16]
-#define w_min(b, n, h) wmn[b][n][h * KS / 16]
-#define EACH_TILE(nt) for (uint nt = 0; nt < 2; nt++)
-#endif
 // The int32 sums start at I2F_BIAS, so a sum c is held as I2F_BIAS + c: for |c| < 2^22 its float is then the
 // bits minus 2^23 + 2^22, without the quarter-rate I2F (i2f_small in kernels.cu).
 const int I2F_BIAS = 0x4B400000;
@@ -104,8 +69,8 @@ void ldx(uint xr, uint xh, bool xok, uint xo, uint cols, uint kb, uint b) {
     [[unroll]] for (uint j = 0; j < 2; j++) xv[j] = xok ? UV4(uint64_t(p.x)).v[(xo + kb * 16 + xh * 8) / 4 + j] : uvec4(0);
     uint o = (b * XM + xr) * PX;
     [[unroll]] for (uint j = 0; j < 8; j++) xq[o + xh * 8 + j] = xv[j / 4][j % 4];
-    if (xh == 0) { vec2 d = xok ? uintBitsToFloat(UV2(uint64_t(p.x)).v[(xo + cols / 4) / 2 + kb]) : vec2(0.0); put_xd(b, xr, d); }
-    else { vec4 sm = xok ? uintBitsToFloat(UV4(uint64_t(p.x)).v[(xo + cols / 4 + cols / 32) / 4 + kb]) : vec4(0.0); put_xsum(b, xr, sm); }
+    if (xh == 0) { vec2 d = xok ? uintBitsToFloat(UV2(uint64_t(p.x)).v[(xo + cols / 4) / 2 + kb]) : vec2(0.0); xd[b][xr][0] = d.x; xd[b][xr][1] = d.y; }
+    else { vec4 sm = xok ? uintBitsToFloat(UV4(uint64_t(p.x)).v[(xo + cols / 4 + cols / 32) / 4 + kb]) : vec4(0.0); for (uint j = 0; j < 4; j++) xsum[b][xr][j] = sm[j]; }
 }
 #if COOP
 #define IACC coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
@@ -200,7 +165,7 @@ void main() {
     ldw(wt, wr, wi, wok, n0, k0, wv, d, m);
     if (xr < XM) ldx(xr, xh, xok, xo, cols, k0, 0);
     [[unroll]] for (uint j = 0; j < 4; j++) wq[wr * PW + wi * WS + j] = wv[j];
-    put_w(0, wr, wi, d, m);
+    wsc[0][wr][wi] = d; wmn[0][wr][wi] = m;
     for (uint kb = k0; kb < k1; kb++) {
         uint xb = (kb - k0) & 1;
         barrier();
@@ -236,14 +201,14 @@ void main() {
                 [[unroll]] for (uint mt = 0; mt < 2; mt++) if (!sm || mt == 0)
                     [[unroll]] for (uint e = 0; e < NR; e++) {
                         uint r = bm + 16 * mt + LR(e);
-                        da[mt][e] = x_scale(xb, r, h);
-                        if (MIN) sa[mt][e] = x_sum(xb, r, h);
+                        da[mt][e] = xd[xb][r][h * KS / 32];
+                        if (MIN) sa[mt][e] = KS == 32 ? xsum[xb][r][2 * h] + xsum[xb][r][2 * h + 1] : xsum[xb][r][h];
                     }
-                [[unroll]] EACH_TILE(nt)
+                [[unroll]] for (uint nt = 0; nt < 2; nt++)
                     [[unroll]] for (uint e = 0; e < NC; e++) {
                         uint n = bn + 16 * nt + LC(e);
-                        db[nt][e] = w_scale(xb, n, h);
-                        if (MIN) mb[nt][e] = w_min(xb, n, h);
+                        db[nt][e] = wsc[xb][n][h * KS / 16];
+                        if (MIN) mb[nt][e] = wmn[xb][n][h * KS / 16];
                     }
             }
             [[unroll]] for (uint mt = 0; mt < 2; mt++)
@@ -276,8 +241,8 @@ void main() {
                     else {
                         [[unroll]] for (uint i = 0; i < c.length(); i++) {
                             uint r = bm + 16 * mt + ri[i], n = bn + 16 * nt + ci[i];
-                            float s = x_sum(xb, r, h);
-                            scale_add(acc[mt][nt][i], c[i], x_scale(xb, r, h), w_scale(xb, n, h), s, w_min(xb, n, h));
+                            float s = KS == 32 ? xsum[xb][r][2 * h] + xsum[xb][r][2 * h + 1] : xsum[xb][r][h];
+                            scale_add(acc[mt][nt][i], c[i], xd[xb][r][h * KS / 32], wsc[xb][n][h * KS / 16], s, wmn[xb][n][h * KS / 16]);
                         }
                     }
 #endif
@@ -285,7 +250,7 @@ void main() {
         }
         if (kb + 1 < k1) {
             [[unroll]] for (uint j = 0; j < 4; j++) wq[((xb ^ 1) * 64 + wr) * PW + wi * WS + j] = wv[j];
-            put_w(xb ^ 1, wr, wi, d, m);
+            wsc[xb ^ 1][wr][wi] = d; wmn[xb ^ 1][wr][wi] = m;
         }
     }
     [[unroll]] for (uint mt = 0; mt < 2; mt++)
