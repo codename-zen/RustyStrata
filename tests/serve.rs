@@ -2149,9 +2149,10 @@ fn a_running_prompt_keeps_the_stream_alive() {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let mut peer = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
     let (c, _) = l.accept().unwrap();
-    let work = || { std::thread::sleep(Duration::from_millis(330)); 7 };
+    // Half an interval more than three: Windows wakes a sleeping thread up to 16 ms late, each time.
+    let work = || { std::thread::sleep(Duration::from_millis(700)); 7 };
     assert_eq!(alive_every(&c, None, work), 7);
-    assert_eq!(alive_every(&c, Some(Duration::from_millis(100)), work), 7);
+    assert_eq!(alive_every(&c, Some(Duration::from_millis(200)), work), 7);
     std::thread::sleep(Duration::from_millis(250));
     drop(c);
     let mut got = String::new();
