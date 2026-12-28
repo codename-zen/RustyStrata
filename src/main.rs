@@ -6495,7 +6495,10 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
         engine.text_runner(&m, model)?
     };
     // Serving decodes one reply after a (usually cached) prompt: follow the reply's routing, not the prompt's.
-    if let Runner::Gpu(g) = &mut r { g.set_decode_only(true); }
+    if let Runner::Gpu(g) = &mut r {
+        g.set_decode_only(true);
+        if let Err(e) = g.reserve_buffers() { say!("warning: no memory for the buffers of the first requests: {e:#}"); }
+    }
     if r.expert_bytes_per_token() > 0 {
         rustystrata::serve::warm_up(&tok, |ids| if let Err(e) = r.prefill(ids).and_then(|_| r.reset()) { say!("warm-up: {e:#}") })?;
     }

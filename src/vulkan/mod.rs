@@ -211,6 +211,22 @@ const BAR: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(7), 
 const BAR_AMD: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(0xc7), vk::MemoryPropertyFlags::from_raw(0xc6),
     vk::MemoryPropertyFlags::from_raw(7), vk::MemoryPropertyFlags::from_raw(0xe), vk::MemoryPropertyFlags::from_raw(6)];
 
+/// Waits before an allocation the driver refused is asked for again. Windows sizes each program's share of the card
+/// anew all the time and may have to extend the page file, so a refusal can be over in a moment.
+const ALLOC_WAITS: [u64; 4] = [0, 10, 40, 150];
+
+/// `alloc`, again after each of `waits` (ms) while it is out of memory; `refused` runs before each new try.
+fn alloc_again<T>(waits: &[u64], mut refused: impl FnMut(usize), mut alloc: impl FnMut() -> Result<T, vk::Result>) -> Result<T, vk::Result> {
+    let mut r = alloc();
+    for (i, &ms) in waits.iter().enumerate() {
+        if !matches!(r, Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY)) { break }
+        refused(i);
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        r = alloc();
+    }
+    r
+}
+
 // Allocation and initial fill must cover the same last word, even for a one-byte buffer.
 fn buffer_size(bytes: usize) -> u64 { bytes.max(1).next_multiple_of(4) as u64 }
 
@@ -777,6 +793,21 @@ fn submit_signal(value: &mut u64, submit: impl FnOnce(u64) -> Result<(), vk::Res
 }
 
 #[test]
+fn a_refused_allocation_is_asked_for_again() {
+    use vk::Result as V;
+    let run = |answers: &[Result<u32, V>]| {
+        let (mut n, mut refusals) = (0, 0);
+        let r = alloc_again(&[0, 1, 1], |_| refusals += 1, || { n += 1; answers[n - 1] });
+        (r, n, refusals)
+    };
+    let no = Err(V::ERROR_OUT_OF_DEVICE_MEMORY);
+    assert_eq!(run(&[Ok(7)]), (Ok(7), 1, 0));
+    assert_eq!(run(&[no, Err(V::ERROR_OUT_OF_HOST_MEMORY), Ok(7)]), (Ok(7), 3, 2));
+    assert_eq!(run(&[no; 4]), (no, 4, 3), "it gives up");
+    assert_eq!(run(&[Err(V::ERROR_DEVICE_LOST)]), (Err(V::ERROR_DEVICE_LOST), 1, 0), "another error is final");
+}
+
+#[test]
 fn failed_submit_preserves_last_waitable_signal() {
     let mut value = 7;
     let result = submit_signal(&mut value, |signal| {
@@ -818,26 +849,52 @@ impl Inner {
             wants.to_vec()
         };
         let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-        let mut last_err = anyhow::anyhow!("no matching memory type for {bytes} bytes");
-        let mut mem_ok = None;
-        'outer: for want in candidates {
-            for i in 0..self.mem.memory_type_count {
-                if req.memory_type_bits & (1 << i) != 0 && ok(self.mem.memory_types[i as usize].property_flags, want) {
-                    match unsafe {
-                        self.dev.allocate_memory(
-                            &vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(i).push_next(&mut flags),
-                            None,
-                        )
-                    } {
-                        Ok(m) => { mem_ok = Some(m); break 'outer; }
-                        Err(e) => last_err = anyhow::Error::from(e).context(format!("allocate {bytes} bytes")),
-                    }
-                }
+        let types: Vec<u32> = candidates.iter().flat_map(|&want| (0..self.mem.memory_type_count)
+            .filter(move |&i| req.memory_type_bits & (1 << i) != 0 && ok(self.mem.memory_types[i as usize].property_flags, want))).collect();
+        let mut alloc = || {
+            let mut r = None;
+            for &i in &types {
+                let info = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(i).push_next(&mut flags);
+                r = Some(unsafe { self.dev.allocate_memory(&info, None) });
+                if matches!(r, Some(Ok(_))) { break }
             }
-        }
-        let mem = match mem_ok { Some(m) => m, None => { unsafe { self.dev.destroy_buffer(buf, None) }; return Err(last_err); } };
+            r.unwrap_or(Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED))
+        };
+        let (what, t0) = (if wants == DEVICE { "card" } else { "host" }, std::time::Instant::now());
+        let mut refused = false;
+        let mem = alloc_again(if types.is_empty() { &[] } else { &ALLOC_WAITS }, |i| {
+            if i == 0 { crate::say!("vulkan: {} KB of {what} memory refused: {}", bytes >> 10, self.memory_state()); }
+            refused = true;
+            crate::memory::extend_commit(bytes + (512 << 20));
+        }, &mut alloc);
+        let mem = match mem {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { self.dev.destroy_buffer(buf, None) };
+                if types.is_empty() { anyhow::bail!("no matching memory type for {bytes} bytes"); }
+                return Err(anyhow::Error::from(e).context(format!("allocate {bytes} bytes of {what} memory")));
+            }
+        };
+        if refused { crate::say!("vulkan: ... and given after {} ms", t0.elapsed().as_millis()); }
         unsafe { self.dev.bind_buffer_memory(buf, mem, 0) }?;
         Ok((buf, mem))
+    }
+
+    /// What decides whether the driver gives memory: this program's budget and use of each heap, RAM and commit.
+    fn memory_state(&self) -> String {
+        let mb = |b: u64| b >> 20;
+        let mut s = String::new();
+        if self.budget {
+            let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+            let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+            unsafe { self.instance.get_physical_device_memory_properties2(self.pd, &mut p) };
+            for h in 0..self.mem.memory_heap_count as usize {
+                let kind = if self.mem.memory_heaps[h].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) { "card" } else { "host" };
+                s += &format!("{kind} heap {h} uses {} of a budget of {} MB, ", mb(b.heap_usage[h]), mb(b.heap_budget[h]));
+            }
+        }
+        if let Some((used, limit)) = crate::memory::commit() { s += &format!("commit {} of {} MB, ", mb(used), mb(limit)); }
+        s + &format!("{} MB of RAM available", crate::memory::available_ram().map_or(0, mb))
     }
 
     /// A copy was recorded into `cb`: its row in the profile.
@@ -1479,6 +1536,12 @@ impl Backend for Vk {
     /// Unlike `alloc` this takes no margin check: host memory is not VRAM.
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { Ok(self.buf(bytes, HOST)?.0) }
     fn grows_host_kv(&self) -> bool { true }
+    fn reserve_gemm_x(&self, rows: usize, cols: usize) -> anyhow::Result<()> {
+        let need = rows * (cols + cols / 8 + cols / 4);
+        let mut q8 = self.3.lock().unwrap();
+        if q8.0.len() < need { *q8 = (self.alloc(need)?, None); }
+        Ok(())
+    }
 
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
         ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());

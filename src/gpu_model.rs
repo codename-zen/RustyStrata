@@ -19,8 +19,12 @@ const LAZY_FIXED: usize = 32 << 20;
 /// (the hyper-connection read of Qwen4-35B-A3B takes its `hc_n * n_embd` = 8192 columns: 44 MiB at a 4096-token chunk),
 /// and the MoE gate's copy of the routed experts' input, `n_embd` columns.
 fn lazy_scratch(c: &crate::config::ModelConfig, chunk_rows: usize) -> usize {
-    let cols = [c.n_embd, c.hc_n * c.n_embd, c.n_head * c.head_dim, c.n_ff, c.n_ff_exp, c.n_ff_shexp, c.ssm_d_inner].into_iter().max().unwrap_or(0);
-    LAZY_FIXED + (chunk_rows * cols * 11).div_ceil(8) + (chunk_rows * c.n_embd * 11).div_ceil(8)
+    LAZY_FIXED + (chunk_rows * widest_x(c) * 11).div_ceil(8) + (chunk_rows * c.n_embd * 11).div_ceil(8)
+}
+
+/// Values in the widest input row of a prompt's matrices.
+fn widest_x(c: &crate::config::ModelConfig) -> usize {
+    [c.n_embd, c.hc_n * c.n_embd, c.n_head * c.head_dim, c.n_ff, c.n_ff_exp, c.n_ff_shexp, c.ssm_d_inner].into_iter().max().unwrap_or(0)
 }
 
 /// Positions a slot's attention KV starts with when it grows on demand (`GpuModel::kv_need`).
@@ -853,6 +857,8 @@ pub struct GpuModel<'a> {
     m: &'a Model<'a>,
     /// `STRATA_KV_HOST` prefill: VRAM copies of one host layer's K and V cache (see `load_part`).
     kv_stage: Option<(Buf, Buf)>,
+    /// A growth of the host caches freed `kv_stage` (`give_vram`): the next prompt makes it again.
+    kv_stage_given: bool,
     pub gpu: Box<dyn Backend>,
     layers: Vec<Layer>,
     output_norm: Option<GpuTensor>,
@@ -1963,11 +1969,7 @@ impl<'a> GpuModel<'a> {
         // STRATA_KV_HOST: one layer's cache-sized VRAM buffer pair. Prefill copies a host layer's cache prefix into it
         // (a DMA copy, ~10x what the attention kernel reads from mapped memory) and runs the usual kernel on it.
         let kv_stage = if range.clone().any(|il| c.layers[il] == LayerKind::Attn && crate::host_attn::on_host(il)) && std::env::var_os("STRATA_HA_NO_STAGE").is_none() {
-            let (kb, vb) = (2 * gpu.kv_words(ctx * kv, c.head_dim), 2 * gpu.kv_words_v(ctx * kv, c.head_dim));
-            match (gpu.alloc(kb), gpu.alloc(vb)) {
-                (Ok(k), Ok(v)) => Some((k, v)),
-                _ => { crate::say!("host KV: no VRAM for the {} MB prefill staging, prefill reads the cache over PCIe", (kb + vb) >> 20); None }
-            }
+            Self::make_kv_stage(&*gpu, c, ctx)
         } else { None };
         let gemm_r = c.attn_gate && output.as_ref().is_some_and(|o| gpu.has_gemm_r(o)) && layers.iter().all(|l| match (&l.mixer, &l.ffn) {
             (Mixer::Attn { q, k, v, gate: Some(g), o, qn: Some(_), .. }, Ffn::Dense { gate, up, down, .. }) => [q, k, v, g, o, gate, up, down].iter().all(|w| gpu.has_gemm_r(w)),
@@ -2115,7 +2117,7 @@ impl<'a> GpuModel<'a> {
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, ple_ahead, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, copy: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0, kv_host: if host_grow { vec![kv_host::STEP; ns] } else { vec![] },
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] }, win, gemm_r,
-                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
+                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, kv_stage_given: false, hand: Vec::new() })
     }
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).

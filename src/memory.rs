@@ -66,6 +66,44 @@ pub fn available_ram() -> Option<u64> {
     None
 }
 
+/// The system's commit charge and its limit (RAM and page file) in bytes, on Windows. Memory on the card counts too:
+/// Windows keeps room for what it may have to move off it.
+pub fn commit() -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        /// `PERFORMANCE_INFORMATION`; the counts are in pages.
+        #[repr(C)]
+        #[derive(Default)]
+        struct Info { len: u32, commit: [usize; 3], physical: [usize; 3], kernel: [usize; 3], page: usize, objects: [u32; 3] }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn K32GetPerformanceInfo(p: *mut Info, len: u32) -> i32;
+        }
+        let mut p = Info { len: size_of::<Info>() as u32, ..Default::default() };
+        if unsafe { K32GetPerformanceInfo(&mut p, p.len) } != 0 { return Some(((p.commit[0] * p.page) as u64, (p.commit[1] * p.page) as u64)); }
+    }
+    None
+}
+
+/// Make Windows extend its page file until `bytes` more can be committed: a program's own commit waits for that, a
+/// driver's may be refused instead. The memory is given back untouched. False when there is no such room, and
+/// elsewhere.
+pub fn extend_commit(bytes: usize) -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn VirtualAlloc(addr: *mut std::ffi::c_void, len: usize, kind: u32, protect: u32) -> *mut std::ffi::c_void;
+            fn VirtualFree(addr: *mut std::ffi::c_void, len: usize, kind: u32) -> i32;
+        }
+        // MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE; MEM_RELEASE.
+        let p = unsafe { VirtualAlloc(std::ptr::null_mut(), bytes.max(1), 0x3000, 4) };
+        if !p.is_null() { return unsafe { VirtualFree(p, 0, 0x8000) } != 0; }
+    }
+    let _ = bytes;
+    false
+}
+
 /// The memory limit of this process's cgroup: v2 `memory.max` of its own cgroup or one above it (a container sees
 /// its own as the root), else v1 `memory.limit_in_bytes`. `None` without a limit.
 #[cfg(target_os = "linux")]

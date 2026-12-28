@@ -23,6 +23,9 @@ struct Mem {
     host_peak: usize,
     /// Host bytes there is room for (`None`: no limit).
     room: Option<usize>,
+    card: usize,
+    /// Card bytes above which the driver refuses every allocation, in RAM too, as Windows does (`None`: no limit).
+    budget: Option<usize>,
     /// The caches each recorded graph used.
     graphs: HashMap<u64, Vec<u64>>,
     rec: Option<Vec<u64>>,
@@ -30,12 +33,13 @@ struct Mem {
 type Shared = Arc<Mutex<Mem>>;
 fn lock(m: &Shared) -> std::sync::MutexGuard<'_, Mem> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 
-struct Owner { _data: Vec<u64>, addr: u64, host: usize, mem: Shared }
+struct Owner { _data: Vec<u64>, addr: u64, host: usize, card: usize, mem: Shared }
 impl Drop for Owner {
     fn drop(&mut self) {
         let mut m = lock(&self.mem);
         m.live.remove(&self.addr);
         m.host -= self.host;
+        m.card -= self.card;
     }
 }
 
@@ -59,12 +63,14 @@ impl Toy {
         let mut data = vec![0u64; bytes.div_ceil(8).max(1)];
         let addr = data.as_mut_ptr() as u64;
         let mut m = lock(&self.mem);
-        let host = if host { bytes } else { 0 };
+        let (host, card) = if host { (bytes, 0) } else { (0, bytes) };
         ensure!(m.room.is_none_or(|r| m.host + host <= r) || host == 0, "out of host memory");
+        ensure!(m.budget.is_none_or(|b| m.card + card <= b), "over the budget of the card");
+        m.card += card;
         m.live.insert(addr, bytes);
         m.host += host;
         m.host_peak = m.host_peak.max(m.host);
-        Ok(Buf::new(addr, bytes, Owner { _data: data, addr, host, mem: self.mem.clone() }))
+        Ok(Buf::new(addr, bytes, Owner { _data: data, addr, host, card, mem: self.mem.clone() }))
     }
     fn matmul(&self, w: &GpuTensor, x: u64, xs: usize, y: u64, ys: usize, nt: usize, act: i32) {
         let seed = hash(w.rows as u64, self.at(w.ptr, 8));
@@ -198,8 +204,12 @@ impl Backend for Toy {
 
 /// Run `f` on the tiny model with its caches in host RAM, or in VRAM.
 fn with_model(tag: &str, gpu: Box<dyn Backend>, slots: usize, host: bool, f: impl FnOnce(&mut GpuModel)) {
+    with_file(tag, |p| crate::testutil::make_qwen3(p, 0), gpu, slots, host, f)
+}
+
+fn with_file(tag: &str, make: impl FnOnce(&std::path::Path), gpu: Box<dyn Backend>, slots: usize, host: bool, f: impl FnOnce(&mut GpuModel)) {
     let path = std::env::temp_dir().join(format!("strata_kv_host_{tag}_{}.gguf", std::process::id()));
-    crate::testutil::make_qwen3(&path, 0);
+    make(&path);
     let g = Gguf::open(&path).unwrap();
     let m = Model::load(&g).unwrap();
     TEST_FIRST.set(Some(if host { 0 } else { usize::MAX }));
@@ -319,7 +329,7 @@ fn a_growth_without_ram_fails_alone() {
         let mut got = reply(gm, &l, 3);
         assert_eq!(gm.pos, STEP);
         let e = gm.step_greedy(*got.last().unwrap()).unwrap_err();
-        assert!(format!("{e:#}").contains("no RAM"), "{e:#}");
+        assert!(format!("{e:#}").contains("no memory"), "{e:#}");
         assert_eq!(lock(&mem).host, STEP * ROW, "the K cache that grew did not give its RAM back");
         // A reply that could not go on keeps its state: with room again it continues, as if nothing had happened.
         lock(&mem).room = None;
@@ -329,10 +339,57 @@ fn a_growth_without_ram_fails_alone() {
         gm.prefill_cached(&prompt(40, 9), 0, 39).unwrap();
         lock(&mem).room = Some(STEP * ROW + 2 * STEP * ROW / 3);
         let e = gm.prefill_cached(&b, 0, b.len() - 1).unwrap_err();
-        assert!(format!("{e:#}").contains("no RAM"), "{e:#}");
+        assert!(format!("{e:#}").contains("no memory"), "{e:#}");
         let l = gm.prefill_cached(&a, 0, a.len() - 1).unwrap().0;
         assert_eq!(reply(gm, &l, 3), want[..4]);
         assert_eq!(lock(&mem).host, STEP * ROW);
+    });
+}
+
+/// The driver refuses RAM because the card is short: a reply goes on, with the prompt's staging copies given back, and
+/// computes what it does with room. The next prompt has them again.
+#[test]
+fn a_reply_grows_while_the_card_is_short() {
+    let run = |short: bool| {
+        let (g, mem) = toy(true);
+        let mut out = vec![];
+        with_model(if short { "short" } else { "roomy" }, g, 1, true, |gm| {
+            let a = prompt(STEP - 3, 1);
+            let l = gm.prefill_cached(&a, 0, a.len() - 40).unwrap().0;
+            let mut t = crate::ops::argmax(&l) as u32;
+            for i in 0..20 {
+                if i == 2 && short { let mut m = lock(&mem); m.budget = Some(m.card - 1); }
+                t = gm.step_greedy(t).unwrap();
+                out.push(t);
+            }
+            assert_eq!((gm.kv_host[0], gm.kv_stage.is_none()), (2 * STEP, short));
+            lock(&mem).budget = None;
+            let l = gm.prefill_cached(&prompt(3000, 7), 0, 2960).unwrap().0;
+            assert!(gm.kv_stage.is_some(), "the next prompt has no staging copies");
+            out.extend(l.iter().map(|x| x.to_bits()));
+        });
+        out
+    };
+    assert!(run(true) == run(false), "the reply on a short card differs");
+}
+
+/// With the staging copies gone or needed, the expert cache gives way, to three quarters of its size at most.
+#[test]
+fn the_expert_cache_makes_room_for_a_growth() {
+    let (g, mem) = toy(true);
+    with_file("experts", |p| crate::testutil::make_qwen3moe_sized(p, 1, 12), g, 1, true, |gm| {
+        let experts = |gm: &GpuModel| gm.cache.as_ref().unwrap().slots();
+        assert_eq!(experts(gm), 12);
+        let slot = gm.cache.as_ref().unwrap().slot_bytes_total() / 12;
+        // A prompt keeps the staging copies: two experts have to go.
+        { let mut m = lock(&mem); m.budget = Some(m.card - slot - 1); }
+        gm.kv_host_fit(2 * STEP).unwrap();
+        assert_eq!((gm.kv_host[0], experts(gm), gm.kv_stage.is_some()), (2 * STEP, 10, true));
+        // Refused for another reason, the experts would be gone for nothing: they return with the error.
+        let host = { let mut m = lock(&mem); (m.budget, m.room) = (None, Some(m.host)); m.host };
+        let e = gm.kv_host_fit(3 * STEP).unwrap_err();
+        assert!(format!("{e:#}").contains("no memory"), "{e:#}");
+        assert_eq!((gm.kv_host[0], lock(&mem).host, experts(gm)), (2 * STEP, host, 10));
     });
 }
 

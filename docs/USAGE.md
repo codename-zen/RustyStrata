@@ -284,7 +284,11 @@ the whole cache each token.
   - A prompt grows it once, before it is read. A reply that crosses a step pauses while the rows are copied into the
     larger buffers, one buffer at a time, so the copy needs at most 136 MB more RAM than the grown cache.
   - It shrinks when the next chat needs less, not when a reply ends.
-  - Without RAM for a step the request ends with an error. The chat's cache stays as it was and the server goes on.
+  - The driver can refuse memory while RAM is free, for example when other programs crowd the card. The engine asks
+    again for 0.2 s, then gives back memory of the card: in a reply first the prompt's staging copies (272 MB at 256K),
+    then up to a quarter of the expert cache, a twelfth at a time. Those experts run on the CPU until the next load or
+    a `POST /v1/vram`. The log says what was refused, with this program's budgets and the commit.
+  - When that does not help either, the request ends with an error. The chat's cache stays as it was and the server goes on.
   - `STRATA_KV_FULL=1` allocates all of `--ctx` at the load instead.
 - On CUDA it asks for 2 MB huge pages and takes 4 KB pages when there are none; those cost the CPU attention about
   30% in TLB misses. On HIP the cache is `hipHostMalloc` memory: a layer the CPU decodes (dense, no sinks or

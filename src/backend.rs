@@ -251,6 +251,9 @@ pub trait Backend: Send {
     /// the memory need not be coherent with the CPU. HIP allocates it non-coherent here, which is measurably cheaper
     /// to read from the GPU; the default is `alloc_host`.
     fn alloc_host_gpu_reads(&self, bytes: usize) -> anyhow::Result<Buf> { self.alloc_host(bytes) }
+    /// Allocate now the scratch that a prompt chunk of `rows` tokens with a widest matrix input of `cols` values needs,
+    /// where the backend otherwise makes it at the first such chunk, in the middle of a request.
+    fn reserve_gemm_x(&self, _rows: usize, _cols: usize) -> anyhow::Result<()> { Ok(()) }
     /// Whether a K/V cache in host RAM may start small and be replaced by a larger one as the chat grows.
     fn grows_host_kv(&self) -> bool { false }
     /// Decode attention of `nt` tokens over a host-RAM cache (`alloc_host`) computed on the CPU, written to `out`
