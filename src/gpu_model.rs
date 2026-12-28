@@ -89,6 +89,7 @@ fn win_min(a: usize, b: usize) -> usize { if a == 0 || b == 0 { a.max(b) } else 
 
 mod arena;
 mod host_share;
+mod kv_host;
 mod prefill;
 pub mod pf_prof;
 pub mod rpc;
@@ -1018,6 +1019,8 @@ pub struct GpuModel<'a> {
     kv_cap: Vec<usize>,
     /// Positions a growing slot starts with and shrinks back to (`KV_START` or `KV_MIN`).
     kv0: usize,
+    /// Positions each slot's K/V caches in host RAM hold at least, when they grow (`kv_host`); empty when they hold `ctx`.
+    kv_host: Vec<usize>,
     /// Per slot (empty when the K/V does not grow): the sliding window its attention sees, 0 for none (`kv_reserve`
     /// opens one when the slot's K/V cannot grow), and the positions the window dropped from the front of its rows.
     /// Position p of a windowed slot is K/V row p - drop; positions stay absolute everywhere else.
@@ -1319,13 +1322,14 @@ impl<'a> GpuModel<'a> {
         let kv = c.n_head_kv * c.head_dim;
         // Several slots of a model without experts: each slot's attention KV starts at KV_START positions and doubles
         // when a request needs more (`kv_need`), up to `ctx`, so that short requests do not each hold `ctx` of VRAM.
-        // A host-RAM KV layer (STRATA_KV_HOST) keeps its `ctx`: growing allocates in VRAM.
+        // A host-RAM KV layer (STRATA_KV_HOST) grows on its own (`kv_host`), as it takes no VRAM.
         // `STRATA_KV_GROW_MOE=1` grows the one slot of a model with experts too (the expert slots give up what the KV
         // takes); with `--parallel` each slot of such a model keeps `ctx`.
         let grow_one = ns == 1 && std::env::var_os("STRATA_KV_GROW_MOE").is_some_and(|v| v != "0");
         let grow = (ns > 1 && !c.is_moe() || grow_one) && ctx > KV_START
             && !(0..c.n_layer).any(crate::host_attn::on_host);
         let mut kv0 = if grow { KV_START } else { ctx };
+        let host_grow = range.clone().any(|il| c.layers[il] == LayerKind::Attn && crate::host_attn::on_host(il)) && kv_host::grows(&*gpu, ctx);
         // The slots' live state stays in VRAM; more slots than fit would end the load out of memory. A dense model's
         // state may take the VRAM its weights leave (less 512 MB of scratch); an MoE's at most half, so that the other
         // half holds experts. A request past the slots waits for one (`serve_slots`).
@@ -1362,7 +1366,8 @@ impl<'a> GpuModel<'a> {
         let win_rows = win_n + WIN_STEP + chunk.min(ctx).max(TMAX) + 1024;
         let win_on = c.n_swa > 0 && c.attn_gate && win_rows < ctx && range == (0..c.n_layer) && gpu.windowed_kv(c.head_dim)
             && !(0..c.n_layer).any(crate::host_attn::on_host) && std::env::var_os("STRATA_KV_FULL").is_none();
-        let kv_len = |il: usize| if win_on && c.swa.get(il).copied().unwrap_or(false) { win_rows } else { kv0 };
+        let kv_len = |il: usize| if win_on && c.swa.get(il).copied().unwrap_or(false) { win_rows }
+            else if host_grow && crate::host_attn::on_host(il) { kv_host::STEP } else { kv0 };
         let load_layer = |il: usize, kind: LayerKind| -> anyhow::Result<Layer> {
             let mixer = if kind == LayerKind::Delta {
                 Mixer::Delta {
@@ -2078,11 +2083,12 @@ impl<'a> GpuModel<'a> {
             crate::say!("dense weights: {chunks} arena chunks, {} MB of them used", bytes >> 20);
         }
         crate::say!(
-            "GPU memory: {:.0} MB for weights and state (KV {:.0} MB for {kv0} tokens{}{}, prefill {:.0} MB){}",
+            "GPU memory: {:.0} MB for weights and state (KV {:.0} MB for {} tokens{}{}, prefill {:.0} MB){}",
             mb(gpu.allocated().unwrap_or(free0.saturating_sub(free1))),
             mb(range.clone().filter(|&i| c.layers[i] == LayerKind::Attn).map(|i| (gpu.kv_words(kv_len(i) * kv, c.head_dim) + gpu.kv_words_v(kv_len(i) * kv, c.head_dim)) * 2).sum()),
+            if host_grow { kv_host::STEP } else { kv0 },
             if ns > 1 { format!(" in each of {ns} slots") } else { String::new() },
-            if grow { format!(", growing to {ctx} on demand") } else { String::new() }, mb(pf.as_ref().map_or(0, |p| p.bytes())),
+            if grow || host_grow { format!(", growing to {ctx} on demand") } else { String::new() }, mb(pf.as_ref().map_or(0, |p| p.bytes())),
             cache.as_ref().map_or(String::new(), |x| if x.mapped() {
                 format!("; plus {} of {} experts read in place from the model file ({:.0} MB)", x.resident_count(), x.total_experts(), mb(x.mapped_bytes()))
             } else {
@@ -2107,7 +2113,7 @@ impl<'a> GpuModel<'a> {
         if c.is_moe() { crate::weights::trim_working_set() } else { crate::weights::trim_model_on_card() }
         let ple_ahead = crate::ple_ahead::PleAhead::new(ple_ring.is_some() && range.start == 0);
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, ple_ahead, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, copy: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
-                      cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
+                      cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0, kv_host: if host_grow { vec![kv_host::STEP; ns] } else { vec![] },
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] }, win, gemm_r,
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
     }
@@ -2150,6 +2156,7 @@ impl<'a> GpuModel<'a> {
         // A slot whose KV grew gives the VRAM back (its new caches are zeroed).
         let shrink = self.kv_cap.get(self.cur).is_some_and(|&n| n > self.kv0);
         if shrink { self.kv_resize(self.cur, self.kv0, false)?; }
+        if !self.kv_host.is_empty() { self.kv_host_resize(self.cur, kv_host::STEP, false)?; }
         for l in self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)) {
             match &l.mixer {
                 Mixer::Delta { conv, s, .. } => { self.gpu.memset(&conv[self.cur])?; self.gpu.memset(&s[self.cur])?; }
@@ -2483,6 +2490,7 @@ impl<'a> GpuModel<'a> {
     /// Under a window (`kv_reserve`) the rows are positions past its drop.
     fn kv_need(&mut self, s: usize, upto: usize) -> anyhow::Result<()> {
         if let Some(n) = self.next.as_mut() { n.kv_need(s, upto)?; }
+        self.kv_host_need(s, upto)?;
         let Some(&cap) = self.kv_cap.get(s) else { return Ok(()) };
         if upto > self.ctx { return Ok(()) }
         // A windowed slot asked for a shorter prompt (`prefill_slots` before `cache_begin` resets it) needs no rows.
@@ -3457,9 +3465,13 @@ impl<'a> GpuModel<'a> {
     fn kv_bufs(&self) -> Vec<(&Buf, usize)> {
         let (rows, ctx) = (self.kv_rows(), self.ctx);
         let short = self.win.is_some();
-        self.layers.iter().enumerate().filter(|(i, _)| !(short && self.is_swa(self.first + i))).map(|(_, l)| (l, rows)).chain(self.mtp.as_ref().map(|h| (&h.layer, rows)))
-            .flat_map(|(l, n)| match &l.mixer {
-                Mixer::Attn { kc, vc, qsa, .. } => [(&kc[self.cur], n), (&vc[self.cur], n)].into_iter().chain(qsa.as_ref().map(|a| (&a.pool[self.cur], ctx))).collect(),
+        self.layers.iter().enumerate().filter(|(i, _)| !(short && self.is_swa(self.first + i))).map(|(i, l)| (l, Some(i))).chain(self.mtp.as_ref().map(|h| (&h.layer, None)))
+            .flat_map(|(l, i)| match &l.mixer {
+                Mixer::Attn { kc, vc, qsa, .. } => {
+                    let (kc, vc) = (&kc[self.cur], &vc[self.cur]);
+                    let [k, v] = i.and_then(|i| self.kv_host_rows(i, kc, vc)).unwrap_or([rows; 2]);
+                    [(kc, k), (vc, v)].into_iter().chain(qsa.as_ref().map(|a| (&a.pool[self.cur], ctx))).collect()
+                }
                 _ => vec![],
             })
             .chain(self.dflash.iter().flat_map(|df| df.layers.iter().filter(|dl| !(short && dl.is_swa)).flat_map(|dl| [(&dl.kc[self.cur], ctx), (&dl.vc[self.cur], ctx)])))

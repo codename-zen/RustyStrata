@@ -679,6 +679,7 @@ impl GpuModel<'_> {
         // The stash stays valid while its KV entries do: this prompt rewrites them only past `reused`. A parked state
         // brings its own KV, which may have been computed in other chunks.
         if best.is_some() || stashed == 0 && self.sys.as_ref().is_some_and(|s| reused < s.3.len()) { self.sys = None; }
+        self.kv_host_fit(tokens.len())?;
         crate::detail!("cache_begin: reused {reused} of keep {keep}");
         Ok(reused)
     }

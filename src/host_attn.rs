@@ -436,8 +436,16 @@ pub fn set_kv_host(value: Option<&str>) {
     };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The first block on the host for the models this test thread loads, over the settings of the process.
+    pub(crate) static TEST_FIRST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether block `il`'s KV cache lives in host RAM (`STRATA_KV_HOST=N`: blocks N and up, `all`: every one).
 pub fn on_host(il: usize) -> bool {
+    #[cfg(test)]
+    if let Some(first) = TEST_FIRST.get() { return il >= first; }
     if let Some(first) = *KV_HOST.lock().unwrap() { return il >= first; }
     match std::env::var("STRATA_KV_HOST").ok().as_deref() {
         None | Some("") => false,
