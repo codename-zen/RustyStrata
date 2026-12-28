@@ -1957,14 +1957,13 @@ impl<'a> GpuModel<'a> {
         };
         // STRATA_KV_HOST: one layer's cache-sized VRAM buffer pair. Prefill copies a host layer's cache prefix into it
         // (a DMA copy, ~10x what the attention kernel reads from mapped memory) and runs the usual kernel on it.
-        let kv_stage = match layers.iter().enumerate().filter(|(il, _)| *il < c.n_layer && crate::host_attn::on_host(*il))
-            .filter_map(|(_, l)| match &l.mixer { Mixer::Attn { kc, .. } => kc.first().map(|b| b.len()), _ => None }).max() {
-            Some(b) if std::env::var_os("STRATA_HA_NO_STAGE").is_none() => match (gpu.alloc(b), gpu.alloc(b)) {
+        let kv_stage = if range.clone().any(|il| c.layers[il] == LayerKind::Attn && crate::host_attn::on_host(il)) && std::env::var_os("STRATA_HA_NO_STAGE").is_none() {
+            let (kb, vb) = (2 * gpu.kv_words(ctx * kv, c.head_dim), 2 * gpu.kv_words_v(ctx * kv, c.head_dim));
+            match (gpu.alloc(kb), gpu.alloc(vb)) {
                 (Ok(k), Ok(v)) => Some((k, v)),
-                _ => { crate::say!("host KV: no VRAM for the {} MB prefill staging, prefill reads the cache over PCIe", 2 * b >> 20); None }
-            },
-            _ => None,
-        };
+                _ => { crate::say!("host KV: no VRAM for the {} MB prefill staging, prefill reads the cache over PCIe", (kb + vb) >> 20); None }
+            }
+        } else { None };
         let gemm_r = c.attn_gate && output.as_ref().is_some_and(|o| gpu.has_gemm_r(o)) && layers.iter().all(|l| match (&l.mixer, &l.ffn) {
             (Mixer::Attn { q, k, v, gate: Some(g), o, qn: Some(_), .. }, Ffn::Dense { gate, up, down, .. }) => [q, k, v, g, o, gate, up, down].iter().all(|w| gpu.has_gemm_r(w)),
             _ => false,
