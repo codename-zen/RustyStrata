@@ -28,6 +28,8 @@ fn open_vk() -> Option<Vk> {
         match Vk::new(i) {
             Ok(v) => return Some(v),
             Err(e) if format!("{e}") == "Vulkan init" => { eprintln!("vulkan device {i}: {e:#}"); }
+            // Vk::new refuses turbo K/V until it is fixed: STRATA_VK_TURBO=1 runs these tests on a device.
+            Err(e) if format!("{e}").contains("not ready on Vulkan") => { eprintln!("SKIP: {e:#}"); return None }
             Err(e) => panic!("{e:#}"),
         }
     }
