@@ -583,7 +583,7 @@ impl GpuModel<'_> {
     /// (KV past them is rewritten, the recurrent state is copied back). The state after `tokens[..sys]` (the system
     /// prompt, `sys <= keep`) is stashed in host memory: a call whose history does not extend the saved one but
     /// starts with the same system prompt starts from there. A saved state that a call replaces is parked in host
-    /// memory (up to `cache_ram`), and a later call that continues it takes it back, so a side request with another
+    /// memory (up to `cache_ram`) or on the disk (`park_on_disk`), and a later call that continues it takes it back, so a side request with another
     /// prompt does not cost the main conversation its cache. Returns the logits and the tokens reused.
     pub fn prefill_cached(&mut self, tokens: &[u32], sys: usize, keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
         self.prefill_cached_with(tokens, sys, keep, &mut |_| Ok(()))
@@ -652,7 +652,7 @@ impl GpuModel<'_> {
             .max_by_key(|(_, p)| p.ids.len()).map(|(i, p)| (i, p.ids.len()))
             .filter(|&(_, n)| n > stashed && !(extends && n <= hit));
         let reused = if let Some((i, n)) = best {
-            let p = self.unpark(i)?;
+            let Some(p) = self.unpark(i, tokens.len())? else { return self.cache_begin(tokens, keep) };
             // Taken without its draft head, the state stays parked for a text prompt.
             let headless = self.parts().zip(&p.parts).any(|(m, c)| m.own_copies(c).1.len() < c.kv.len());
             if p.sys || headless { self.insert_parked(p); }
@@ -1844,6 +1844,7 @@ impl GpuModel<'_> {
 #[cfg(test)]
 mod tests {
     use super::{GpuModel, pack_expert_rows, split_cpu_experts};
+    use crate::gpu_model::Blob;
     use crate::backend::{Backend, Buf, GpuTensor};
     use crate::gguf::Gguf;
     use crate::model::Model;
@@ -2535,6 +2536,24 @@ mod tests {
         });
     }
 
+    /// The same with both on the disk: a state read back without its head stays there for the next text prompt.
+    #[test]
+    fn a_text_and_an_image_chat_swap_on_the_disk() {
+        let dir = std::env::temp_dir().join(format!("strata_park_image_{}", std::process::id()));
+        with_mtp_model("park_image", |gm| {
+            gm.cache_ram = 0;
+            gm.park_on_disk(&dir, 1 << 30).unwrap();
+            gm.prefill_cached(&[1, 2, 3, 4, 5, 6], 0, 5).unwrap();
+            for _ in 0..2 {
+                ask_image(gm, &[9, 10], &[11, 12], 77);
+                assert_eq!(gm.prefill_cached(&[1, 2, 3, 4, 5, 6], 0, 5).unwrap().1, 5);
+            }
+            assert!(ask_image(gm, &[1, 2, 3, 4, 5, 9], &[11, 12], 77) >= 5, "an image added to the text chat");
+            assert!(gm.parked.iter().all(|p| p.file.is_some()));
+        });
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
     #[test]
     fn a_state_parked_with_the_head_gives_the_main_models_copies_without_it() {
         with_mtp_model("pc_own_copies", |gm| {
@@ -2542,8 +2561,8 @@ mod tests {
             let mut pk = gm.snapshot_saved(usize::MAX).unwrap().unwrap();
             // The stub reads zeros: number the copies to see which are used.
             let part = &mut pk.parts[0];
-            for (i, d) in part.slot.iter_mut().chain(&mut part.kv).enumerate() { d.fill(i as u8); }
-            let first = |v: &[&[u8]]| v.iter().map(|d| d[0]).collect::<Vec<_>>();
+            for (i, d) in part.slot.iter_mut().chain(&mut part.kv).enumerate() { *d = Blob::Ram(vec![i as u8; d.len()]); }
+            let first = |v: &[&Blob]| v.iter().map(|d| d.ram().unwrap()[0]).collect::<Vec<_>>();
             let (slot, kv) = gm.own_copies(&pk.parts[0]);
             assert_eq!((first(&slot), first(&kv)), (vec![0], vec![1, 2, 3, 4]), "head row, then main and head K/V");
             ask_image(gm, &[9, 10], &[11, 12], 77);

@@ -229,6 +229,14 @@ struct Engine {
     /// that continues one of them takes it back instead of prefilling it again. 0 keeps none.
     #[arg(long, default_value_t = 4096)]
     cache_ram: usize,
+    /// Folder for the conversation states that `--cache-ram` cannot hold (GPU): each goes to a file there instead of being
+    /// dropped, unencrypted, and is read back when its conversation returns. The files are for the running server only
+    /// and are deleted when it ends. Without it such a conversation is prefilled again.
+    #[arg(long, value_name = "DIR")]
+    cache_disk_path: Option<PathBuf>,
+    /// Most disk space for `--cache-disk-path`, in MB; the states parked longest ago go first.
+    #[arg(long, value_name = "MB", default_value_t = 16384, requires = "cache_disk_path")]
+    cache_disk: usize,
     /// GGUF LoRA adapter(s) to apply at runtime as "path:scale" (repeatable; CPU and GPU).
     #[arg(long, value_name = "PATH:SCALE", action = clap::ArgAction::Append)]
     lora: Vec<String>,
@@ -1119,6 +1127,7 @@ impl Engine {
             anyhow::ensure!(self.parallel <= 1, "--parallel does not work with --rpc");
             anyhow::ensure!(!auto_given, "--chunk dynamic does not work with --rpc");
             anyhow::ensure!(self.prompt_cache.is_none(), "--prompt-cache does not work with --rpc");
+            anyhow::ensure!(self.cache_disk_path.is_none(), "--cache-disk-path does not work with --rpc");
             self.rpc_load(m, &bk, k)?
         };
         let mut auto = auto_given.then(|| (auto_min_chunk(self.ctx), auto_max_chunk().max(auto_min_chunk(self.ctx))));
@@ -1181,6 +1190,12 @@ impl Engine {
         settings(self, self.chunk(), mtp);
         g.short = short;
         g.cache_ram = self.cache_ram << 20;
+        if let Some(dir) = &self.cache_disk_path {
+            match g.park_on_disk(dir, (self.cache_disk as u64) << 20) {
+                Ok(()) => say!("parked chats: up to {} MB in {}", self.cache_disk, dir.display()),
+                Err(e) => say!("warning: no chats are parked in {}: {e:#}", dir.display()),
+            }
+        }
         if let Some(p) = &self.prompt_cache {
             if g.cache_ram == 0 {
                 g.cache_ram = 2048 << 20;
@@ -9166,6 +9181,18 @@ mod prompt_cache_path_tests {
         let cli = Cli::try_parse_from(["rustystrata", "serve", "--prompt-cache", "/var/cache/strata/"]).unwrap();
         let Some(Cmd::Serve { engine, .. }) = cli.cmd else { panic!("expected serve") };
         assert_eq!(engine.prompt_cache.as_deref(), Some(Path::new("/var/cache/strata/")));
+    }
+
+    #[test]
+    fn serve_cli_takes_a_folder_for_parked_chats() {
+        let engine = |args: &[&str]| match Cli::try_parse_from(["rustystrata", "serve"].iter().chain(args)).map(|c| c.cmd) {
+            Ok(Some(Cmd::Serve { engine, .. })) => Some((engine.cache_disk_path, engine.cache_disk)),
+            _ => None,
+        };
+        assert_eq!(engine(&[]), Some((None, 16384)), "off by default");
+        assert_eq!(engine(&["--cache-disk-path", "parked"]), Some((Some("parked".into()), 16384)));
+        assert_eq!(engine(&["--cache-disk-path", "parked", "--cache-disk", "4096"]), Some((Some("parked".into()), 4096)));
+        assert_eq!(engine(&["--cache-disk", "4096"]), None, "a limit without a folder does nothing");
     }
 
     #[test]

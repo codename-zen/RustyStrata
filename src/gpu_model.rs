@@ -94,6 +94,7 @@ fn win_min(a: usize, b: usize) -> usize { if a == 0 || b == 0 { a.max(b) } else 
 mod arena;
 mod host_share;
 mod kv_host;
+mod park_disk;
 mod prefill;
 pub mod pf_prof;
 pub mod rpc;
@@ -330,15 +331,22 @@ fn saved_lens(layers: &[Layer]) -> impl Iterator<Item = (usize, usize)> + '_ {
 /// rows of its positions in each attention layer.
 /// `sys`: the state right after a system prompt (`stash`). It is kept when a conversation that starts with it is parked,
 /// and copied, not taken, when a prompt starts from it, so several system prompts stay reusable across conversations.
-#[derive(Clone)]
-struct Parked { ids: Vec<u32>, owner: u64, parts: Vec<PartCopy>, sys: bool }
+/// `file`: where the copies are when they are on the disk (`park_disk`).
+struct Parked { ids: Vec<u32>, owner: u64, parts: Vec<PartCopy>, sys: bool, file: Option<std::fs::File> }
 
 /// One part's share of a parked state: its history ring position, saved slot buffers and KV rows.
-#[derive(Clone)]
-struct PartCopy { ple_prev: [i64; 2], slot: Vec<Vec<u8>>, kv: Vec<Vec<u8>> }
+struct PartCopy { ple_prev: [i64; 2], slot: Vec<Blob>, kv: Vec<Blob> }
+
+/// The copy of one buffer: in RAM, or in the state's file from byte `at` on, with a checksum.
+enum Blob { Ram(Vec<u8>), Disk { at: u64, len: usize, sum: [u64; 4] } }
+
+impl Blob {
+    fn len(&self) -> usize { match self { Blob::Ram(v) => v.len(), Blob::Disk { len, .. } => *len } }
+    fn ram(&self) -> anyhow::Result<&[u8]> { match self { Blob::Ram(v) => Ok(v), Blob::Disk { .. } => bail!("the state is on the disk") } }
+}
 
 impl Parked {
-    fn bytes(&self) -> usize { self.parts.iter().flat_map(|p| p.slot.iter().chain(&p.kv)).map(Vec::len).sum() }
+    fn bytes(&self) -> usize { self.parts.iter().flat_map(|p| p.slot.iter().chain(&p.kv)).map(Blob::len).sum() }
 
     /// Whether two states hold the same buffers. A draft head present or set aside changes which the model has, so a
     /// state parked with one must not replace or shadow a state parked without it. Slot buffers are whole copies and
@@ -925,6 +933,8 @@ pub struct GpuModel<'a> {
     sys_owner: u64,
     /// Host memory for `parked`, in bytes (0 = keep none).
     pub cache_ram: usize,
+    /// The folder for the parked states that `cache_ram` cannot hold (`park_on_disk`).
+    disk: Option<park_disk::Disk>,
     /// Optional disk path for persisting `parked` / `saved` conversation states across restarts (Warm Start).
     pub prompt_cache_path: Option<std::path::PathBuf>,
     ctx: usize,
@@ -2114,7 +2124,7 @@ impl<'a> GpuModel<'a> {
         let _ = &mut ext_draft;
         if c.is_moe() { crate::weights::trim_working_set() } else { crate::weights::trim_model_on_card() }
         let ple_ahead = crate::ple_ahead::PleAhead::new(ple_ring.is_some() && range.start == 0);
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, ple_ahead, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, copy: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, ple_ahead, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, disk: None, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, copy: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0, kv_host: if host_grow { vec![kv_host::STEP; ns] } else { vec![] },
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] }, win, gemm_r,
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, kv_stage_given: false, hand: Vec::new() })
@@ -2325,9 +2335,8 @@ impl<'a> GpuModel<'a> {
 
     /// The copies of `c` for this part's `slot` and `kv_bufs`. A state parked with the draft head serves the model
     /// with the head set aside too: the main model's copies are the same, the head's are left out.
-    fn own_copies<'c>(&self, c: &'c PartCopy) -> (Vec<&'c [u8]>, Vec<&'c [u8]>) {
-        let mut slot: Vec<_> = c.slot.iter().map(Vec::as_slice).collect();
-        let mut kv: Vec<_> = c.kv.iter().map(Vec::as_slice).collect();
+    fn own_copies<'c>(&self, c: &'c PartCopy) -> (Vec<&'c Blob>, Vec<&'c Blob>) {
+        let (mut slot, mut kv): (Vec<_>, Vec<_>) = (c.slot.iter().collect(), c.kv.iter().collect());
         if let Some((mtp, dflash, _)) = &self.drafts_off {
             let own = self.kv_bufs().len();
             let head_kv = mtp.as_ref().map_or(0, |h| match &h.layer.mixer { Mixer::Attn { qsa, .. } => 2 + qsa.is_some() as usize, _ => 0 })
@@ -3454,7 +3463,7 @@ impl<'a> GpuModel<'a> {
         }
         // Also keep it among the parked states: the per-slot stash holds one system prompt, a caller that alternates
         // two would otherwise read each from scratch.
-        if let Some(mut pk) = self.snapshot_saved(self.cache_ram)? {
+        if let Some(mut pk) = self.copy_saved()? {
             pk.sys = true;
             self.insert_parked(pk);
             self.evict_parked();
@@ -3480,34 +3489,39 @@ impl<'a> GpuModel<'a> {
             .collect()
     }
 
-    /// Snapshot the current saved GPU state into a host-memory `Parked` record if it fits in `cache_ram`.
-    fn snapshot_saved(&self, cap: usize) -> anyhow::Result<Option<Parked>> {
+    /// The buffers of the saved state, part by part. Empty: there is nothing to park.
+    fn saved_parts(&self) -> Vec<park_disk::Part<'_>> {
         let n = self.saved_ids.len();
         // A window's rows are not the positions of its ids; a worker's state has no host copy.
-        if n == 0 || self.saved_pos != n || self.windowed(self.cur) || !self.rpc.is_empty() {
+        if n == 0 || self.saved_pos != n || self.windowed(self.cur) || !self.rpc.is_empty() { return vec![] }
+        self.parts().map(|q| park_disk::Part {
+            ple_prev: q.saved_ple_prev,
+            slot: q.slot().into_iter().map(|b| park_disk::Src::Gpu(&*q.gpu, b, b.len())).collect(),
+            kv: q.kv_bufs().into_iter().map(|(b, r)| park_disk::Src::Gpu(&*q.gpu, b, b.len() / r * n)).collect(),
+        }).collect()
+    }
+
+    /// Snapshot the current saved GPU state into a host-memory `Parked` record if it fits in `cap` bytes.
+    fn snapshot_saved(&self, cap: usize) -> anyhow::Result<Option<Parked>> {
+        let (n, parts) = (self.saved_ids.len(), self.saved_parts());
+        if parts.is_empty() {
             crate::detail!("park: nothing to park ({} saved ids at position {}, windowed {})", n, self.saved_pos, self.windowed(self.cur));
             return Ok(None)
         }
-        let mut size = 0;
-        let mut p = Some(self);
-        while let Some(q) = p {
-            size += q.kv_bufs().iter().map(|(b, r)| b.len() / r * n).sum::<usize>() + q.slot().iter().map(|b| b.len()).sum::<usize>();
-            p = q.next.as_deref();
-        }
+        let size = parts.iter().map(park_disk::Part::bytes).sum::<usize>();
         if size > cap {
-            crate::detail!("park: a {n}-token state needs {size} B, cache_ram is {cap} B: not parked");
+            crate::detail!("park: a {n}-token state needs {size} B, cache_ram is {cap} B: not parked in RAM");
             return Ok(None)
         }
-        let mut parts = vec![];
-        let mut p = Some(self);
-        while let Some(q) = p {
-            let g = &q.gpu;
-            let slot = q.slot().iter().map(|b| g.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?;
-            let kv = q.kv_bufs().iter().map(|(b, r)| g.get::<u8>(b, 0, b.len() / r * n)).collect::<anyhow::Result<_>>()?;
-            parts.push(PartCopy { ple_prev: q.saved_ple_prev, slot, kv });
-            p = q.next.as_deref();
-        }
-        Ok(Some(Parked { ids: self.saved_ids.clone(), owner: self.saved_owner, parts, sys: false }))
+        let copy = |v: &[park_disk::Src]| v.iter().map(|b| b.to_ram().map(Blob::Ram)).collect::<anyhow::Result<_>>();
+        let parts = parts.iter().map(|p| Ok(PartCopy { ple_prev: p.ple_prev, slot: copy(&p.slot)?, kv: copy(&p.kv)? })).collect::<anyhow::Result<_>>()?;
+        Ok(Some(Parked { ids: self.saved_ids.clone(), owner: self.saved_owner, parts, sys: false, file: None }))
+    }
+
+    /// A copy of the saved state to park: in RAM if `cache_ram` can hold it, else on the disk (`park_on_disk`).
+    fn copy_saved(&mut self) -> anyhow::Result<Option<Parked>> {
+        let pk = self.snapshot_saved(self.cache_ram)?;
+        Ok(if pk.is_none() { self.saved_to_disk() } else { pk })
     }
 
     fn insert_parked(&mut self, mut pk: Parked) {
@@ -3520,13 +3534,18 @@ impl<'a> GpuModel<'a> {
         self.parked.insert(0, pk);
     }
 
-    /// Drop the least recently parked states that exceed `cache_ram`.
+    /// Move the least recently parked states that exceed `cache_ram` to the disk, or drop them.
     fn evict_parked(&mut self) {
-        let (mut dropped, mut total) = (0, self.parked.iter().map(Parked::bytes).sum::<usize>());
+        let (mut moved, mut dropped) = (0, 0);
+        let mut total = self.parked.iter().filter(|p| p.file.is_none()).map(Parked::bytes).sum::<usize>();
         while total > self.cache_ram {
-            match self.parked.pop() { Some(p) => { total -= p.bytes(); dropped += 1; } None => break }
+            let Some(i) = self.parked.iter().rposition(|p| p.file.is_none()) else { break };
+            let p = self.parked.remove(i);
+            total -= p.bytes();
+            match self.ram_to_disk(i, p) { Some(p) => { self.parked.insert(i, p); moved += 1; } None => dropped += 1 }
         }
-        crate::detail!("park: {} states, {total} of {} B, {dropped} evicted", self.parked.len(), self.cache_ram);
+        self.disk_room(0, 0);
+        crate::detail!("park: {} states, {total} of {} B in RAM, {moved} moved to the disk, {dropped} evicted", self.parked.len(), self.cache_ram);
     }
 
     /// The saved state is a kept reply and the stash holds the history before it (as `save_slot` tests).
@@ -3538,7 +3557,7 @@ impl<'a> GpuModel<'a> {
     /// Copy the saved state to host memory, so a later request that continues it can take it back (`unpark`). The
     /// caller evicts (`evict_parked`) once it took what it needs, so this does not push that state out.
     fn park(&mut self) -> anyhow::Result<()> {
-        if let Some(pk) = self.snapshot_saved(self.cache_ram)? {
+        if let Some(pk) = self.copy_saved()? {
             self.insert_parked(pk);
             if self.prompt_cache_path.is_some() && self.tail().drafts_off.is_none() {
                 if let Err(e) = self.save_prompt_cache() {
@@ -3555,7 +3574,7 @@ impl<'a> GpuModel<'a> {
         if self.tail().drafts_off.is_some() { return Ok(()) }
         if !self.saved_ids.is_empty()
             && path.exists()
-            && self.parked.iter().take(2).any(|pk| pk.owner == self.saved_owner && pk.ids == self.saved_ids)
+            && self.parked.iter().take(2).any(|pk| pk.file.is_none() && pk.owner == self.saved_owner && pk.ids == self.saved_ids)
         {
             return Ok(());
         }
@@ -3599,7 +3618,7 @@ impl<'a> GpuModel<'a> {
     pub fn save_prompt_cache(&self) -> anyhow::Result<()> {
         let Some(path) = &self.prompt_cache_path else { return Ok(()) };
         if self.parked.is_empty() { return Ok(()) }
-        self.write_states(path, &self.parked.iter().filter(|p| self.parked_fits(p)).take(4).collect::<Vec<_>>())
+        self.write_states(path, &self.parked.iter().filter(|p| p.file.is_none() && self.parked_fits(p)).take(4).collect::<Vec<_>>())
     }
 
     /// Write `entries` to `path` (a temporary file renamed over it), in the format `read_states` reads.
@@ -3630,12 +3649,12 @@ impl<'a> GpuModel<'a> {
                 w.write_all(&(part.slot.len() as u32).to_le_bytes())?;
                 for s in &part.slot {
                     w.write_all(&(s.len() as u64).to_le_bytes())?;
-                    w.write_all(s)?;
+                    w.write_all(s.ram()?)?;
                 }
                 w.write_all(&(part.kv.len() as u32).to_le_bytes())?;
                 for k in &part.kv {
                     w.write_all(&(k.len() as u64).to_le_bytes())?;
-                    w.write_all(k)?;
+                    w.write_all(k.ram()?)?;
                 }
             }
         }
@@ -3739,7 +3758,7 @@ impl<'a> GpuModel<'a> {
                     ensure!(len <= file_len, "truncated or corrupt");
                     let mut buf = vec![0u8; len];
                     r.read_exact(&mut buf)?;
-                    slot.push(buf);
+                    slot.push(Blob::Ram(buf));
                 }
                 r.read_exact(&mut u4)?;
                 let n_kv = u32::from_le_bytes(u4) as usize;
@@ -3750,11 +3769,11 @@ impl<'a> GpuModel<'a> {
                     ensure!(len <= file_len, "truncated or corrupt");
                     let mut buf = vec![0u8; len];
                     r.read_exact(&mut buf)?;
-                    kv.push(buf);
+                    kv.push(Blob::Ram(buf));
                 }
                 parts.push(PartCopy { ple_prev: [p0, p1], slot, kv });
             }
-            loaded.push(Parked { ids, owner, parts, sys: false });
+            loaded.push(Parked { ids, owner, parts, sys: false, file: None });
         }
         Ok(loaded)
     }
@@ -3769,11 +3788,12 @@ impl<'a> GpuModel<'a> {
         let (mut parts, mut p) = (vec![], Some(self));
         while let Some(q) = p {
             let s = q.sys.as_ref().context("stash missing in a part")?;
-            let kv = pk.parts[parts.len()].kv.iter().zip(q.kv_bufs()).map(|(d, (b, r))| d[..b.len() / r * n].to_vec()).collect();
-            parts.push(PartCopy { ple_prev: s.2, slot: s.0.clone(), kv });
+            let kv = pk.parts[parts.len()].kv.iter().zip(q.kv_bufs()).map(|(d, (b, r))| Ok(Blob::Ram(d.ram()?[..b.len() / r * n].to_vec())))
+                .collect::<anyhow::Result<_>>()?;
+            parts.push(PartCopy { ple_prev: s.2, slot: s.0.iter().cloned().map(Blob::Ram).collect(), kv });
             p = q.next.as_deref();
         }
-        Ok(Some(Parked { ids: s.3.clone(), owner: pk.owner, parts, sys: false }))
+        Ok(Some(Parked { ids: s.3.clone(), owner: pk.owner, parts, sys: false, file: None }))
     }
 
     /// Write slot `s`'s saved state (its cached prompt) to `path` (`serve --slot-save-path`); returns its tokens and
@@ -3801,7 +3821,7 @@ impl<'a> GpuModel<'a> {
         pk.owner = owner;
         let n = pk.ids.len();
         self.parked.insert(0, pk);
-        if let Err(e) = self.unpark(0) { self.reset()?; return Err(e); }
+        if let Err(e) = self.unpark(0, n) { self.reset()?; return Err(e); }
         self.evict_parked();
         // The history the saved state continues (`save_slot`) becomes the stash: its KV rows are in place. An
         // older stash is gone with the KV rows it named.
@@ -3811,7 +3831,8 @@ impl<'a> GpuModel<'a> {
             let mut q = Some(&mut *self);
             for c in st.parts {
                 let Some(m) = q else { break };
-                (m.sys, m.sys_owner) = (Some((c.slot, st.ids.len(), c.ple_prev, st.ids.clone())), owner);
+                let slot = c.slot.iter().map(|b| b.ram().map(<[u8]>::to_vec)).collect::<anyhow::Result<_>>()?;
+                (m.sys, m.sys_owner) = (Some((slot, st.ids.len(), c.ple_prev, st.ids.clone())), owner);
                 q = m.next.as_deref_mut();
             }
         }
@@ -3828,29 +3849,49 @@ impl<'a> GpuModel<'a> {
     }
 
     /// Make parked state `i` the saved state and return to it; the saved state is parked in its place. Returns the
-    /// host copy, which is no longer parked.
-    fn unpark(&mut self, i: usize) -> anyhow::Result<Parked> {
+    /// copy, which is no longer parked, or `None` when its file could not be read: the slot then starts over. `rows`: the
+    /// positions to make room for, so that the caches grow once for all of the prompt.
+    fn unpark(&mut self, i: usize, rows: usize) -> anyhow::Result<Option<Parked>> {
         let p = self.parked.remove(i);
         // As `cache_begin`: park the history before a kept reply, not the reply.
         if self.reply_on_stash() { self.unstash()?; }
         self.park()?;
-        self.kv_need(self.cur, p.ids.len())?;
+        if let Err(e) = self.kv_need(self.cur, rows.min(self.ctx)) {
+            // The chat stays parked for a later prompt.
+            self.parked.insert(0, p);
+            self.evict_parked();
+            return Err(e);
+        }
         // A slot that never saved has no buffers to take the state yet.
         if self.saved.is_empty() { self.save_state()?; }
         // A state read from a file must fit the buffers it goes to.
         ensure!(self.parts_fit(&p.parts, p.ids.len()), "saved state does not fit this model's buffers");
+        let t = std::time::Instant::now();
+        if let Err(e) = self.put_parked(&p) {
+            if p.file.is_none() { return Err(e) }
+            crate::say!("a parked chat of {} tokens could not be read back from the disk, so it is read again: {e:#}", p.ids.len());
+            self.reset()?;
+            return Ok(None);
+        }
+        if p.file.is_some() { crate::detail!("park: a {}-token state back from the disk in {} ms", p.ids.len(), t.elapsed().as_millis()); }
+        self.reply_kept = false;
+        self.restore_state()?;
+        Ok(Some(p))
+    }
+
+    /// Copy a parked state into this model's buffers, as the saved state.
+    fn put_parked(&mut self, p: &Parked) -> anyhow::Result<()> {
+        let mut r = park_disk::Reader::new(p)?;
         let mut q = Some(&mut *self);
         for c in &p.parts {
             let Some(m) = q else { break };
             let (slot, kv) = m.own_copies(c);
-            for (b, d) in m.slot().iter().zip(slot) { m.gpu.put(d, b, 0)?; }
-            for ((b, _), d) in m.kv_bufs().iter().zip(kv) { m.gpu.put(d, b, 0)?; }
+            for (b, d) in m.slot().into_iter().zip(slot) { r.put(d, &*m.gpu, b)?; }
+            for ((b, _), d) in m.kv_bufs().into_iter().zip(kv) { r.put(d, &*m.gpu, b)?; }
             (m.saved_pos, m.saved_ple_prev, m.saved_ids, m.saved_owner) = (p.ids.len(), c.ple_prev, p.ids.clone(), p.owner);
             q = m.next.as_deref_mut();
         }
-        self.reply_kept = false;
-        self.restore_state()?;
-        Ok(p)
+        Ok(())
     }
 
     /// Return to the state of the last `stash`, which also becomes the saved state.
@@ -6285,9 +6326,9 @@ mod tests {
     #[test]
     fn parked_shape_is_the_buffers_not_the_token_count() {
         // `kv` is each copy's length in bytes, as `snapshot_saved` writes it (`one row per token`).
-        let parked = |ids: usize, slot: &[usize], kv: &[usize]| super::Parked { ids: vec![0; ids], owner: 0, sys: false,
-            parts: vec![super::PartCopy { ple_prev: [0, 0], slot: slot.iter().map(|&n| vec![0u8; n]).collect(),
-                kv: kv.iter().map(|&n| vec![0u8; n]).collect() }] };
+        let parked = |ids: usize, slot: &[usize], kv: &[usize]| super::Parked { ids: vec![0; ids], owner: 0, sys: false, file: None,
+            parts: vec![super::PartCopy { ple_prev: [0, 0], slot: slot.iter().map(|&n| super::Blob::Ram(vec![0u8; n])).collect(),
+                kv: kv.iter().map(|&n| super::Blob::Ram(vec![0u8; n])).collect() }] };
         let base = parked(10, &[4], &[80]);
         assert!(base.same_shape(&parked(20, &[4], &[160])), "the same row width at twice the tokens is one shape");
         assert!(!base.same_shape(&parked(10, &[4], &[80, 80])), "a KV buffer the head set aside changes the shape");

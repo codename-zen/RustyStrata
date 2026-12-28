@@ -48,7 +48,7 @@ The load prints the split, such as `layers 0-11 on 192.168.1.5:50052, 12-35 on t
 Generate, chat and serve with one conversation, greedy and sampled, n-gram drafts, and a local multi-GPU split with it.
 MoE models and MTP drafts should work but have not been tested over the network yet.
 
-These are refused with `--rpc`: `--parallel` above 1, images, `--prompt-cache` and slot save/restore,
+These are refused with `--rpc`: `--parallel` above 1, images, `--prompt-cache`, `--cache-disk-path` and slot save/restore,
 `--chunk dynamic`, EAGLE3, DFlash and `--draft-model`, models with PLE layers, and the models that do not run on the
 main engine (DeepSeek, GLM, Hy4, Inkling 2, Gemma 4 and the others in MODELS.md). `--cache-ram` is set to 0.
 

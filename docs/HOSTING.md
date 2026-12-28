@@ -60,7 +60,8 @@ their key. The request fields are in [USAGE.md](USAGE.md). A streamed reply repo
 - Clients send `Authorization: Bearer <key>` (`Bearer` as written) or `x-api-key: <key>` (Anthropic).
 - Each key reuses only its own cached conversations (`--cache-ram`), so `cached_tokens` and response times tell a
   customer nothing about another. End users behind one key are not separated from each other.
-- Prompts and replies are never written to disk.
+- Prompts and replies are never written to disk, unless you turn on `--cache-disk-path`, `--prompt-cache` or
+  `--slot-save-path`.
 
 The key file has one `name key` pair a line, and the name goes into the usage log. `#` starts a comment, so a key
 cannot contain `#`. A key has at least 16 characters. Names and keys must not repeat, and the admin key must not be

@@ -218,6 +218,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 | `--vram-margin MB` | not set (512 for the expert slots) | VRAM left free. `512,256` is per device in `--device` order, `0:512,1:256` per GPU index. `/api/load`'s `vram_margin` takes the same three forms. |
 | `--ram-margin MB`, `--max-ram MB` | 512, 0 | Host RAM left free, or an absolute cap. See [LORA.md](LORA.md). |
 | `--cache-ram MB` | 4096 | Host memory for parked conversations. See [Prompt caching](#prompt-caching). |
+| `--cache-disk-path DIR`, `--cache-disk MB` | none, 16384 | Folder and space for parked conversations that `--cache-ram` cannot hold. See [Parked conversations on disk](#parked-conversations-on-disk). |
 | `--arena` | off | Reads the model into RAM at load instead of mapping it, if it fits with 6 GB to spare. |
 | `--tail-skip R` | 0 (off) | Skips low-ranked experts outside VRAM. Faster decode, other answers. |
 
@@ -677,6 +678,26 @@ reports it as `usage.prompt_tokens_details.cached_tokens`.
   by the same model layout, `--kv` and device split; an incompatible or unreadable existing file is left untouched.
   With `--cache-ram 0` it parks up to 2048 MB per model.
 - With customer keys, each key reuses only its own cached conversations. See [HOSTING.md](HOSTING.md).
+
+### Parked conversations on disk
+
+A long conversation can be larger than `--cache-ram` (about 3.4 GB at 256K tokens for Qwen4-35B-A3B with `--kv q8`).
+It is then dropped when another one takes its place, and prefilled again when it returns.
+With `--cache-disk-path DIR` it goes to a file in `DIR` instead and is read back. So do the ones that newer
+conversations push out of `--cache-ram`; `--cache-ram 0` puts all of them on the disk.
+
+- `--cache-disk MB` limits the space. The conversations parked longest ago go first. While two long conversations swap
+  places, the one being read back does not count, so the folder can hold one more for a moment.
+- **The files hold your conversations unencrypted.** On Windows no other program can open them while the server runs. A
+  file left by a power cut has the permissions of its folder, so choose one in your user folder. On Linux and macOS a file
+  has no name in the folder from the start, and only its space is taken.
+- They are for the running server only and are gone when it ends or is killed. What a power cut leaves is deleted at the next
+  start with the same folder. Nothing but the server's own files (`strata-parked-*.kv` with its header) is deleted there,
+  and not those of another running server. Several servers can share a folder; each has its own limit.
+- Loading another model and `--auto-unload` drop them too. `--prompt-cache` is the one that survives a restart.
+- The copies go through one 16 MB buffer, so they need no RAM for the conversation, and on Windows not the file cache either.
+- A full disk or a damaged file costs one line in the log, and the conversation is prefilled again.
+- Main engine on the GPU only, not with `--rpc`.
 
 ### Slot save and restore
 

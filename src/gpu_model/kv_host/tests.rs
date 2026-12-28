@@ -16,13 +16,13 @@ const CTX: usize = 3 * STEP + 1000;
 const ROW: usize = 3 * 256;
 
 #[derive(Default)]
-struct Mem {
+pub(in crate::gpu_model) struct Mem {
     /// Live buffers: address, bytes.
     live: BTreeMap<u64, usize>,
-    host: usize,
+    pub(in crate::gpu_model) host: usize,
     host_peak: usize,
     /// Host bytes there is room for (`None`: no limit).
-    room: Option<usize>,
+    pub(in crate::gpu_model) room: Option<usize>,
     card: usize,
     /// Card bytes above which the driver refuses every allocation, in RAM too, as Windows does (`None`: no limit).
     budget: Option<usize>,
@@ -30,8 +30,8 @@ struct Mem {
     graphs: HashMap<u64, Vec<u64>>,
     rec: Option<Vec<u64>>,
 }
-type Shared = Arc<Mutex<Mem>>;
-fn lock(m: &Shared) -> std::sync::MutexGuard<'_, Mem> { m.lock().unwrap_or_else(|e| e.into_inner()) }
+pub(in crate::gpu_model) type Shared = Arc<Mutex<Mem>>;
+pub(in crate::gpu_model) fn lock(m: &Shared) -> std::sync::MutexGuard<'_, Mem> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 
 struct Owner { _data: Vec<u64>, addr: u64, host: usize, card: usize, mem: Shared }
 impl Drop for Owner {
@@ -203,7 +203,7 @@ impl Backend for Toy {
 }
 
 /// Run `f` on the tiny model with its caches in host RAM, or in VRAM.
-fn with_model(tag: &str, gpu: Box<dyn Backend>, slots: usize, host: bool, f: impl FnOnce(&mut GpuModel)) {
+pub(in crate::gpu_model) fn with_model(tag: &str, gpu: Box<dyn Backend>, slots: usize, host: bool, f: impl FnOnce(&mut GpuModel)) {
     with_file(tag, |p| crate::testutil::make_qwen3(p, 0), gpu, slots, host, f)
 }
 
@@ -222,12 +222,12 @@ fn with_file(tag: &str, make: impl FnOnce(&std::path::Path), gpu: Box<dyn Backen
     let _ = std::fs::remove_file(&path);
 }
 
-fn toy(grows: bool) -> (Box<dyn Backend>, Shared) {
+pub(in crate::gpu_model) fn toy(grows: bool) -> (Box<dyn Backend>, Shared) {
     let mem = Shared::default();
     (Box::new(Toy { mem: mem.clone(), grows }), mem)
 }
 
-fn prompt(n: usize, seed: usize) -> Vec<u32> { (0..n).map(|i| ((i * i + seed * i + i / 7 + seed) % 8) as u32).collect() }
+pub(in crate::gpu_model) fn prompt(n: usize, seed: usize) -> Vec<u32> { (0..n).map(|i| ((i * i + seed * i + i / 7 + seed) % 8) as u32).collect() }
 
 fn cap(gm: &GpuModel) -> usize { gm.kv_host.get(gm.cur).copied().unwrap_or(0) }
 
