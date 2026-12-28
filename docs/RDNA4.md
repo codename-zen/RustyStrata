@@ -284,7 +284,7 @@ The n-gram table left the page cache before each run, so that every build paid f
 Measured on the CPU alone, on 28 December 2026 [M]: a Ryzen 7 9700X with 8 threads and DDR5-6400.
 The routing of a story and of a program was recorded, and the worker's requests were replayed at the hit rates of real runs (92%).
 Main and the new version took turns.
-The effect on the card is not measured yet.
+The effect on whole answers is in the last table of this part, and it is smaller than the estimates here.
 
 **Where the time of the missing experts goes**, for a story step of 46 missing picks (40 different experts, 50 MB):
 
@@ -321,6 +321,27 @@ Two or three tokens that share an expert now have kernels of their own. Before, 
 - Another program used 1 to 4 cores during this last table, so its times are higher than those above.
 - The estimates count only the part of an answer that the card waits for: it works on its own experts for 45 to 70 us a layer meanwhile.
 - **The results are bit for bit those of the old kernels**, for every request of the replay and for random blocks.
+
+**With the card** [M], in three rounds of new and old in turns, with 450 tokens an answer. The figures are the time of a step:
+
+| | Experts in 6900 MB of the card (92 to 97% hits) | Experts in 4400 MB (78 to 90% hits) |
+|---|---|---|
+| Story, new text | -2.6% | +10.2% |
+| Program, new text | +3.5% | +11.8% |
+| Story, seen before | +2.2% | +4.5% |
+| Program, seen before | +4.6% | +10.2% |
+
+- With 6900 MB the gain is about 2% and close to the noise: one slow first round makes the story's figure negative.
+- With 4400 MB more experts run on the CPU, and the gain is about 9%.
+- The text was the same in all 24 comparisons.
+- The 6900 MB runs also had the KV cache that grows with the chat.
+
+### Found: Windows refuses memory at about 10.6 GB
+
+With 10.9 GB asked for on a card of 16 GB that other programs also use, the driver refused allocations of 8 to 256 MB, also for buffers in RAM, with more than 10 GB of RAM free [M].
+At each refusal in the server the program's use of the card was equal to its budget, 10,568 to 10,597 MB.
+`rdna4_probe alloc` tells the possible causes apart: 5 refusals with a full card, none in 3291 allocations with 2.5 GB less on it, and a larger page file did not help.
+The engine now makes room when that happens. A smaller `STRATA_EXPERT_MB`, here 6300, avoids it.
 
 **Measured and dropped** for the CPU's share:
 
