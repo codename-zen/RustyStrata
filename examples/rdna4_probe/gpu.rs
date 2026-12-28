@@ -21,6 +21,8 @@ impl Run { pub fn gpu(&self) -> f64 { self.stamps.last().unwrap() - self.stamps[
 
 pub struct Gpu {
     _entry: ash::Entry,
+    instance: ash::Instance,
+    pd: vk::PhysicalDevice,
     pub dev: ash::Device,
     pub amd: bool,
     pub family: u32,
@@ -99,8 +101,27 @@ impl Gpu {
             calibrated: cal.then(|| ash::khr::calibrated_timestamps::Device::new(&instance, &dev)),
             cond: cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &dev)),
             import: import.then(|| ash::ext::external_memory_host::Device::new(&instance, &dev)),
-            sg: (sg.min_subgroup_size, sg.max_subgroup_size), _entry: entry, dev, family, transfer, queue, layout, pools, queries, fence, t0: Instant::now(),
+            sg: (sg.min_subgroup_size, sg.max_subgroup_size), _entry: entry, instance, pd, dev, family, transfer, queue, layout, pools, queries, fence, t0: Instant::now(),
         })
+    }
+
+    /// The first memory type of `bits` with exactly the property flags `want`; for `VRAM` and `HOST` any that has
+    /// them, on a driver without the exact one (a CPU one).
+    pub fn memory_type(&self, want: u32, bits: u32) -> Option<u32> {
+        let flags = |i: u32| self.mem.memory_types[i as usize].property_flags.as_raw();
+        let mut types = (0..self.mem.memory_type_count).filter(|&i| bits & 1 << i != 0);
+        types.clone().find(|&i| flags(i) == want).or_else(|| types.find(|&i| flags(i) & want == want))
+    }
+
+    /// This program's use and budget of each heap (`VK_EXT_memory_budget`).
+    pub fn budgets(&self) -> String {
+        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+        unsafe { self.instance.get_physical_device_memory_properties2(self.pd, &mut p) };
+        (0..self.mem.memory_heap_count as usize).map(|h| {
+            let card = self.mem.memory_heaps[h].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+            format!("{} heap {h} uses {} of a budget of {} MB, ", if card { "card" } else { "RAM" }, b.heap_usage[h] >> 20, b.heap_budget[h] >> 20)
+        }).collect()
     }
 
     pub fn now(&self) -> f64 { self.t0.elapsed().as_secs_f64() }
