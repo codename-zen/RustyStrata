@@ -1,8 +1,11 @@
 """Chats that leave for the disk (`serve --cache-disk-path DIR --cache-ram 0`) and return, on Windows: the time to the
-first word, the text against the one without leaving, the peak of the server's memory and of the commit, and the files.
-About 4 minutes, on a freshly started server with `--ctx 262144`:
+first word, the peak of the server's memory and of the commit, and the files. With `--same-as`, also every text against
+the same run on a server that parks in RAM (`--cache-ram 8192`). Texts within one run cannot be compared: a repeated
+question can get another text, because the experts on the card have changed since.
+About 3 minutes each, on a freshly started server with `--ctx 262144` and the same settings otherwise:
 
-  python tools/park_check.py out.json --dir DIR --key-file KEY
+  python tools/park_check.py ram.json --dir DIR --key-file KEY       (server with --cache-ram 8192)
+  python tools/park_check.py disk.json --dir DIR --key-file KEY --same-as ram.json
 """
 import argparse, ctypes, json, os, pathlib, shutil, subprocess, sys, threading, time, urllib.parse
 from ctypes import wintypes as w
@@ -81,33 +84,48 @@ def main(a):
         r = turn(f"{name}: read in", chat)
         chat += [{"role": "assistant", "content": r["text"]},
                  {"role": "user", "content": "Write a Python function that parses one such line, with a docstring."}]
-        return chat, turn(f"{name}: next question", chat), turn(f"{name}: the same, without leaving", chat)
+        turn(f"{name}: next question", chat)
+        turn(f"{name}: the same, without leaving", chat)
+        return chat
 
     turn("short", SHORT)
-    a_chat, a_ref, a_same = read_in("60K", 60_000, "A")
-    s1 = turn("short, 60K leaves", SHORT)
-    b_chat, b_ref, b_same = read_in("245K", 245_000, "B")
-    s2 = turn("short, 245K leaves", SHORT)
-    back = [("60K", a_ref, turn("60K returns", a_chat)), ("245K", b_ref, turn("245K returns, 60K leaves", b_chat)),
-            ("60K", a_ref, turn("60K returns, 245K leaves", a_chat)), ("245K", b_ref, turn("245K returns again", b_chat))]
+    a_chat = read_in("60K", 60_000, "A")
+    turn("short, 60K leaves", SHORT)
+    b_chat = read_in("245K", 245_000, "B")
+    turn("short, 245K leaves", SHORT)
+    turn("60K returns", a_chat)
+    turn("245K returns, 60K leaves", b_chat)
+    turn("60K returns, 245K leaves", a_chat)
+    turn("245K returns again", b_chat)
     turn("short", SHORT)
     pathlib.Path(a.file).write_text(json.dumps(rows), encoding="utf-8")
+    ok = report(rows, json.loads(pathlib.Path(a.same_as).read_text(encoding="utf-8")) if a.same_as else None)
+    print(f"\nNow stop the server: no strata-parked-* file may be left in {a.dir}")
+    sys.exit(not ok)
 
-    # A returning chat needs its cache in RAM again, as when it was read in, and nothing beside it.
-    top = max(r["private_peak"] for r in rows if r["step"].startswith("245K:"))
-    checks = [("text, asked twice without leaving", a_ref["text"] == a_same["text"] and b_ref["text"] == b_same["text"])]
-    for name, ref, r in back:
-        checks += [(f"{name}: same text", r["text"] == ref["text"]), (f"{name}: read back, {r['cached']} of {r['prompt']} tokens", r["cached"] > 0.99 * r["prompt"]),
-                   (f"{name}: first word in {r['first_token_s']} s", r["first_token_s"] < 5), (f"{name}: no peak above the first reading", r["private_peak"] <= top + 100)]
-    checks += [(f"leaving adds nothing to RAM ({r['private_peak'] - r['private']} MB)", r["private_peak"] <= r["private"] + 100) for r in (s1, s2)]
+
+def report(rows, other):
+    """Prints the checks on a run, against the texts of `other` if there is one, and whether all are good."""
+    checks = []
+    for r in (r for r in rows if " returns" in r["step"]):
+        checks += [(f"{r['step']}: read back, {r['cached']} of {r['prompt']} tokens", r["cached"] > 0.99 * r["prompt"]),
+                   (f"{r['step']}: first word in {r['first_token_s']} s", r["first_token_s"] < 5)]
+    if any(r["files"] for r in rows):  # parked in RAM, both would fail as they should
+        # A returning chat needs its cache in RAM again, as when it was read in, and nothing beside it.
+        top = max(r["private_peak"] for r in rows if r["step"].startswith("245K:"))
+        checks += [(f"{r['step']}: no peak above the first reading", r["private_peak"] <= top + 100) for r in rows if " returns" in r["step"]]
+        checks += [(f"{r['step']}: adds nothing to RAM ({r['private_peak'] - r['private']} MB)", r["private_peak"] <= r["private"] + 100)
+                   for r in rows if r["step"].startswith("short, ")]
+    if other is not None:
+        checks += [("the same steps as the other run", [r["step"] for r in rows] == [o["step"] for o in other])]
+        checks += [(f"{r['step']}: same text as the other run", r["text"] == o["text"]) for r, o in zip(rows, other)]
     print()
     for name, ok in checks: print("ok  " if ok else "FAIL", name)
-    print(f"\nNow stop the server: no strata-parked-* file may be left in {a.dir}")
-    sys.exit(not all(ok for _, ok in checks))
+    return all(ok for _, ok in checks)
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("file"); ap.add_argument("--dir", required=True); ap.add_argument("--key-file")
+    ap.add_argument("file"); ap.add_argument("--dir", required=True); ap.add_argument("--key-file"); ap.add_argument("--same-as")
     ap.add_argument("--url", default="http://127.0.0.1:8080")
     main(ap.parse_args())
