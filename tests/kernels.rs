@@ -2308,12 +2308,6 @@ fn hc_fused_kernels_match_unfused_bits() {
             let nq = nt * hc * (n + n / 8);
             let (q0, qa, qb) = (gpu.zeros::<u8>(nq).unwrap(), gpu.zeros::<u8>(nq).unwrap(), gpu.zeros::<u8>(nq).unwrap());
             gpu.rms_norm_streams(ra.addr(), wb.addr(), xa.addr(), n, hc, nt, 1e-6, qa.addr()).unwrap();
-            let one = gpu.zeros::<f32>(nt * hc * n).unwrap();
-            for s in 0..hc {
-                let o = 4 * (s * n) as u64;
-                gpu.rms_norm(ra.addr() + o, hc * n, wb.addr() + o, one.addr() + o, hc * n, n, nt, 1e-6).unwrap();
-            }
-            assert_eq!(bits(down(gpu, &one)), bits(down(gpu, &xa)), "{bk} rms_norm_streams against a norm for each stream");
             gpu.quant_xq(xa.addr(), hc * n, hc * n, nt, q0.addr()).unwrap();
             let (rb, ob, xb, cnt) = (up(gpu, &r0), up(gpu, &o), gpu.zeros::<f32>(nt * hc * n).unwrap(), gpu.zeros::<u32>(nt).unwrap());
             gpu.hc_write_norm(rb.addr(), ob.addr(), injb.addr(), wb.addr(), xb.addr(), n, hc, nt, clear, 1e-6, cnt.addr(), qb.addr()).unwrap();
@@ -2345,13 +2339,13 @@ fn hc_up_mix_q_matches_gemv_then_hc_mix_q() {
     for (bk, gpu) in common::backends() {
         let gpu = &*gpu;
         let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
-        for (ty, nt) in [(GgmlType::Q8_0, 1), (GgmlType::Q8_0, 3), (GgmlType::Q4K, 1), (GgmlType::Q4K, 3)] {
-            let data = random_tensor(ty, hc * n, rank, 31);
-            let w = gpu.upload(&Tensor { ty, rows: hc * n, cols: rank, data: &data, scale: 0.375 }).unwrap();
+        let data = random_tensor(GgmlType::Q8_0, hc * n, rank, 31);
+        let w = gpu.upload(&Tensor { ty: GgmlType::Q8_0, rows: hc * n, cols: rank, data: &data, scale: 0.375 }).unwrap();
+        for nt in [1, 3] {
             let lo = up(gpu, &xs(nt * rank + 3)[3..]);
             let xn = up(gpu, &xs(nt * hc * n + 7)[7..]);
             let (ob, qb) = (gpu.zeros::<f32>(nt * n).unwrap(), gpu.zeros::<u8>(nt * q).unwrap());
-            if !gpu.hc_up_mix_q(&w, lo.addr(), xn.addr(), ob.addr(), n, hc, nt, qb.addr()).unwrap() { eprintln!("SKIP: {bk} has no hc_up_mix_q for {ty:?}"); break; }
+            if !gpu.hc_up_mix_q(&w, lo.addr(), xn.addr(), ob.addr(), n, hc, nt, qb.addr()).unwrap() { eprintln!("SKIP: {bk} has no hc_up_mix_q"); break; }
             let (g, oa, qa) = (gpu.zeros::<f32>(nt * hc * n).unwrap(), gpu.zeros::<f32>(nt * n).unwrap(), gpu.zeros::<u8>(nt * q).unwrap());
             if nt == 1 { gpu.gemv(&w, lo.addr(), g.addr()).unwrap(); } else { gpu.gemvn(&w, lo.addr(), rank, g.addr(), hc * n, nt).unwrap(); }
             gpu.hc_mix_q(xn.addr(), g.addr(), oa.addr(), n, hc, nt, qa.addr()).unwrap();

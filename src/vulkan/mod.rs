@@ -60,8 +60,6 @@ const SPV: &[(&str, &[u8])] = &[
     ("hc_mix", include_bytes!("spv/hc_mix.spv")),
     ("hc_silu", include_bytes!("spv/hc_silu.spv")),
     ("hc_write", include_bytes!("spv/hc_write.spv")),
-    ("hc_write_norm", include_bytes!("spv/hc_write_norm.spv")),
-    ("hc_up_mix_q", include_bytes!("spv/hc_up_mix_q.spv")),
     ("ink_attn", include_bytes!("spv/ink_attn.spv")),
     ("ink_attn_merge", include_bytes!("spv/ink_attn_merge.spv")),
     ("ink_attn_prefill", include_bytes!("spv/ink_attn_prefill.spv")),
@@ -133,8 +131,6 @@ const SPV: &[(&str, &[u8])] = &[
 /// float-float arithmetic and `fdiv`, no Float64 capability. A device without shaderFloat64 (Intel Arc) runs these.
 const SPV_NOFP64: &[(&str, &[u8])] = &[
     ("attn_merge", include_bytes!("spv/attn_merge_nofp64.spv")),
-    ("hc_up_mix_q", include_bytes!("spv/hc_up_mix_q_nofp64.spv")),
-    ("hc_write_norm", include_bytes!("spv/hc_write_norm_nofp64.spv")),
     ("ink_clip", include_bytes!("spv/ink_clip_nofp64.spv")),
     ("kv_store", include_bytes!("spv/kv_store_nofp64.spv")),
     ("norm_gate", include_bytes!("spv/norm_gate_nofp64.spv")),
@@ -1287,21 +1283,6 @@ impl Vk {
 }
 
 impl Vk {
-    /// `gemvq2` of two matrices of one type and width; with `silu` not 0 the rows of `a` are stored as silu(y * silu).
-    fn gemvq2_sc(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, silu: f32, nt: usize) -> anyhow::Result<()> {
-        ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemvq2: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
-        let (nc, spec) = (gemv_cols(self.0.llama, a.ty, a.cols)?, [&self.wspec(a.ty)[..], &[nt as u32]].concat());
-        let xq = if xq != 0 { xq } else {
-            ensure!(nt * a.cols * 9 / 8 <= XQ, "gemvq2: {nt} x {} inputs do not fit the quantized-x buffer", a.cols);
-            self.quant_xq(x, x_stride, a.cols, nt, self.1.addr())?;
-            self.1.addr()
-        };
-        let split = self.gemv_split(a.rows + b.rows, a.cols);
-        let spec = if silu != 0.0 { [&spec[..], &[split, silu.to_bits()]].concat() } else if split > 1 { [&spec[..], &[split]].concat() } else { spec };
-        self.run("gemv_q", &spec, [(a.rows + b.rows).div_ceil(8 / split as usize), 1, 1],
-            &[&a.ptr, &xq, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale])
-    }
-
     /// Whether a dense GEMM runs as `gemm_half`: a large matrix, and enough positions that writing its weights out as f16
     /// once costs less than decoding them again in every workgroup. Measured on RDNA 4 only, so only AMD's 16 x 16 x 16 cards.
     fn half_gemm(&self, rows: usize, cols: usize, nd: usize) -> bool {
@@ -1880,12 +1861,17 @@ impl Backend for Vk {
             self.gemvq(a, x, x_stride, xq, ya, a.rows, nt)?;
             return self.gemvq(b, x, x_stride, xq, yb, b.rows, nt);
         }
-        self.gemvq2_sc(a, b, x, x_stride, xq, ya, yb, 0.0, nt)
-    }
-    fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, xq: u64, ya: u64, yb: u64, sc: f32, nt: usize) -> anyhow::Result<bool> {
-        if a.ty != b.ty || a.cols != b.cols || a.ty.float_x() || sc == 0.0 { return Ok(false); }
-        self.gemvq2_sc(a, b, x, a.cols, xq, ya, yb, sc, nt)?;
-        Ok(true)
+        ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemvq2: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
+        let (nc, spec) = (gemv_cols(self.0.llama, a.ty, a.cols)?, [&self.wspec(a.ty)[..], &[nt as u32]].concat());
+        let xq = if xq != 0 { xq } else {
+            ensure!(nt * a.cols * 9 / 8 <= XQ, "gemvq2: {nt} x {} inputs do not fit the quantized-x buffer", a.cols);
+            self.quant_xq(x, x_stride, a.cols, nt, self.1.addr())?;
+            self.1.addr()
+        };
+        let split = self.gemv_split(a.rows + b.rows, a.cols);
+        let spec = if split > 1 { [&spec[..], &[split]].concat() } else { spec };
+        self.run("gemv_q", &spec, [(a.rows + b.rows).div_ceil(8 / split as usize), 1, 1],
+            &[&a.ptr, &xq, &ya, &b.ptr, &yb, &0u64, &(a.rows as u32), &(a.rows as u32), &(b.rows as u32), &nc, &a.scale, &b.scale])
     }
     fn supports_gemv_rows(&self) -> bool { true }
     fn gemv_rows(&self, w: &GpuTensor, x: u64, ids: u64, n_rows: usize, y: u64) -> anyhow::Result<()> {
@@ -1921,9 +1907,6 @@ impl Backend for Vk {
     }
     fn rms_norm_q(&self, x: u64, x_stride: usize, w: u64, out: u64, out_stride: usize, n: usize, rows: usize, eps: f32, xq: u64, res: u64) -> anyhow::Result<()> {
         self.run("rms_norm", &[self.0.llama, (res != 0) as u32, 0, 0], [rows, 1, 1], &[&x, &w, &out, &xq, &(x_stride as u32), &(out_stride as u32), &(n as u32), &eps, &0u64, &0f64, &0u32, &0u32, &res, &0u64, &0u64, &0u64, &0u64])
-    }
-    fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32, xq: u64) -> anyhow::Result<()> {
-        self.hc_write_norm(x, 0, 0, w, out, n, hc, nt, false, eps, 0, xq)
     }
     fn rms_norm_rope(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, base: f32) -> anyhow::Result<()> {
         self.rms_norm_rope_kv(x, x_stride, w, out, n, rows, eps, per, n_rot, step, base, 0, 0, 0)
@@ -2351,20 +2334,6 @@ impl Backend for Vk {
     }
     fn hc_write(&self, r: u64, out: u64, inj: u64, n: usize, hc: usize, nt: usize, clear: bool) -> anyhow::Result<()> {
         self.run("hc_write", &[], [n.div_ceil(256), nt, 1], &[&r, &out, &inj, &(n as u32), &(hc as u32), &(clear as u32)])
-    }
-    // One workgroup a token writes all its streams, so nothing has to say when `out` was read: `cnt` is not needed.
-    fn hc_write_norm(&self, r: u64, out: u64, inj: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, clear: bool, eps: f32, _cnt: u64, xq: u64) -> anyhow::Result<()> {
-        let q = if self.hc_norm_xq(n) { xq } else { 0 };
-        self.run("hc_write_norm", &[self.0.llama, hc as u32], [nt, 1, 1], &[&r, &out, &inj, &w, &xn, &q, &(n as u32), &(clear as u32), &eps])?;
-        if q != xq { self.quant_xq(xn, hc * n, hc * n, nt, xq)?; }
-        Ok(())
-    }
-    // The norm quantizes each stream on its own: these are quant_xq's scales when a stream is whole blocks of 32.
-    fn hc_norm_xq(&self, n: usize) -> bool { self.0.llama == 0 && n % 32 == 0 }
-    fn hc_up_mix_q(&self, up: &GpuTensor, lo: u64, xn: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<bool> {
-        if up.ty.float_x() || up.cols != 256 || up.rows != hc * n || xq == 0 || !self.hc_norm_xq(n) { return Ok(false); }
-        self.run("hc_up_mix_q", &[&self.wspec(up.ty)[..], &[hc as u32]].concat(), [n / 32, nt, 1], &[&up.ptr, &lo, &xn, &out, &xq, &(n as u32), &up.scale])?;
-        Ok(true)
     }
     fn ple_gate(&self, key: u64, query: u64, value: u64, gated: u64, n: usize, hc: usize, nt: usize) -> anyhow::Result<()> {
         self.run("ple_gate", &[], [hc, nt, 1], &[&key, &query, &value, &gated, &(n as u32)])
