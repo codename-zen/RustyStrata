@@ -5381,7 +5381,9 @@ impl<'a> GpuModel<'a> {
             ensure!(last != Some(il), "moe_combine: the GPU does not see the CPU expert worker's answers. On an AMD RX 9000 \
                 (RDNA4) GPU set radv_device_coherent_memory=true in the environment");
             last = Some(il);
+            let t0 = std::time::Instant::now();
             w.wait_done(il)?;
+            crate::detail!("the CPU expert worker was late on layer {il}: waited {} ms more, then resumed there", t0.elapsed().as_millis());
             match mtp {
                 Some((hid, head, short_on)) => self.mtp_forward(hid, nt, head, gq, true, short_on)?,
                 None => self.forward(nt, gq, Some(il))?,

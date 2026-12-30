@@ -764,22 +764,27 @@ impl Vk {
         Ok(v)
     }
 
-    /// Whether conditional rendering skips dispatches after a nonzero error word and runs them after a zero one.
+    /// Whether conditional rendering skips dispatches after a nonzero error word and runs them after a zero one, in a
+    /// graph too that is replayed after it has skipped.
     fn cond_test(&self) -> anyhow::Result<bool> {
+        const KEY: u64 = u64::MAX;
         let (mk, p) = self.buf(16, HOST)?;
         let p = p.cast::<f32>();
-        unsafe { p.write_volatile(1.0) };
-        let (one, err) = (mk.addr(), self.0.st().err.3);
-        self.add(err, one, 1)?;  // err = bits of 1.0, nonzero
-        self.0.skip_rest(&mut self.0.st())?;
-        self.add(one + 4, one, 1)?;
-        self.sync()?;
-        let stalled = self.stalled();
-        let skipped = unsafe { p.add(1).read_volatile() } == 0.0 && stalled;
-        self.0.skip_rest(&mut self.0.st())?;
-        self.add(one + 8, one, 1)?;
-        self.sync()?;
-        Ok(skipped && unsafe { p.add(2).read_volatile() } == 1.0 && !self.stalled())
+        let (word, one, ran, err) = (mk.addr(), mk.addr() + 4, mk.addr() + 8, self.0.st().err.3);
+        unsafe { p.add(1).write_volatile(1.0) };
+        let mut ok = true;
+        for skip in [false, true, false, true, false] {
+            unsafe { p.write_volatile(skip as u32 as f32); p.add(2).write_volatile(0.0) };
+            self.graph(KEY, &mut || {
+                self.add(err, word, 1)?;  // err = bits of 1.0, nonzero
+                self.0.skip_rest(&mut self.0.st())?;
+                self.add(ran, one, 1)
+            })?;
+            self.sync()?;
+            ok &= self.stalled() == skip && (unsafe { p.add(2).read_volatile() } == 0.0) == skip;
+        }
+        self.graph_drop(KEY)?;
+        Ok(ok)
     }
 }
 
@@ -1049,7 +1054,12 @@ impl Inner {
             if !e.is_null() { unsafe { e.add(1).write_volatile(0) }; }
             if !e.is_null() && unsafe { e.read_volatile() } != 0 {
                 unsafe { e.write_volatile(0) };
-                if self.cr.is_some() && !st.no_cond { st.stalled = true; return Ok(()); }
+                if self.cr.is_some() && !st.no_cond {
+                    st.stalled = true;
+                    // AMD's Windows driver skips forever in a command buffer that has skipped: record the graphs again.
+                    self.free_graphs(st);
+                    return Ok(());
+                }
                 anyhow::ensure!(!self.amd_plain, "moe_combine: the CPU expert worker did not answer in time. This AMD GPU \
                     has no VK_AMD_device_coherent_memory, which the CPU expert path needs; RADV hides it on RDNA4 \
                     (RX 9000) unless you set radv_device_coherent_memory=true in the environment");
@@ -1059,6 +1069,14 @@ impl Inner {
             }
         }
         Ok(())
+    }
+
+    /// Free every recorded graph; none may be queued or running.
+    fn free_graphs(&self, st: &mut State) {
+        let cs: Vec<_> = st.graphs.drain().map(|(_, c)| c).collect();
+        if cs.is_empty() { return; }
+        if let Some(p) = &mut st.prof { for &c in &cs { p.forget(&self.dev, c); } }
+        unsafe { self.dev.free_command_buffers(st.gpool, &cs) };
     }
 
     /// Submit and wait for everything queued.
@@ -1822,8 +1840,9 @@ impl Backend for Vk {
     }
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         let mut st = self.0.st();
+        if let Some(&g) = st.graphs.get(&key)
+            && (st.prof.as_ref().is_some_and(|p| p.pending(g)) || st.prof.is_some() && st.queued.contains(&g)) { self.0.flush(&mut st)?; }
         if let Some(&g) = st.graphs.get(&key) {
-            if st.prof.as_ref().is_some_and(|p| p.pending(g)) || st.prof.is_some() && st.queued.contains(&g) { self.0.flush(&mut st)?; }
             return self.0.enqueue_cb(&mut st, Some(g));
         }
         if std::env::var_os("STRATA_NO_GRAPH").is_some() { drop(st); return f(); }
@@ -1859,9 +1878,7 @@ impl Backend for Vk {
         let mut st = self.0.st();
         if st.graphs.is_empty() { return Ok(()) }
         self.0.flush(&mut st)?;
-        let cs: Vec<_> = st.graphs.drain().map(|(_, c)| c).collect();
-        if let Some(p) = &mut st.prof { for &c in &cs { p.forget(&self.0.dev, c); } }
-        unsafe { self.0.dev.free_command_buffers(st.gpool, &cs) };
+        self.0.free_graphs(&mut st);
         Ok(())
     }
 
@@ -2847,4 +2864,14 @@ fn vulkan_copy_beside_and_independent_round_trip() {
     let got_l2 = read_f32(&vk, &acc_l, n_large);
     for i in 0..n_small { assert_eq!(got_s2[i], 2.0 * (4.0 + small_src[i]) + small2[i], "copy_independent small[{i}]"); }
     for i in 0..n_large { assert_eq!(got_l2[i], (3.0 + large_src[i]) + large2[i], "copy_independent large[{i}]"); }
+}
+
+/// AMD's Windows driver (26.12.1): a command buffer that skipped once skips in every later replay, so one late answer
+/// of the CPU expert worker left all following tokens with stale logits.
+#[test]
+fn a_graph_that_skipped_runs_again() {
+    let Ok(v) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return };
+    if v.0.cr.is_none() { eprintln!("SKIP: no conditional rendering"); return; }
+    assert!(!v.0.st().no_cond, "the self-test failed");
+    assert!(v.cond_test().unwrap());
 }
